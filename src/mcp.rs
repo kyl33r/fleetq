@@ -200,6 +200,8 @@ pub(crate) struct Adapter {
     umask: u32,
     /// The agent session this adapter submits under: $JOBQ_SESSION, else one per adapter.
     session: Arc<str>,
+    /// Set by the first submission: only a session with work needs a heartbeat.
+    submitted: Arc<std::sync::atomic::AtomicBool>,
     tool_router: ToolRouter<Self>,
 }
 impl Adapter {
@@ -213,6 +215,7 @@ impl Adapter {
             env: Arc::new(env),
             umask,
             session: session.into(),
+            submitted: Default::default(),
             tool_router: Self::tool_router(),
         }
     }
@@ -220,13 +223,16 @@ impl Adapter {
     /// MCP connection ends, the heartbeat stops and the daemon expires the session.
     pub(crate) fn keep_session_alive(&self) {
         let (socket, session) = (self.socket.clone(), self.session.to_string());
+        let submitted = self.submitted.clone();
         std::thread::spawn(move || loop {
-            let _ = client::rpc(
-                &socket,
-                Request::Heartbeat {
-                    session: session.clone(),
-                },
-            );
+            if submitted.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = client::rpc(
+                    &socket,
+                    Request::Heartbeat {
+                        session: session.clone(),
+                    },
+                );
+            }
             std::thread::sleep(Duration::from_secs(60));
         });
     }
@@ -277,6 +283,8 @@ impl Adapter {
         })
     }
     fn submission(&self, p: SubmitParams) -> Result<Request> {
+        self.submitted
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         ensure!(Path::new(&p.cwd).is_absolute(), "cwd must be absolute");
         ensure!(
             !p.submission_token.is_empty() && p.submission_token.len() <= 256,
