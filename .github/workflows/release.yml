@@ -44,5 +44,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cat jobq-*.sha256 > SHA256SUMS
+          pre=; case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; esac
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
-            --notes "See CHANGELOG.md." jobq-*.tar.gz SHA256SUMS
+            --notes "See CHANGELOG.md." $pre jobq-*.tar.gz SHA256SUMS
