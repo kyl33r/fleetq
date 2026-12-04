@@ -47,6 +47,30 @@ pub fn short(sha: &str) -> &str {
     &sha[..sha.len().min(9)]
 }
 
+/// `TS2352 (src/x.ts:128)`: the failure's own label (a compiler code, or a test name)
+/// and where it is, without repeating the file the key already names.
+fn first_failure(f: &Failure) -> String {
+    let label = match &f.file {
+        Some(file) => f
+            .key
+            .strip_prefix(file.as_str())
+            .map(|rest| rest.trim_start_matches(" > ").to_string())
+            .unwrap_or_else(|| {
+                f.key
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or(&f.key)
+                    .to_string()
+            }),
+        None => f.key.split(':').next().unwrap_or(&f.key).to_string(),
+    };
+    match (&f.file, f.line) {
+        (Some(file), Some(line)) => format!("{label} ({file}:{line})"),
+        (Some(file), None) => format!("{label} ({file})"),
+        _ => label,
+    }
+}
+
 /// The default shape: `{"v":1,"kind":"result"|"job","data":…,"summary":…,"guidance":…}`.
 pub struct AgentShaper;
 
@@ -104,13 +128,7 @@ impl Shaper for AgentShaper {
             JobState::Failed => "failed",
             other => other.as_str(),
         };
-        let first = parsed.failures.first().map(|f| {
-            let at = f.file.as_ref().map_or(String::new(), |file| match f.line {
-                Some(l) => format!(" ({file}:{l})"),
-                None => format!(" ({file})"),
-            });
-            format!("{}{at}", f.key.split(':').next().unwrap_or(&f.key))
-        });
+        let first = parsed.failures.first().map(first_failure);
         let n = parsed.failures.len();
         let summary = match status {
             "passed" => format!(
@@ -142,7 +160,10 @@ impl Shaper for AgentShaper {
                 "fix the failures; wait {} for the baseline to see which are new",
                 baseline["id"].as_str().unwrap_or("")
             ),
-            "failed" => "fix the failures marked new; also_on_base ones predate this change".into(),
+            "failed" if baseline["state"] == "done" => {
+                "fix the failures marked new; also_on_base ones predate this change".into()
+            }
+            "failed" => "fix the failures".into(),
             _ => "the job was stopped; see the log, or raise --timeout / memory".into(),
         };
         json!({"v":1,"kind":"result","data":{
@@ -152,5 +173,34 @@ impl Shaper for AgentShaper {
             "check": j.public_view().ok().and_then(|v| v.get("check").cloned()), "suites": [{"name": what, "status": status, "count": n, "failures": parsed.failures}],
             "baseline": baseline, "flaky": flaky, "log": log},
             "summary": summary, "guidance": guidance})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failure(key: &str, file: Option<&str>, line: Option<u32>) -> Failure {
+        Failure {
+            key: key.into(),
+            file: file.map(String::from),
+            line,
+            first_lines: String::new(),
+            on_base: None,
+        }
+    }
+
+    #[test]
+    fn first_failure_names_the_label_and_place_once() {
+        let tsc = failure(
+            "TS2352 src/x.ts: Conversion of type",
+            Some("src/x.ts"),
+            Some(128),
+        );
+        assert_eq!(first_failure(&tsc), "TS2352 (src/x.ts:128)");
+        let test = failure("src/a.test.ts > math > adds", Some("src/a.test.ts"), None);
+        assert_eq!(first_failure(&test), "math > adds (src/a.test.ts)");
+        let cargo = failure("a::b", None, None);
+        assert_eq!(first_failure(&cargo), "a::b");
     }
 }
