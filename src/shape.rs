@@ -62,7 +62,8 @@ fn first_failure(f: &Failure) -> String {
                     .unwrap_or(&f.key)
                     .to_string()
             }),
-        None => f.key.split(':').next().unwrap_or(&f.key).to_string(),
+        // Test names and generic failures: the key is the label.
+        None => f.key.clone(),
     };
     match (&f.file, f.line) {
         (Some(file), Some(line)) => format!("{label} ({file}:{line})"),
