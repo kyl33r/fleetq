@@ -97,6 +97,29 @@ pub fn run(host_json: &str, local_dir: &Path) -> Result<i32> {
         env.insert("LOGNAME".into(), user.into());
     }
     env.extend(host.env.clone());
+    if let Some(source) = env.remove("JOBQ_SOURCE") {
+        // A check: send the commit into a bare cache on the host, then fetch from there.
+        let reference = env
+            .get("JOBQ_REF")
+            .cloned()
+            .context("check without JOBQ_REF")?;
+        let commit = env
+            .get("JOBQ_COMMIT")
+            .cloned()
+            .context("check without JOBQ_COMMIT")?;
+        let cache = env
+            .get("JOBQ_REPO_CACHE")
+            .cloned()
+            .context("check without a cache")?;
+        let name = Path::new(&cache)
+            .file_name()
+            .context("cache name")?
+            .to_string_lossy()
+            .into_owned();
+        let remote_cache = format!("{}/repos/{name}", host.root);
+        let abs_cache = sync_commit(&host, &source, &reference, &commit, &remote_cache)?;
+        env.insert("JOBQ_REPO_CACHE".into(), abs_cache);
+    }
     ssh_output(
         &host,
         &format!("cat > {}/spec.json", shell_word(&rdir)),
@@ -111,6 +134,79 @@ pub fn run(host_json: &str, local_dir: &Path) -> Result<i32> {
     outcome?;
     let result = fetched?;
     Ok(result)
+}
+
+fn git(path: &str, args: &[&str]) -> Result<Vec<u8>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(args)
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "git {}: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(out.stdout)
+}
+
+/// Make `commit` available as `reference` in a bare cache on the host, sending only what
+/// the cache lacks: a git bundle against the cache's existing refs. Returns the cache's
+/// absolute path on the host.
+fn sync_commit(
+    host: &HostConfig,
+    source: &str,
+    reference: &str,
+    commit: &str,
+    cache: &str,
+) -> Result<String> {
+    let q = shell_word(cache);
+    let listing = String::from_utf8(ssh_output(
+        host,
+        &format!(
+            "umask 077; [ -d {q} ] || git init -q --bare {q}; cd {q} && pwd && git for-each-ref --format='%(objectname)' --count=200"
+        ),
+        None,
+    )?)?;
+    let mut lines = listing.lines();
+    let abs = lines.next().context("cache path")?.to_string();
+    // Basis: cache tips this repository also has.
+    let have: Vec<String> = lines
+        .filter(|sha| git(source, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_ok())
+        .map(|sha| format!("^{sha}"))
+        .collect();
+    let already = have
+        .iter()
+        .any(|h| git(source, &["merge-base", "--is-ancestor", commit, &h[1..]]).is_ok());
+    if already {
+        ssh_output(
+            host,
+            &format!("git -C {q} update-ref {} {commit}", shell_word(reference)),
+            None,
+        )?;
+        return Ok(abs);
+    }
+    let bundle = tempfile_path("jobq-bundle")?;
+    let mut args = vec!["bundle", "create", "-q", bundle.as_str(), reference];
+    args.extend(have.iter().map(String::as_str));
+    git(source, &args)?;
+    let bytes = std::fs::read(&bundle)?;
+    let _ = std::fs::remove_file(&bundle);
+    ssh_output(
+        host,
+        &format!(
+            "b=$(mktemp) && cat > \"$b\" && git -C {q} fetch -q \"$b\" '+{r}:{r}'; rc=$?; rm -f \"$b\"; exit $rc",
+            r = reference
+        ),
+        Some(&bytes),
+    )?;
+    Ok(abs)
+}
+
+fn tempfile_path(prefix: &str) -> Result<String> {
+    let p = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+    Ok(p.to_string_lossy().into_owned())
 }
 
 /// Start the remote supervisor and keep its control channel until it exits. A local

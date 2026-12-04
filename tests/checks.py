@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Intent-level checks end to end, against a real git repository with fake tools:
+a tsc-style typecheck whose base commit already has one of its two errors, a test
+runner that fails once and then passes (flaky), a passing lint, dedupe and joining,
+and a check sent to a remote host (ssh-shaped fake) through the bundle sync.
+Run: python3 tests/checks.py [target/release/jobq]"""
+import json, os, subprocess, sys, tempfile, time, uuid
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+from smoke import BIN, Fixture  # noqa: E402
+from hosts import FAKE_SSH  # noqa: E402
+
+
+def git(repo, *args):
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+
+def make_repo(root, flaky_counter):
+    repo = root / "demo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "config", "user.email", "t@t")
+    git(repo, "config", "user.name", "t")
+    git(repo, "remote", "add", "origin", "https://example.com/acme/demo.git")
+    (repo / "typecheck.sh").write_text("cat errors.txt; [ ! -s errors.txt ]\n")
+    (repo / "errors.txt").write_text("src/a.ts(3,1): error TS1000: old problem\n")
+    # Fails on its first run in this test, passes on later runs.
+    (repo / "test.sh").write_text(f"""echo "src/x.test.ts:"
+n=$(cat {flaky_counter} 2>/dev/null || echo 0); echo $((n+1)) > {flaky_counter}
+sleep 1
+if [ "$n" = 0 ]; then echo "error: flaky"; echo "(fail) suite > sometimes [1.00ms]"; exit 1; fi
+echo "(pass) suite > sometimes [1.00ms]"
+""")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "base")
+    git(repo, "checkout", "-q", "-b", "feature")
+    (repo / "errors.txt").write_text(
+        "src/a.ts(9,1): error TS1000: old problem\nsrc/b.ts(1,1): error TS2000: new problem\n")
+    git(repo, "commit", "-qam", "change")
+    return repo
+
+
+def config(remote_bin):
+    return f"""
+[[hosts]]
+name = "here"
+runners = 3
+[[hosts]]
+name = "far"
+ssh = "far-host"
+bin = "{remote_bin}"
+runners = 2
+[[rules]]
+name = "far-only"
+when = {{ labels = "far" }}
+require = {{ host = "far" }}
+
+[[repos]]
+name = "demo"
+match = "example.com/acme/demo"
+base = "main"
+[repos.checks.typecheck]
+run = "sh typecheck.sh"
+parser = "tsc"
+[repos.checks.lint]
+run = "test -f typecheck.sh"
+[repos.checks.tests]
+run = "sh test.sh {{files}}"
+parser = "bun"
+"""
+
+
+def check(f, repo, what, **kw):
+    return f.rpc("check", repo_path=str(repo), what=what, **kw)
+
+
+def result_when(f, job, pred, timeout=60):
+    deadline = time.monotonic() + timeout
+    while True:
+        r = f.rpc("result", id=job["id"])
+        if pred(r):
+            return r
+        assert time.monotonic() < deadline, r
+        time.sleep(.2)
+
+
+def test(f, repo):
+    tc = check(f, repo, "typecheck")
+    assert tc["kind"] == "check:typecheck" and tc["joined"] is False and tc["cached"] is False, tc
+    assert "position" in tc or tc["state"] != "queued", tc
+    r = result_when(f, tc, lambda r: r["kind"] == "result" and r["data"]["baseline"] and r["data"]["baseline"].get("state") == "done")
+    d = r["data"]
+    assert d["status"] == "failed", r
+    keys = {x["key"]: x["on_base"] for x in d["suites"][0]["failures"]}
+    assert keys == {"TS1000 src/a.ts: old problem": "also_on_base", "TS2000 src/b.ts: new problem": "new"}, keys
+    assert d["baseline"]["new"] == 1 and d["baseline"]["also_on_base"] == 1, d
+    assert "1 new, 1 also fail on" in r["summary"], r["summary"]
+    print("PASS: typecheck failures tagged new vs also_on_base from the merge-base run", flush=True)
+
+    again = check(f, repo, "typecheck")
+    assert again["id"] == tc["id"] and again["cached"] is True, again
+    print("PASS: same repo tree and check returns the cached result", flush=True)
+
+    first = check(f, repo, "tests:src/x.test.ts", baseline=False)
+    joined = check(f, repo, "tests:src/x.test.ts", baseline=False)
+    assert joined["id"] == first["id"] and joined["joined"] is True, joined
+    print("PASS: an in-flight duplicate joins the running job", flush=True)
+
+    r = result_when(f, first, lambda r: r["kind"] == "result" and r["data"]["status"] in ("passed_flaky", "passed"), timeout=90)
+    assert r["data"]["status"] == "passed_flaky" and r["data"]["flaky"] == ["src/x.test.ts > suite > sometimes"], r
+    print("PASS: a failing test that passes on re-run is reported flaky", flush=True)
+
+    lint = check(f, repo, "lint", baseline=False)
+    r = result_when(f, lint, lambda r: r["kind"] == "result")
+    assert r["data"]["status"] == "passed" and r["summary"].startswith("lint passed"), r
+    print("PASS: a passing check shapes to one summary line", flush=True)
+
+    # A new tree (the cache keys on content, not on where it ran), checked remotely; then
+    # another change, which the bundle sync sends incrementally against the host's cache.
+    for n in (1, 2):
+        (repo / f"change-{n}.txt").write_text(str(n))
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", f"change {n}")
+        far = check(f, repo, "lint", labels=["far"], baseline=False)
+        r = result_when(f, far, lambda r: r["kind"] == "result")
+        assert r["data"]["status"] == "passed" and r["data"]["host"] == "far", r
+    print("PASS: checks run on a remote host through incremental bundle sync", flush=True)
+    print("PASS: checks, baseline, dedupe, join, flaky, shaped results, remote checks", flush=True)
+
+
+if __name__ == "__main__":
+    tmp = Path(tempfile.mkdtemp(prefix="jq-checks-", dir="/tmp")).resolve()
+    (tmp / "bin").mkdir()
+    ssh = tmp / "bin" / "ssh"
+    ssh.write_text(FAKE_SSH.format(remote=tmp / "remote"))
+    ssh.chmod(0o755)
+    os.environ["PATH"] = f"{tmp / 'bin'}:{os.environ['PATH']}"
+    repo = make_repo(tmp, tmp / f"flaky-{uuid.uuid4().hex}")
+    fixture = Fixture()
+    try:
+        fixture.stop()
+        fixture.configure(extra=config(BIN), queues='["10s", "30s"]', cap="1GiB", runners=3)
+        fixture.start()
+        test(fixture, repo)
+    except BaseException:
+        print((fixture.root / "server.log").read_text(), file=sys.stderr)
+        raise
+    finally:
+        fixture.close()

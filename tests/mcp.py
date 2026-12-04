@@ -131,7 +131,8 @@ class McpClient:
         self.process.stdout.close()
 
 
-TOOLS = {"jobq_submit", "jobq_status", "jobq_jobs", "jobq_queues", "jobq_logs", "jobq_cancel", "jobq_wait", "jobq_wait_many"}
+TOOLS = {"jobq_submit", "jobq_status", "jobq_jobs", "jobq_queues", "jobq_logs", "jobq_cancel", "jobq_wait", "jobq_wait_many",
+         "jobq_check", "jobq_result", "jobq_explain"}
 
 
 def test(f):

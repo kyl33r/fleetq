@@ -73,6 +73,8 @@ pub struct FileConfig {
     pub hosts: Vec<HostConfig>,
     /// Placement rules, evaluated as pipeline stages.
     pub rules: Vec<RuleConfig>,
+    /// Repositories and what their intent-level checks run.
+    pub repos: Vec<crate::checks::RepoConfig>,
 }
 impl Default for FileConfig {
     fn default() -> Self {
@@ -101,6 +103,7 @@ impl Default for FileConfig {
             max_attempts: 2,
             hosts: Vec::new(),
             rules: Vec::new(),
+            repos: Vec::new(),
         }
     }
 }
@@ -133,6 +136,7 @@ pub struct Config {
     pub probe_hosts: bool,
     #[serde(skip_serializing)]
     pub rules: Vec<Rule>,
+    pub repos: Vec<crate::checks::RepoConfig>,
     pub cpu_count: usize,
     pub physical_memory_bytes: u64,
 }
@@ -236,6 +240,12 @@ impl Config {
                 hosts
             },
             probe_hosts: !raw.hosts.is_empty(),
+            repos: {
+                for r in &raw.repos {
+                    r.validate()?;
+                }
+                raw.repos.clone()
+            },
             rules: {
                 let names: Vec<String> = if raw.hosts.is_empty() {
                     vec!["local".into()]

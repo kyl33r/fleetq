@@ -62,6 +62,32 @@ enum Commands {
         #[arg(last = true)]
         argv: Vec<String>,
     },
+    /// Check the repository in the current directory by intent (typecheck, lint,
+    /// tests:<files>, tests:touched). Prints the job; with --wait, the shaped result.
+    Check {
+        what: String,
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        #[arg(long)]
+        commit: Option<String>,
+        #[arg(long, default_value = "normal")]
+        priority: String,
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        #[arg(long, env = "JOBQ_SESSION")]
+        session: Option<String>,
+        #[arg(long)]
+        keep: bool,
+        /// Skip the comparison with the base branch.
+        #[arg(long)]
+        no_baseline: bool,
+        #[arg(long)]
+        wait: bool,
+    },
+    /// A job's shaped result: status, failures (new vs also on base), flaky tests, summary.
+    Result {
+        id: String,
+    },
     /// Why a job is waiting, or where it would run: each pipeline stage per host.
     Explain {
         id: String,
@@ -383,6 +409,45 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
         },
         Commands::Heartbeat { session } => client::rpc(&socket, Request::Heartbeat { session })?,
         Commands::Explain { id } => client::rpc(&socket, Request::Explain { id })?,
+        Commands::Result { id } => client::rpc(&socket, Request::Result { id })?,
+        Commands::Check {
+            what,
+            repo,
+            commit,
+            priority,
+            labels,
+            session,
+            keep,
+            no_baseline,
+            wait,
+        } => {
+            let repo_path = std::fs::canonicalize(&repo)?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("non-UTF8 repository path"))?;
+            let job = client::rpc(
+                &socket,
+                Request::Check {
+                    repo_path,
+                    commit,
+                    what,
+                    priority: parse_priority(&priority)?,
+                    labels,
+                    session,
+                    keep,
+                    baseline: Some(!no_baseline),
+                },
+            )?;
+            if !wait {
+                job
+            } else {
+                let id = job["id"].as_str().context("missing job id")?.to_string();
+                let done = client::wait(&socket, &id)?;
+                let result = client::rpc(&socket, Request::Result { id })?;
+                println!("{}", serde_json::to_string(&result)?);
+                return Ok(client::outcome_exit(&done));
+            }
+        }
         Commands::Failures { last } => {
             client::rpc(&socket, Request::Failures { limit: Some(last) })?
         }

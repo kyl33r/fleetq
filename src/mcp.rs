@@ -66,6 +66,26 @@ struct SubmitParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct CheckParams {
+    /// Absolute path inside the repository to check (its worktree on this machine).
+    repo_path: String,
+    /// What to check: a configured check name (typecheck, lint, ...), "tests:<file,file>",
+    /// or "tests:touched" (tests for files changed since the merge base).
+    what: String,
+    /// Commit to check; default HEAD. Only committed state is checked.
+    commit: Option<String>,
+    /// high (urgent, a human is waiting), normal (default) or low (audits, exploration).
+    #[serde(default)]
+    priority: Priority,
+    /// Tags placement rules can match.
+    #[serde(default)]
+    labels: Vec<String>,
+    /// Compare failures with the base branch's merge base (default true).
+    baseline: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct IdParams {
     /// Durable job ID returned by jobq_submit.
     id: String,
@@ -469,6 +489,43 @@ impl Adapter {
     }
 
     #[tool(
+        description = "Check a repository at a commit by intent, not shell: a configured check (typecheck, lint, ...), tests:<file,file>, or tests:touched. Returns a job handle at once, with queue position and ETA; the same repo tree and check returns the cached result or joins the running job. Then call jobq_wait (or do other work) and jobq_result for pass/fail, the first failures, which failures are new versus also failing on the base branch, and flaky tests."
+    )]
+    async fn jobq_check(&self, Parameters(p): Parameters<CheckParams>) -> CallToolResult {
+        self.submitted
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        tool_result(
+            self.rpc(Request::Check {
+                repo_path: p.repo_path,
+                commit: p.commit,
+                what: p.what,
+                priority: p.priority,
+                labels: p.labels,
+                session: Some(self.session.to_string()),
+                keep: false,
+                baseline: p.baseline,
+            })
+            .await,
+        )
+    }
+
+    #[tool(
+        description = "A finished job's result for agents: status (passed, failed, passed_flaky, timed_out, ...), failures with their first lines, each marked new or also_on_base when a baseline exists, flaky tests, the log path, one quotable summary line and a suggested next step. For an unfinished job, its state and position.",
+        annotations(read_only_hint = true)
+    )]
+    async fn jobq_result(&self, Parameters(p): Parameters<IdParams>) -> CallToolResult {
+        tool_result(self.rpc(Request::Result { id: p.id }).await)
+    }
+
+    #[tool(
+        description = "Why a job is waiting or where it would run: each scheduling stage (admit, filter, score, limits) per host, naming the rule behind every decision.",
+        annotations(read_only_hint = true)
+    )]
+    async fn jobq_explain(&self, Parameters(p): Parameters<IdParams>) -> CallToolResult {
+        tool_result(self.rpc(Request::Explain { id: p.id }).await)
+    }
+
+    #[tool(
         description = "Get a job's state, limits, resource samples, outcome, log availability, and historical/budget completion projections. Estimates assume no future submissions or changes and are not guarantees. A failed job is a normal status result; inspect state and outcome. Maintenance state is included; paused queued jobs remain accepted and their estimates are unavailable until dispatch resumes.",
         annotations(read_only_hint = true)
     )]
@@ -632,7 +689,7 @@ mod tests {
     #[test]
     fn discovery_schema_and_context_contract() {
         let tools = Adapter::tool_router().list_all();
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 11);
         let submit = tools.iter().find(|t| t.name == "jobq_submit").unwrap();
         assert_eq!(submit.input_schema["additionalProperties"], false);
         assert_eq!(submit.input_schema["type"], "object");

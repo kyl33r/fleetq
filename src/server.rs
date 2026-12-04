@@ -129,6 +129,15 @@ impl Server {
             format!("{}ms", j.queue_limit_ms)
         });
         v["logs"] = json!({"stdout_available":self.dir(id).join("stdout").exists(),"stderr_available":self.dir(id).join("stderr").exists()});
+        if j.queued() {
+            // Jobs ahead: more urgent, or as urgent and submitted earlier.
+            let ahead = self
+                .jobs
+                .iter()
+                .filter(|o| o.queued() && (o.priority, o.sequence) < (j.priority, j.sequence))
+                .count();
+            v["position"] = json!(ahead + 1);
+        }
         Ok(v)
     }
     fn handle(&mut self, request: Request) -> Result<Value> {
@@ -213,6 +222,7 @@ impl Server {
                     kind: None,
                     repo: None,
                     host: None,
+                    check: None,
                 };
                 if let crate::pipeline::Verdict::Reject { rule, reason } =
                     self.pipeline().admit(&j, &self.host_views())
@@ -330,6 +340,49 @@ impl Server {
                 }
                 Ok(json!({"session":session,"cancelled":ids}))
             }
+            Request::Check {
+                repo_path,
+                commit,
+                what,
+                priority,
+                labels,
+                session,
+                keep,
+                baseline,
+            } => {
+                validate_tags(&labels, session.as_deref())?;
+                if let Some(s) = &session {
+                    self.touch_session(s);
+                }
+                let repo = crate::checks::resolve_repo(&repo_path, commit.as_deref())?;
+                let cfg = crate::checks::RepoConfig::find(&self.cfg.repos, &repo.url)
+                    .with_context(|| format!("no [[repos]] entry matches {}", repo.url))?
+                    .clone();
+                let plan = crate::checks::plan(repo, &cfg, &crate::checks::What::parse(&what)?)?;
+                if let Some((id, joined)) = self.existing_check(&plan.key) {
+                    let mut v = self.snapshot(&id)?;
+                    v["joined"] = json!(joined);
+                    v["cached"] = json!(!joined);
+                    return Ok(v);
+                }
+                let id = self.enqueue_check(
+                    plan,
+                    &cfg,
+                    CheckOptions {
+                        priority,
+                        labels,
+                        session,
+                        keep,
+                        want_baseline: baseline.unwrap_or(true),
+                        for_job: None,
+                    },
+                )?;
+                let mut v = self.snapshot(&id)?;
+                v["joined"] = json!(false);
+                v["cached"] = json!(false);
+                Ok(v)
+            }
+            Request::Result { id } => self.shaped_result(&id),
             Request::Explain { id } => {
                 let i = self.index(&id)?;
                 let mut v = self.pipeline().explain(&self.jobs[i], &self.host_views());
@@ -652,10 +705,340 @@ impl Server {
                 self.jobs[i] = j;
                 self.runners.remove(&id);
                 self.redact(&id);
+                if let Err(e) = self.after_check(i) {
+                    eprintln!("job {id}: check follow-up failed: {e:#}");
+                }
             }
         }
         Ok(())
     }
+    /// A finished (passed or failed) or in-flight check with this key: (id, in_flight).
+    fn existing_check(&self, key: &str) -> Option<(String, bool)> {
+        self.jobs
+            .iter()
+            .rev()
+            .filter(|j| j.check.as_ref().is_some_and(|c| c.key == key))
+            .find(|j| !j.terminal() || matches!(j.state, JobState::Succeeded | JobState::Failed))
+            .map(|j| (j.id.clone(), !j.terminal()))
+    }
+
+    fn enqueue_check(
+        &mut self,
+        plan: crate::checks::Plan,
+        cfg: &crate::checks::RepoConfig,
+        opts: CheckOptions,
+    ) -> Result<String> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let dir = self.dir(&id);
+        native::private_dir(&dir)?;
+        native::private_dir(&dir.join("work"))?;
+        let reference = format!("refs/jobq/{id}");
+        let git = |args: &[&str]| -> Result<()> {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(&plan.repo.path)
+                .args(args)
+                .status()?;
+            ensure!(ok.success(), "git {}", args.join(" "));
+            Ok(())
+        };
+        // A ref the job (or the remote helper) fetches the commit through; removed when it ends.
+        git(&["update-ref", &reference, &plan.repo.commit])?;
+        let cache = self
+            .state
+            .join("repos")
+            .join(format!("{}.git", &plan.key[..16]));
+        let mut env = self
+            .cfg
+            .env_policy
+            .filter_inherited(std::env::vars().collect());
+        env.extend(self.cfg.env.clone());
+        for (k, v) in [
+            ("JOBQ_REPO_CACHE", cache.to_string_lossy().into_owned()),
+            ("JOBQ_SOURCE", plan.repo.path.clone()),
+            ("JOBQ_REF", reference),
+            ("JOBQ_COMMIT", plan.repo.commit.clone()),
+        ] {
+            env.insert(k.into(), v);
+        }
+        let context = Context {
+            command: CommandSpec::Shell {
+                command: plan.script.clone(),
+                shell: "/bin/sh".into(),
+            },
+            cwd: dir.join("work").to_string_lossy().into_owned(),
+            env,
+            umask: Some(0o022),
+        };
+        let mut labels = plan.labels.clone();
+        labels.extend(opts.labels);
+        if plan.heavy {
+            labels.push("heavy".into());
+        }
+        labels.sort();
+        labels.dedup();
+        let timeout = plan
+            .timeout_ms
+            .unwrap_or(self.cfg.default_timeout_ms)
+            .min(*self.cfg.queues_ms.last().unwrap());
+        let memory = plan
+            .memory_bytes
+            .unwrap_or(self.cfg.default_memory_bytes)
+            .min(self.cfg.memory_cap_bytes);
+        let mut j = Job {
+            id: id.clone(),
+            sequence: 0,
+            state: JobState::Queued,
+            emergency: false,
+            requested_timeout_ms: timeout,
+            queue_limit_ms: self.cfg.route(timeout)?,
+            max_memory_bytes: memory,
+            submitted_at_ms: self.now(),
+            started_at_ms: None,
+            cancellation_requested: false,
+            stats: Stats::default(),
+            outcome: None,
+            helper_pid: None,
+            helper_token: None,
+            reservation_quarantined: false,
+            priority: opts.priority,
+            labels,
+            session: opts.session,
+            keep: opts.keep,
+            attempt: 1,
+            max_attempts: self.cfg.max_attempts,
+            history: Vec::new(),
+            kind: Some(format!("check:{}", plan.check)),
+            repo: Some(plan.repo.url.clone()),
+            host: None,
+            check: Some(CheckMeta {
+                key: plan.key.clone(),
+                repo_name: cfg.name.clone(),
+                repo_path: plan.repo.path.clone(),
+                commit: plan.repo.commit.clone(),
+                tree: plan.repo.tree.clone(),
+                check: plan.check.clone(),
+                files: plan.files.clone(),
+                parser: plan.parser.clone(),
+                want_baseline: opts.want_baseline,
+                baseline_commit: None,
+                baseline: None,
+                for_job: opts.for_job,
+                rerun: None,
+            }),
+        };
+        if let crate::pipeline::Verdict::Reject { rule, reason } =
+            self.pipeline().admit(&j, &self.host_views())
+        {
+            let _ = git(&["update-ref", "-d", &format!("refs/jobq/{id}")]);
+            anyhow::bail!("refused by {rule}: {reason}");
+        }
+        self.store
+            .insert(&mut j, &format!("check-{id}"), &context)?;
+        self.jobs.push(j);
+        Ok(id)
+    }
+
+    /// When a check ends: drop its source ref; after a failure, start the baseline run on
+    /// the merge base and a re-run of the failing test files (flaky detection).
+    fn after_check(&mut self, i: usize) -> Result<()> {
+        let Some(meta) = self.jobs[i].check.clone() else {
+            return Ok(());
+        };
+        let id = self.jobs[i].id.clone();
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&meta.repo_path)
+            .args(["update-ref", "-d", &format!("refs/jobq/{id}")])
+            .status();
+        if self.jobs[i].state != JobState::Failed || meta.for_job.is_some() {
+            return Ok(());
+        }
+        let Some(cfg) = self
+            .cfg
+            .repos
+            .iter()
+            .find(|r| r.name == meta.repo_name)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let follow = CheckOptions {
+            priority: Priority::Low,
+            labels: Vec::new(),
+            session: self.jobs[i].session.clone(),
+            keep: self.jobs[i].keep,
+            want_baseline: false,
+            for_job: Some(id.clone()),
+        };
+        let mut meta_out = meta.clone();
+        if meta.want_baseline && meta.baseline.is_none() {
+            let repo = crate::checks::resolve_repo(&meta.repo_path, Some(&meta.commit))?;
+            if let Ok(base) = crate::checks::merge_base(&repo, &cfg.base) {
+                if base != meta.commit {
+                    let base_repo = crate::checks::resolve_repo(&meta.repo_path, Some(&base))?;
+                    let what = if meta.files.is_empty() {
+                        crate::checks::What::Named {
+                            name: meta.check.clone(),
+                        }
+                    } else {
+                        crate::checks::What::Tests {
+                            files: meta.files.clone(),
+                        }
+                    };
+                    let plan = crate::checks::plan(base_repo, &cfg, &what)?;
+                    let baseline = match self.existing_check(&plan.key) {
+                        Some((existing, _)) => existing,
+                        None => self.enqueue_check(plan, &cfg, follow.clone())?,
+                    };
+                    meta_out.baseline_commit = Some(base);
+                    meta_out.baseline = Some(baseline);
+                }
+            }
+        }
+        let parsed = self.parse_job(&self.jobs[i]);
+        if meta.parser != "tsc" && meta.rerun.is_none() && !parsed.failing_files.is_empty() {
+            let repo = crate::checks::resolve_repo(&meta.repo_path, Some(&meta.commit))?;
+            let plan = crate::checks::plan(
+                repo,
+                &cfg,
+                &crate::checks::What::Tests {
+                    files: parsed.failing_files,
+                },
+            )?;
+            // Always a fresh run: a cached result would not test flakiness.
+            meta_out.rerun = Some(self.enqueue_check(plan, &cfg, follow)?);
+        }
+        let i = self.index(&id)?;
+        let mut j = self.jobs[i].clone();
+        j.check = Some(meta_out);
+        self.store.save(&j)?;
+        self.jobs[i] = j;
+        Ok(())
+    }
+
+    fn job_output(&self, id: &str) -> String {
+        let read = |s: &str| std::fs::read(self.dir(id).join(s)).unwrap_or_default();
+        let mut out = String::from_utf8_lossy(&read("stdout")).into_owned();
+        out.push('\n');
+        out.push_str(&String::from_utf8_lossy(&read("stderr")));
+        out
+    }
+
+    fn parse_job(&self, j: &Job) -> crate::parse::Parsed {
+        let parser = j.check.as_ref().map_or("generic", |c| c.parser.as_str());
+        crate::parse::parse(
+            parser,
+            &self.job_output(&j.id),
+            j.state == JobState::Succeeded,
+        )
+    }
+
+    /// The agent-facing result: compact, versioned, with one quotable summary line.
+    fn shaped_result(&self, id: &str) -> Result<Value> {
+        let j = &self.jobs[self.index(id)?];
+        let what = j.kind().trim_start_matches("check:").to_string();
+        let target = j.check.as_ref().map_or(String::new(), |c| {
+            format!(" ({}@{})", c.repo_name, &c.commit[..c.commit.len().min(9)])
+        });
+        let log =
+            json!({"path": self.dir(id).join("stdout"), "stderr": self.dir(id).join("stderr")});
+        if !j.terminal() {
+            let pos = self.snapshot(id)?["position"].clone();
+            return Ok(
+                json!({"v":1,"kind":"job","data":{"id":id,"state":j.state,"position":pos,"host":j.host},
+                "summary": format!("{what} {}{target}", j.state),
+                "guidance": format!("not finished; wait {id}, or do other work and check back")}),
+            );
+        }
+        let mut parsed = self.parse_job(j);
+        let mut baseline = json!(null);
+        let mut flaky: Vec<String> = Vec::new();
+        let mut tail = String::new();
+        if let Some(meta) = &j.check {
+            if let Some(b) = meta.baseline.as_deref().and_then(|b| self.index(b).ok()) {
+                let bj = &self.jobs[b];
+                if bj.terminal() {
+                    let base = self.parse_job(bj);
+                    let (new, old) =
+                        crate::parse::tag_against_base(&mut parsed.failures, &base.failures);
+                    baseline = json!({"commit": meta.baseline_commit, "state": "done", "id": bj.id, "new": new, "also_on_base": old});
+                    tail = format!(
+                        "{new} new, {old} also fail on {}",
+                        meta.baseline_commit
+                            .as_deref()
+                            .map_or("base", |c| &c[..c.len().min(9)])
+                    );
+                } else {
+                    baseline =
+                        json!({"commit": meta.baseline_commit, "state": "pending", "id": bj.id});
+                    tail = "baseline pending".into();
+                }
+            }
+            if let Some(r) = meta.rerun.as_deref().and_then(|r| self.index(r).ok()) {
+                if self.jobs[r].state == JobState::Succeeded {
+                    flaky = parsed.failures.iter().map(|f| f.key.clone()).collect();
+                }
+            }
+        }
+        let status = match j.state {
+            JobState::Succeeded => "passed",
+            JobState::Failed if !flaky.is_empty() => "passed_flaky",
+            JobState::Failed => "failed",
+            other => other.as_str(),
+        };
+        let first = parsed.failures.first().map(|f| {
+            let at = f.file.as_ref().map_or(String::new(), |file| match f.line {
+                Some(l) => format!(" ({file}:{l})"),
+                None => format!(" ({file})"),
+            });
+            format!("{}{at}", f.key.split(':').next().unwrap_or(&f.key))
+        });
+        let n = parsed.failures.len();
+        let summary = match status {
+            "passed" => format!(
+                "{what} passed{target} on {}",
+                j.host.as_deref().unwrap_or("local")
+            ),
+            "passed_flaky" => format!("{what} passed on re-run: {n} flaky{target}"),
+            "failed" => format!(
+                "{what} failed: {n} failure{}{}{}{target}",
+                if n == 1 { "" } else { "s" },
+                first.map_or(String::new(), |f| format!(", first {f}")),
+                if tail.is_empty() {
+                    String::new()
+                } else {
+                    format!("; {tail}")
+                }
+            ),
+            other => format!(
+                "{what} {other} after {}s (attempt {}/{}){target}",
+                j.outcome.as_ref().map_or(0, |o| o.elapsed_ms / 1000),
+                j.attempt,
+                j.max_attempts
+            ),
+        };
+        let guidance = match status {
+            "passed" => "nothing to do".to_string(),
+            "passed_flaky" => "flaky tests; consider fixing or quarantining them".into(),
+            "failed" if baseline["state"] == "pending" => {
+                format!(
+                    "fix the failures; wait {} for the baseline to see which are new",
+                    baseline["id"].as_str().unwrap_or("")
+                )
+            }
+            "failed" => "fix the failures marked new; also_on_base ones predate this change".into(),
+            _ => "the job was stopped; see the log, or raise --timeout / memory".into(),
+        };
+        Ok(json!({"v":1,"kind":"result","data":{
+            "id": id, "state": j.state, "status": status, "host": j.host,
+            "attempts": j.attempt, "duration_s": j.outcome.as_ref().map(|o| o.elapsed_ms / 1000),
+            "exit_code": j.outcome.as_ref().and_then(|o| o.exit_code),
+            "check": j.check, "suites": [{"name": what, "status": status, "count": n, "failures": parsed.failures}],
+            "baseline": baseline, "flaky": flaky, "log": log},
+            "summary": summary, "guidance": guidance}))
+    }
+
     /// A remote job runs under a local supervisor whose command is `jobq __remote`. The
     /// job's real spec goes to the host; the local spec only supervises the ssh helper.
     fn remote_spec(
@@ -790,6 +1173,7 @@ impl Server {
             self.store.save(&j)?;
             self.jobs[i] = j;
             self.redact(id);
+            self.after_check(i)?;
         } else if j.active() {
             j.cancellation_requested = true;
             j.state = JobState::Cancelling;
@@ -1142,6 +1526,16 @@ fn recover<H: crate::process_tree::Host + Clone>(
         store.save(j)?;
     }
     Ok(())
+}
+
+#[derive(Clone)]
+struct CheckOptions {
+    priority: Priority,
+    labels: Vec<String>,
+    session: Option<String>,
+    keep: bool,
+    want_baseline: bool,
+    for_job: Option<String>,
 }
 
 pub fn run(
@@ -1794,6 +2188,7 @@ mod recovery_tests {
             kind: None,
             repo: None,
             host: None,
+            check: None,
         };
         let ctx = crate::model::Context {
             command: CommandSpec::Exec {

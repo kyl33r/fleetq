@@ -268,6 +268,7 @@ mod tests {
             kind: None,
             repo: Some("github.com/acme/web".into()),
             host: None,
+            check: None,
             helper_pid: None,
             helper_token: None,
         }

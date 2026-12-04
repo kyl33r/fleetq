@@ -178,6 +178,7 @@ mod tests {
             kind: None,
             repo: None,
             host: None,
+            check: None,
         }
     }
     #[test]

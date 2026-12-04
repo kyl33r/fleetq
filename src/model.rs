@@ -269,11 +269,43 @@ pub struct Job {
     /// The host the job runs or ran on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// Set for intent-level checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<CheckMeta>,
     #[serde(skip)]
     pub helper_pid: Option<i32>,
     #[serde(skip)]
     pub helper_token: Option<u64>,
 }
+/// What a check job checks, and its related jobs (baseline run, flaky re-run).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CheckMeta {
+    pub key: String,
+    pub repo_name: String,
+    #[serde(skip_serializing)]
+    pub repo_path: String,
+    pub commit: String,
+    pub tree: String,
+    pub check: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    pub parser: String,
+    /// Compare failures with the same check on the merge base.
+    #[serde(default)]
+    pub want_baseline: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_commit: Option<String>,
+    /// The baseline run's job id, once started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<String>,
+    /// For a baseline or re-run job: the job it serves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_job: Option<String>,
+    /// The re-run of failing tests (flaky detection), once started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerun: Option<String>,
+}
+
 fn one() -> u32 {
     1
 }
@@ -407,6 +439,30 @@ pub enum Request {
     /// Mark a session alive. Any submit with a session also counts.
     Heartbeat {
         session: String,
+    },
+    /// Queue an intent-level check of a repository at a commit.
+    Check {
+        /// The caller's repository (any path inside its worktree).
+        repo_path: String,
+        #[serde(default)]
+        commit: Option<String>,
+        /// A check name, `tests:<file,file>` or `tests:touched`.
+        what: String,
+        #[serde(default)]
+        priority: Priority,
+        #[serde(default)]
+        labels: Vec<String>,
+        #[serde(default)]
+        session: Option<String>,
+        #[serde(default)]
+        keep: bool,
+        /// Compare failures with the base commit (default true).
+        #[serde(default)]
+        baseline: Option<bool>,
+    },
+    /// A job's shaped result: suites, failures, baseline comparison, flaky tests.
+    Result {
+        id: String,
     },
     /// Stage by stage, why a job is waiting or where it would run.
     Explain {

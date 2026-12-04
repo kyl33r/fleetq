@@ -488,6 +488,7 @@ mod tests {
             kind: None,
             repo: None,
             host: None,
+            check: None,
             helper_pid: None,
             helper_token: None,
         }
