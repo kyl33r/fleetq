@@ -15,8 +15,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        include:
+          - os: ubuntu-latest
+          # Intel macOS: a separate runner pool from Apple Silicon, so a shortage of
+          # arm64 runners cannot block CI. It exercises the same macOS code paths.
+          - os: macos-15-intel
+          # Apple Silicon when capacity allows; never blocks the result.
+          - os: macos-latest
+            optional: true
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.optional == true }}
     timeout-minutes: 35
     env:
       PYTHONDONTWRITEBYTECODE: '1'
