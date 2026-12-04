@@ -36,10 +36,41 @@ impl Verdict {
 #[derive(Debug, Clone)]
 pub struct HostView {
     pub name: String,
+    pub tags: Vec<String>,
+    /// `linux`, `macos`; None until the host has been probed.
+    pub os: Option<String>,
+    /// Concurrent jobs this host runs.
+    pub runners: usize,
     /// Jobs currently holding a runner on this host.
     pub active: usize,
+    /// Of those, jobs labelled `heavy`, and how many heavy jobs it may run.
+    pub active_heavy: usize,
+    pub heavy_runners: Option<usize>,
     /// Memory that can still be reserved on this host.
     pub free_memory: u64,
+    /// Live facts, or why they are unavailable. None: not probed (the local host without
+    /// room limits).
+    pub facts: Option<Result<crate::hosts::Facts, String>>,
+    pub max_load: Option<f64>,
+    pub min_free_disk: Option<u64>,
+}
+impl HostView {
+    /// The single local host of a daemon without `[[hosts]]`.
+    pub fn local(active: usize, free_memory: u64, runners: usize) -> Self {
+        Self {
+            name: "local".into(),
+            tags: Vec::new(),
+            os: Some(std::env::consts::OS.into()),
+            runners,
+            active,
+            active_heavy: 0,
+            heavy_runners: None,
+            free_memory,
+            facts: None,
+            max_load: None,
+            min_free_disk: None,
+        }
+    }
 }
 
 /// One waiting job the Order stage offers for placement.
@@ -100,20 +131,93 @@ impl Pipeline {
                 raise_after_ms: cfg.priority_aging_ms,
             }),
             limit: vec![
-                Box::new(RunnerSlots {
-                    runners: cfg.runners,
-                }),
+                Box::new(RunnerSlots),
+                Box::new(HeavySlots),
                 Box::new(MemoryReservation),
+                Box::new(Room),
             ],
         }
     }
 
+    /// jobq's policy plus the daemon's placement rules.
+    pub fn with_rules(cfg: &Config) -> Self {
+        let mut p = Self::local(cfg);
+        let rules = crate::rules::Rules(cfg.rules.clone());
+        p.admit.push(Box::new(rules.clone()));
+        p.filter.push(Box::new(rules.clone()));
+        p.score.push(Box::new(rules));
+        p
+    }
+
+    /// Admit stages, then placeability: a job every host filters out is refused now,
+    /// naming the rule that excluded each host, instead of waiting forever.
     pub fn admit(&self, job: &Job, hosts: &[HostView]) -> Verdict {
-        self.admit
+        if let Some(v) = self
+            .admit
             .iter()
             .map(|a| a.admit(job, hosts))
             .find(|v| !v.passed())
+        {
+            return v;
+        }
+        if hosts.is_empty() || !self.ranked_hosts(job, hosts).is_empty() {
+            return Verdict::Pass;
+        }
+        let why: Vec<String> = hosts
+            .iter()
+            .map(|h| match self.filter_verdict(job, h) {
+                Verdict::Reject { rule, reason } => format!("{}: {rule} ({reason})", h.name),
+                Verdict::Pass => format!("{}: allowed", h.name),
+            })
+            .collect();
+        Verdict::reject(
+            "no_host",
+            format!("no host can run this job; {}", why.join("; ")),
+        )
+    }
+
+    fn filter_verdict(&self, job: &Job, host: &HostView) -> Verdict {
+        self.filter
+            .iter()
+            .map(|f| f.keep(job, host))
+            .find(|v| !v.passed())
             .unwrap_or(Verdict::Pass)
+    }
+
+    /// Stage by stage, why a job would or would not start on each host now.
+    pub fn explain(&self, job: &Job, hosts: &[HostView]) -> serde_json::Value {
+        let ranked = self.ranked_hosts(job, hosts);
+        let verdict = |v: Verdict| match v {
+            Verdict::Pass => serde_json::json!({"ok": true}),
+            Verdict::Reject { rule, reason } => {
+                serde_json::json!({"ok": false, "rule": rule, "reason": reason})
+            }
+        };
+        let per_host: Vec<_> = hosts
+            .iter()
+            .enumerate()
+            .map(|(i, h)| {
+                let limits: Vec<_> = self
+                    .limit
+                    .iter()
+                    .map(|l| l.allow(job, h))
+                    .filter(|v| !v.passed())
+                    .map(verdict)
+                    .collect();
+                serde_json::json!({
+                    "host": h.name,
+                    "filter": verdict(self.filter_verdict(job, h)),
+                    "score": self.score.iter().map(|s| s.score(job, h)).sum::<i64>(),
+                    "rank": ranked.iter().position(|r| *r == i).map(|p| p + 1),
+                    "limits": limits,
+                    "can_start_now": ranked.contains(&i) && self.fits(job, h),
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "admit": verdict(self.admit(job, hosts)),
+            "hosts": per_host,
+        })
     }
 
     /// Hosts this job may run on at all, best first.
@@ -259,19 +363,80 @@ impl Order for TieredOrder {
 }
 
 /// At most `runners` jobs hold a runner on a host at once.
-pub struct RunnerSlots {
-    pub runners: usize,
-}
+pub struct RunnerSlots;
 impl Limit for RunnerSlots {
     fn allow(&self, _job: &Job, host: &HostView) -> Verdict {
-        if host.active < self.runners {
+        if host.active < host.runners {
             Verdict::Pass
         } else {
             Verdict::reject(
                 "runner_slots",
-                format!("{} of {} runners busy", host.active, self.runners),
+                format!("{} of {} runners busy", host.active, host.runners),
             )
         }
+    }
+}
+
+/// Jobs labelled `heavy` are limited separately (`heavy_runners`).
+pub struct HeavySlots;
+impl Limit for HeavySlots {
+    fn allow(&self, job: &Job, host: &HostView) -> Verdict {
+        match host.heavy_runners {
+            Some(cap) if job.heavy() && host.active_heavy >= cap => Verdict::reject(
+                "heavy_slots",
+                format!("{} of {cap} heavy runners busy", host.active_heavy),
+            ),
+            _ => Verdict::Pass,
+        }
+    }
+}
+
+/// Live room on the host: reachable, load under the limit, enough available memory,
+/// cgroup headroom and free disk for this job.
+pub struct Room;
+impl Limit for Room {
+    fn allow(&self, job: &Job, host: &HostView) -> Verdict {
+        let facts = match &host.facts {
+            None => return Verdict::Pass,
+            Some(Err(e)) => return Verdict::reject("room", format!("host unreachable: {e}")),
+            Some(Ok(f)) => f,
+        };
+        let max_load = host.max_load.unwrap_or(facts.cores as f64);
+        if facts.load1 >= max_load {
+            return Verdict::reject(
+                "room",
+                format!("1-min load {:.2} >= {max_load}", facts.load1),
+            );
+        }
+        if facts.available_memory_bytes < job.max_memory_bytes {
+            return Verdict::reject(
+                "room",
+                format!(
+                    "{} bytes available, job needs {}",
+                    facts.available_memory_bytes, job.max_memory_bytes
+                ),
+            );
+        }
+        if let Some(room) = facts.cgroup_room_bytes {
+            if room < job.max_memory_bytes {
+                return Verdict::reject(
+                    "room",
+                    format!(
+                        "cgroup headroom {room} bytes, job needs {}",
+                        job.max_memory_bytes
+                    ),
+                );
+            }
+        }
+        if let Some(min) = host.min_free_disk {
+            if facts.free_disk_bytes < min {
+                return Verdict::reject(
+                    "room",
+                    format!("free disk {} < {min} bytes", facts.free_disk_bytes),
+                );
+            }
+        }
+        Verdict::Pass
     }
 }
 
@@ -320,6 +485,9 @@ mod tests {
             attempt: 1,
             max_attempts: 1,
             history: Vec::new(),
+            kind: None,
+            repo: None,
+            host: None,
             helper_pid: None,
             helper_token: None,
         }
@@ -327,8 +495,7 @@ mod tests {
     fn host(name: &str, active: usize, free_memory: u64) -> HostView {
         HostView {
             name: name.into(),
-            active,
-            free_memory,
+            ..HostView::local(active, free_memory, 1)
         }
     }
     struct Only(&'static str);
@@ -357,10 +524,7 @@ mod tests {
             filter,
             score,
             order: Box::new(BucketOrder { aging_ms: u64::MAX }),
-            limit: vec![
-                Box::new(RunnerSlots { runners: 1 }),
-                Box::new(MemoryReservation),
-            ],
+            limit: vec![Box::new(RunnerSlots), Box::new(MemoryReservation)],
         }
     }
 

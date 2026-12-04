@@ -1,4 +1,8 @@
-use crate::env::EnvPolicy;
+use crate::{
+    env::EnvPolicy,
+    hosts::HostConfig,
+    rules::{Rule, RuleConfig},
+};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
@@ -65,6 +69,10 @@ pub struct FileConfig {
     pub stall_requires_pressure: bool,
     /// Attempts per job by default; a watchdog kill with attempts left is retried at low priority.
     pub max_attempts: u32,
+    /// Execution hosts. Empty: the local machine only, with `runners`.
+    pub hosts: Vec<HostConfig>,
+    /// Placement rules, evaluated as pipeline stages.
+    pub rules: Vec<RuleConfig>,
 }
 impl Default for FileConfig {
     fn default() -> Self {
@@ -91,6 +99,8 @@ impl Default for FileConfig {
             stall_min_cpu: "1s".into(),
             stall_requires_pressure: true,
             max_attempts: 2,
+            hosts: Vec::new(),
+            rules: Vec::new(),
         }
     }
 }
@@ -118,6 +128,9 @@ pub struct Config {
     pub stall_min_cpu_ms: u64,
     pub stall_requires_pressure: bool,
     pub max_attempts: u32,
+    pub hosts: Vec<HostConfig>,
+    #[serde(skip_serializing)]
+    pub rules: Vec<Rule>,
     pub cpu_count: usize,
     pub physical_memory_bytes: u64,
 }
@@ -199,6 +212,34 @@ impl Config {
                     "max_attempts must be 1..5"
                 );
                 raw.max_attempts
+            },
+            hosts: {
+                let hosts = if raw.hosts.is_empty() {
+                    vec![HostConfig::local("local", runners)]
+                } else {
+                    raw.hosts.clone()
+                };
+                for (i, h) in hosts.iter().enumerate() {
+                    h.validate().with_context(|| format!("hosts[{i}]"))?;
+                    ensure!(
+                        !hosts[..i].iter().any(|o| o.name == h.name),
+                        "hosts[{i}]: duplicate host name {}",
+                        h.name
+                    );
+                }
+                ensure!(
+                    hosts.iter().filter(|h| h.is_local()).count() <= 1,
+                    "at most one host may omit ssh (the local machine)"
+                );
+                hosts
+            },
+            rules: {
+                let names: Vec<String> = if raw.hosts.is_empty() {
+                    vec!["local".into()]
+                } else {
+                    raw.hosts.iter().map(|h| h.name.clone()).collect()
+                };
+                crate::rules::compile(&raw.rules, &names)?
             },
             cpu_count,
             physical_memory_bytes,

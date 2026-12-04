@@ -260,6 +260,15 @@ pub struct Job {
     /// Earlier attempts that were killed and retried.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<AttemptRecord>,
+    /// `check:<what>` for intent-level checks; None is a raw `run` job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Repository identity for checks (normalized origin URL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// The host the job runs or ran on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     #[serde(skip)]
     pub helper_pid: Option<i32>,
     #[serde(skip)]
@@ -293,6 +302,13 @@ impl JobState {
 impl Job {
     pub fn queued(&self) -> bool {
         self.state == JobState::Queued
+    }
+    pub fn kind(&self) -> &str {
+        self.kind.as_deref().unwrap_or("run")
+    }
+    /// Heavy jobs count against a host's `heavy_runners`.
+    pub fn heavy(&self) -> bool {
+        self.labels.iter().any(|l| l == "heavy")
     }
     pub fn active(&self) -> bool {
         self.state.is_active()

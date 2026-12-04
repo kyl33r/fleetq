@@ -202,6 +202,9 @@ impl Server {
                         1
                     },
                     history: Vec::new(),
+                    kind: None,
+                    repo: None,
+                    host: None,
                 };
                 self.store.insert(&mut j, &token, &context)?;
                 let id = j.id.clone();
@@ -1651,6 +1654,9 @@ mod recovery_tests {
             attempt: 1,
             max_attempts: 1,
             history: Vec::new(),
+            kind: None,
+            repo: None,
+            host: None,
         };
         let ctx = crate::model::Context {
             command: CommandSpec::Exec {

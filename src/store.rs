@@ -175,6 +175,9 @@ mod tests {
             attempt: 1,
             max_attempts: 1,
             history: Vec::new(),
+            kind: None,
+            repo: None,
+            host: None,
         }
     }
     #[test]
