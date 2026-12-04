@@ -127,7 +127,7 @@ impl Server {
                 let next_cursor = more.then(|| selected.last().unwrap().sequence.to_string());
                 let rows: Vec<_> = selected
                     .into_iter()
-                    .map(|j| json!({"job":j,"estimate":estimates.get(&j.id)}))
+                    .map(|j| json!({"job":j.public_view().unwrap_or_default(),"estimate":estimates.get(&j.id)}))
                     .collect();
                 let mut result = json!({"snapshot_at_ms":self.now(),"jobs":rows,"maintenance":self.maintenance_status()});
                 if paged {

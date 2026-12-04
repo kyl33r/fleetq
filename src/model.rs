@@ -285,7 +285,9 @@ pub struct Job {
 pub struct CheckMeta {
     pub key: String,
     pub repo_name: String,
-    #[serde(skip_serializing)]
+    /// The caller's repository on the coordinator. Persisted (cleanup and follow-ups
+    /// need it after a restart) but left out of API replies.
+    #[serde(default)]
     pub repo_path: String,
     pub commit: String,
     pub tree: String,
@@ -340,6 +342,14 @@ impl JobState {
 }
 
 impl Job {
+    /// The job as API replies show it: without coordinator-local paths.
+    pub fn public_view(&self) -> serde_json::Result<serde_json::Value> {
+        let mut v = serde_json::to_value(self)?;
+        if let Some(check) = v.get_mut("check").and_then(|c| c.as_object_mut()) {
+            check.remove("repo_path");
+        }
+        Ok(v)
+    }
     pub fn queued(&self) -> bool {
         self.state == JobState::Queued
     }

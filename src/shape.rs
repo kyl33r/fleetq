@@ -149,7 +149,7 @@ impl Shaper for AgentShaper {
             "id": id, "state": j.state, "status": status, "host": j.host,
             "attempts": j.attempt, "duration_s": j.outcome.as_ref().map(|o| o.elapsed_ms / 1000),
             "exit_code": j.outcome.as_ref().and_then(|o| o.exit_code),
-            "check": j.check, "suites": [{"name": what, "status": status, "count": n, "failures": parsed.failures}],
+            "check": j.public_view().ok().and_then(|v| v.get("check").cloned()), "suites": [{"name": what, "status": status, "count": n, "failures": parsed.failures}],
             "baseline": baseline, "flaky": flaky, "log": log},
             "summary": summary, "guidance": guidance})
     }

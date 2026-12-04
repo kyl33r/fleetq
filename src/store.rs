@@ -322,4 +322,38 @@ mod tests {
             99
         );
     }
+
+    #[test]
+    fn a_check_job_survives_a_store_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("jobs.sqlite")).unwrap();
+        let mut j = job("check-1");
+        j.check = Some(crate::model::CheckMeta {
+            key: "k".into(),
+            repo_name: "web".into(),
+            repo_path: "/work/web".into(),
+            commit: "c0".into(),
+            tree: "t0".into(),
+            check: "typecheck".into(),
+            files: Vec::new(),
+            parser: crate::checks::Parser::Tsc,
+            want_baseline: true,
+            baseline_commit: None,
+            baseline: None,
+            for_job: None,
+            rerun: None,
+        });
+        let ctx = Context {
+            command: CommandSpec::Exec {
+                argv: vec!["/usr/bin/true".into()],
+            },
+            cwd: "/".into(),
+            env: Default::default(),
+            umask: None,
+        };
+        store.insert(&mut j, "t", &ctx).unwrap();
+        let loaded = store.jobs().unwrap();
+        assert_eq!(loaded[0].check.as_ref().unwrap().repo_path, "/work/web");
+        assert!(j.public_view().unwrap()["check"].get("repo_path").is_none());
+    }
 }

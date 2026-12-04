@@ -122,7 +122,7 @@ impl Server {
         } else {
             self.estimates()
         };
-        let mut v = serde_json::to_value(j)?;
+        let mut v = j.public_view()?;
         v["snapshot_at_ms"] = json!(self.now());
         v["maintenance"] = self.maintenance_status();
         v["memory_metric"] = json!(native::MEMORY_METRIC);
