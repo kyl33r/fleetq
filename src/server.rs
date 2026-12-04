@@ -887,8 +887,10 @@ impl Server {
             let _ = git(&["update-ref", "-d", &format!("refs/jobq/{id}")]);
             anyhow::bail!("refused by {rule}: {reason}");
         }
-        self.store
-            .insert(&mut j, &format!("check-{id}"), &context)?;
+        if let Err(e) = self.store.insert(&mut j, &format!("check-{id}"), &context) {
+            let _ = git(&["update-ref", "-d", &format!("refs/jobq/{id}")]);
+            return Err(e);
+        }
         self.jobs.push(j);
         Ok(id)
     }
@@ -1273,7 +1275,9 @@ impl Server {
                 .map(|j| j.id.clone())
                 .collect();
             for id in ids {
-                self.cancel_job(&id)?;
+                if let Err(e) = self.cancel_job(&id) {
+                    eprintln!("session {session}: cancel {id}: {e:#}");
+                }
             }
         }
         Ok(())
@@ -2027,9 +2031,11 @@ mod maintenance_tests {
         });
         assert!(refused.is_err());
         drop(s);
-        for entry in std::fs::read_dir(tmp.path()).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_file() {
+        let mut pending = vec![tmp.path().to_path_buf()];
+        while let Some(path) = pending.pop() {
+            if path.is_dir() {
+                pending.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            } else {
                 let bytes = std::fs::read(&path).unwrap();
                 let text = String::from_utf8_lossy(&bytes);
                 assert!(

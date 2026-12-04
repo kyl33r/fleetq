@@ -175,6 +175,7 @@ impl External {
         });
         let v = run_external(&self.argv, &input, self.timeout)?;
         if let Ok(mut c) = self.cache.lock() {
+            c.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(60));
             c.insert(key, (Instant::now(), v.clone()));
         }
         Ok(v)
@@ -194,10 +195,20 @@ fn run_external(
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| format!("start {}: {e}", argv[0]))?;
-    let _ = child
-        .stdin
-        .take()
-        .map(|mut s| s.write_all(input.to_string().as_bytes()));
+    // Feed stdin and drain stdout on threads, so neither a command that never reads its
+    // input nor one with large output can block past the deadline.
+    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    let payload = input.to_string();
+    std::thread::spawn(move || {
+        let _ = stdin.write_all(payload.as_bytes());
+    });
+    let stdout = child.stdout.take().ok_or("no stdout")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = String::new();
+        let _ = stdout.take(64 * 1024).read_to_string(&mut out);
+        let _ = tx.send(out);
+    });
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
@@ -210,13 +221,11 @@ fn run_external(
             }
         }
     }
-    let mut out = String::new();
-    child
-        .stdout
-        .take()
-        .map(|mut s| s.read_to_string(&mut out))
-        .transpose()
-        .map_err(|e| e.to_string())?;
+    let out = rx
+        .recv_timeout(
+            deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(50),
+        )
+        .map_err(|_| "no output".to_string())?;
     serde_json::from_str(out.trim()).map_err(|e| format!("bad output {out:?}: {e}"))
 }
 
@@ -312,7 +321,8 @@ fn compile_one(r: &RuleConfig, name: &str, host_names: &[String]) -> Result<Rule
             "external.fail must be closed or open"
         );
         let timeout = crate::config::duration(&x.timeout).context("external.timeout")?;
-        ensure!(timeout <= 10_000, "external.timeout must be at most 10s");
+        // Dispatch waits on external stages, so keep them short.
+        ensure!(timeout <= 2_000, "external.timeout must be at most 2s");
         Effect::External(External {
             argv: x.command.clone(),
             filter: x.stage == "filter",
@@ -488,7 +498,7 @@ mod tests {
             .unwrap();
         let s = script.to_str().unwrap();
         let r = rules(&format!(
-            "[[rules]]\nname=\"ext-filter\"\nexternal={{command=[\"{s}\"],stage=\"filter\"}}\n[[rules]]\nname=\"ext-score\"\nexternal={{command=[\"{s}\"],stage=\"score\"}}\n[[rules]]\nname=\"broken\"\nwhen={{labels=\"x\"}}\nexternal={{command=[\"/nonexistent\"],stage=\"filter\"}}"
+            "[[rules]]\nname=\"ext-filter\"\nexternal={{command=[\"{s}\"],stage=\"filter\",timeout=\"2s\"}}\n[[rules]]\nname=\"ext-score\"\nexternal={{command=[\"{s}\"],stage=\"score\",timeout=\"2s\"}}\n[[rules]]\nname=\"broken\"\nwhen={{labels=\"x\"}}\nexternal={{command=[\"/nonexistent\"],stage=\"filter\"}}"
         ))
         .unwrap();
         let j = job(&[], Priority::Normal);

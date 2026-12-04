@@ -84,7 +84,7 @@ pub fn run(host_json: &str, local_dir: &Path) -> Result<i32> {
     );
     let (abs_dir, home, path, user, shell) = (lines[0], lines[1], lines[2], lines[3], lines[4]);
     // Raw jobs start in a fresh scratch directory; checks set an absolute remote cwd.
-    if !spec.context.cwd.starts_with(abs_dir) {
+    if !Path::new(&spec.context.cwd).starts_with(abs_dir) {
         spec.context.cwd = format!("{abs_dir}/work");
     }
     let env = &mut spec.context.env;
@@ -130,10 +130,12 @@ pub fn run(host_json: &str, local_dir: &Path) -> Result<i32> {
     let rdir = abs_dir.to_string();
     let outcome = supervise(&host, &rdir);
     let fetched = fetch(&host, &rdir, local_dir);
-    let _ = ssh_output(&host, &format!("rm -rf {}", shell_word(&rdir)), None);
+    if fetched.is_ok() {
+        // Keep the remote directory when the fetch failed, so its logs are not lost.
+        let _ = ssh_output(&host, &format!("rm -rf {}", shell_word(&rdir)), None);
+    }
     outcome?;
-    let result = fetched?;
-    Ok(result)
+    fetched
 }
 
 fn git(path: &str, args: &[&str]) -> Result<Vec<u8>> {
@@ -196,8 +198,8 @@ fn sync_commit(
     ssh_output(
         host,
         &format!(
-            "b=$(mktemp) && cat > \"$b\" && git -C {q} fetch -q \"$b\" '+{r}:{r}'; rc=$?; rm -f \"$b\"; exit $rc",
-            r = reference
+            "b=$(mktemp) && cat > \"$b\" && git -C {q} fetch -q \"$b\" {spec}; rc=$?; rm -f \"$b\"; exit $rc",
+            spec = shell_word(&format!("+{reference}:{reference}"))
         ),
         Some(&bytes),
     )?;

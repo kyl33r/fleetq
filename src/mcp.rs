@@ -82,6 +82,9 @@ struct CheckParams {
     labels: Vec<String>,
     /// Compare failures with the base branch's merge base (default true).
     baseline: Option<bool>,
+    /// Keep running if this agent session expires.
+    #[serde(default)]
+    keep: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -471,7 +474,7 @@ impl Adapter {
 #[tool_router]
 impl Adapter {
     #[tool(
-        description = "Submit a noninteractive job and return its durable ID immediately. Require absolute cwd, a stable submission_token, and exactly one of argv/shell. Requested timeout rounds up to a queue whose limit is the execution deadline; waiting does not consume it. Omitted limits use daemon defaults (10s and 4GiB by default). Emergency jobs use available capacity without preemption; aged jobs can precede them. Retry an uncertain submission with the same token. Adapter disconnection never cancels an accepted job. A maintenance error means this request accepted no new job; retain the token and payload and retry after admission reopens. Retained accepted tokens still return their jobs. Emergency priority does not bypass maintenance."
+        description = "Submit a noninteractive job and return its durable ID immediately. Require absolute cwd, a stable submission_token, and exactly one of argv/shell. Requested timeout rounds up to a queue whose limit is the execution deadline; waiting does not consume it. Omitted limits use daemon defaults (10s and 4GiB by default). Emergency jobs use available capacity without preemption; aged jobs can precede them. Retry an uncertain submission with the same token. A dropped request never cancels an accepted job; jobs belong to this connection's session and are cancelled once its heartbeat has stopped for the daemon's session_ttl, unless submitted with keep. A maintenance error means this request accepted no new job; retain the token and payload and retry after admission reopens. Retained accepted tokens still return their jobs. Emergency priority does not bypass maintenance."
     )]
     async fn jobq_submit(&self, Parameters(p): Parameters<SubmitParams>) -> CallToolResult {
         let token = p.submission_token.clone();
@@ -502,7 +505,7 @@ impl Adapter {
                 priority: p.priority,
                 labels: p.labels,
                 session: Some(self.session.to_string()),
-                keep: false,
+                keep: p.keep,
                 baseline: p.baseline,
             })
             .await,

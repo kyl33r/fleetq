@@ -9,7 +9,7 @@ env_allow = ["NODE_OPTIONS"]
 
 [[hosts]]
 name = "mac"
-ssh = "me@mac-mini"
+ssh = "me@build-mac"
 ssh_options = ["-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/jobq-%C", "-o", "ControlPersist=10m"]
 bin = "~/.local/bin/jobq"
 tags = ["macos", "push", "credentials"]

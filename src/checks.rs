@@ -317,13 +317,13 @@ cd "$wt"
     );
     for step in setup {
         s.push_str(&format!(
-            "echo \"== setup: {}\" >&2\n{step}\n",
-            step.replace('"', "'")
+            "printf '%s\\n' {} >&2\n{step}\n",
+            quote(&format!("== setup: {step}"))
         ));
     }
     s.push_str(&format!(
-        "echo \"== check: {}\" >&2\n{command}\n",
-        command.replace('"', "'")
+        "printf '%s\\n' {} >&2\n{command}\n",
+        quote(&format!("== check: {command}"))
     ));
     s
 }
@@ -416,6 +416,17 @@ mod tests {
         .unwrap();
         assert!(t.heavy, "more files than heavy_over");
         assert!(t.script.contains("bun test 'a b.test.ts' 'c.test.ts'"));
+        // A hostile file name is quoted in the command and never expanded in progress output.
+        let evil = plan(
+            at(),
+            &cfg,
+            &What::Tests {
+                files: vec!["$(touch pwned).test.ts".into()],
+            },
+        )
+        .unwrap();
+        assert!(!evil.script.contains("\"== check"), "{}", evil.script);
+        assert!(evil.script.contains("'$(touch pwned).test.ts'"));
         let again = plan(
             at(),
             &cfg,

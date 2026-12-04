@@ -13,7 +13,9 @@ See the README for live-safe checks and maintenance procedures.
 
 Preserve direct argument boundaries, stable submission tokens, durable acceptance,
 process identity checks, cleanup accounting, and CLI/MCP compatibility. A wait
-ending or an adapter disconnecting must never cancel its jobs.
+ending or a dropped request must never cancel a job. Jobs carry their submitter's
+session: once a session's heartbeat has stopped for `session_ttl`, its queued jobs
+(and running jobs not submitted with `keep`) are cancelled.
 
 Do not commit runtime state, credentials, build output, or validation receipts.
 Keep changes focused and document any new public behavior.

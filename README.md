@@ -41,7 +41,7 @@ queue and identity-checked process-tree supervision are the foundation of this f
 
    [[hosts]]
    name = "mac"
-   ssh = "me@mac-mini"
+   ssh = "me@build-mac"
    bin = "~/.local/bin/jobq"
    tags = ["macos", "push"]
    runners = 3
@@ -87,7 +87,7 @@ queue and identity-checked process-tree supervision are the foundation of this f
 4. Give agents the MCP server (stdio):
 
    ```json
-   {"mcpServers": {"jobq": {"command": "/Users/me/.local/bin/jobq", "args": ["mcp"]}}}
+   {"mcpServers": {"jobq": {"command": "/home/me/.local/bin/jobq", "args": ["mcp"]}}}
    ```
 
 5. Check something, from inside the repository:

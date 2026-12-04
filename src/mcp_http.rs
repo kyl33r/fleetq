@@ -90,14 +90,17 @@ fn authorize(scopes: &Scopes, body: &[u8]) -> std::result::Result<(), String> {
         }
         let tool = m["params"]["name"].as_str().unwrap_or("");
         let (needed, allowed) = match tool {
-            "jobq_submit" => ("submit", scopes.submit),
+            "jobq_submit" | "jobq_check" => ("submit", scopes.submit),
             "jobq_cancel" => ("cancel", scopes.cancel),
-            _ => ("read", scopes.read),
+            "jobq_status" | "jobq_jobs" | "jobq_queues" | "jobq_logs" | "jobq_wait"
+            | "jobq_wait_many" | "jobq_result" | "jobq_explain" => ("read", scopes.read),
+            // Deny by default: a new tool must be classified before tokens can call it.
+            _ => return Err(format!("tool {tool} is not available over HTTP")),
         };
         if !allowed {
             return Err(format!("token lacks the {needed} scope for {tool}"));
         }
-        if tool == "jobq_submit" {
+        if needed == "submit" {
             for label in m["params"]["arguments"]["labels"]
                 .as_array()
                 .into_iter()
@@ -275,6 +278,8 @@ pub fn run(socket: PathBuf, umask: u32, options: Options) -> Result<()> {
         );
     }
     let adapter = crate::mcp::Adapter::new(socket, crate::client::inherited_env()?, umask);
+    // All HTTP clients share this adapter's session; it lives as long as the adapter.
+    adapter.keep_session_alive();
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async move {
         let gate = Arc::new(Gate { tokens: tokens.clone(), origins: options.allowed_origins.iter().filter_map(|s| origin(s)).collect() });
         let mut config = StreamableHttpServerConfig::default().enforce_origin_validation();
@@ -354,6 +359,10 @@ mod tests {
         assert!(authorize(&r, &call("jobq_status", serde_json::json!([]))).is_ok());
         assert!(authorize(&r, &call("jobq_submit", serde_json::json!([]))).is_err());
         assert!(authorize(&r, &call("jobq_cancel", serde_json::json!([]))).is_err());
+        assert!(authorize(&r, &call("jobq_check", serde_json::json!([]))).is_err());
+        assert!(authorize(&p, &call("jobq_check", serde_json::json!(["billed"]))).is_err());
+        assert!(authorize(&p, &call("jobq_check", serde_json::json!(["push"]))).is_ok());
+        assert!(authorize(&p, &call("jobq_future_tool", serde_json::json!([]))).is_err());
         assert!(authorize(&p, &call("jobq_submit", serde_json::json!(["push"]))).is_ok());
         assert!(authorize(&p, &call("jobq_submit", serde_json::json!(["billed"]))).is_err());
         assert!(authorize(&r, br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).is_ok());
