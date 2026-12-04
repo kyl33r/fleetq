@@ -155,7 +155,13 @@ impl Server {
                 validate_context(&context)?;
                 for (k, v) in &env_overrides {
                     crate::config::validate_env(k, v)?;
+                    self.cfg.env_policy.check_override(k, v)?;
                 }
+                // The caller's captured environment is never stored as-is.
+                context.env = self
+                    .cfg
+                    .env_policy
+                    .filter_inherited(std::mem::take(&mut context.env));
                 context.env.extend(self.cfg.env.clone());
                 context.env.extend(env_overrides);
                 let mut j = Job {
@@ -1074,6 +1080,13 @@ mod maintenance_tests {
             power: Default::default(),
         }
     }
+    /// A daemon configured to accept credentials (allow_secret_env), where
+    /// redaction of finished jobs is the remaining protection.
+    fn secret_server(dir: &Path) -> Server {
+        let mut s = server(dir);
+        s.cfg.env_policy = crate::env::EnvPolicy::new(&["API_KEY".into()], true);
+        s
+    }
     fn submit(dir: &Path, token: &str) -> Request {
         Request::Submit {
             token: token.into(),
@@ -1089,6 +1102,71 @@ mod maintenance_tests {
             max_memory_bytes: Some(1024),
             emergency: false,
             env_overrides: Default::default(),
+        }
+    }
+    #[test]
+    fn caller_secrets_never_reach_the_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = server(tmp.path());
+        let secret = "sk-live-0123456789abcdefSECRETVALUE";
+        let Request::Submit {
+            token,
+            mut context,
+            timeout_ms,
+            max_memory_bytes,
+            emergency,
+            ..
+        } = submit(tmp.path(), "env")
+        else {
+            unreachable!()
+        };
+        context.env = std::collections::BTreeMap::from([
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("OPENAI_API_KEY".into(), secret.into()),
+            ("HOME".into(), secret.into()),
+            ("UNRELATED".into(), "kept-out".into()),
+        ]);
+        s.handle(Request::Submit {
+            token,
+            context,
+            timeout_ms,
+            max_memory_bytes,
+            emergency,
+            env_overrides: Default::default(),
+        })
+        .unwrap();
+        let refused = s.handle(Request::Submit {
+            token: "override".into(),
+            context: match submit(tmp.path(), "x") {
+                Request::Submit { context, .. } => context,
+                _ => unreachable!(),
+            },
+            timeout_ms: Some(1000),
+            max_memory_bytes: Some(1024),
+            emergency: false,
+            env_overrides: std::collections::BTreeMap::from([(
+                "DEPLOY_TOKEN".into(),
+                secret.into(),
+            )]),
+        });
+        assert!(refused.is_err());
+        drop(s);
+        for entry in std::fs::read_dir(tmp.path()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                let bytes = std::fs::read(&path).unwrap();
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(
+                    !text.contains(secret),
+                    "secret leaked into {}",
+                    path.display()
+                );
+                assert!(
+                    !text.contains("kept-out"),
+                    "unlisted env leaked into {}",
+                    path.display()
+                );
+            }
         }
     }
     #[test]
@@ -1158,7 +1236,7 @@ mod maintenance_tests {
     #[test]
     fn queued_env_is_kept_until_cancel_before_run_redacts_it() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut s = server(tmp.path());
+        let mut s = secret_server(tmp.path());
         let id = s.handle(submit_with_secret(tmp.path(), "t")).unwrap()["id"]
             .as_str()
             .unwrap()
@@ -1175,7 +1253,7 @@ mod maintenance_tests {
     #[test]
     fn launch_failure_redacts_env() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut s = server(tmp.path());
+        let mut s = secret_server(tmp.path());
         native::private_dir(&tmp.path().join("jobs")).unwrap();
         let id = s.handle(submit_with_secret(tmp.path(), "t")).unwrap()["id"]
             .as_str()
@@ -1194,7 +1272,7 @@ mod maintenance_tests {
     #[test]
     fn startup_sweep_redacts_only_terminal_jobs() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut s = server(tmp.path());
+        let mut s = secret_server(tmp.path());
         native::private_dir(&tmp.path().join("jobs")).unwrap();
         let mut ids = vec![];
         for token in ["done", "running", "queued"] {

@@ -45,6 +45,7 @@ memory_cap = "{cap}"
 aging_after = "{aging}"
 monitor_interval = "20ms"
 log_cap = "1KiB"
+env_allow = ["JOBQ_*"]
 [env]
 JOBQ_TEST_OVERRIDE = "server"
 ''')
@@ -106,8 +107,9 @@ JOBQ_TEST_OVERRIDE = "server"
 
 def test(f):
     # Real client, direct argv boundaries, exported env, cwd, and override precedence.
-    env = dict(os.environ, JOBQ_TEST_OVERRIDE="client", JOBQ_CLIENT_ONLY="captured")
-    code = "import os,sys,json; print(json.dumps([os.getcwd(),os.environ['JOBQ_TEST_OVERRIDE'],os.environ['JOBQ_CLIENT_ONLY'],sys.argv[1]]))"
+    # Only allowlisted names (env_allow = JOBQ_*) cross from the caller into the job.
+    env = dict(os.environ, JOBQ_TEST_OVERRIDE="client", JOBQ_CLIENT_ONLY="captured", UNLISTED_VAR="must-not-pass")
+    code = "import os,sys,json; print(json.dumps([os.getcwd(),os.environ['JOBQ_TEST_OVERRIDE'],os.environ['JOBQ_CLIENT_ONLY'],sys.argv[1],os.environ.get('UNLISTED_VAR')]))"
     cmd = [str(BIN), "--socket", str(f.sock), "--json", "submit", "--env", "JOBQ_TEST_OVERRIDE=explicit", "--", sys.executable, "-c", code, "arg with spaces;$HOME"]
     cli = subprocess.run(cmd, cwd=f.root, env=env, check=True, capture_output=True)
     j = json.loads(cli.stdout)
@@ -132,7 +134,7 @@ def test(f):
         f.wait(job)
     f.configure()
     f.rpc("reload")
-    assert json.loads(f.logs(j)) == [str(f.root), "explicit", "captured", "arg with spaces;$HOME"]
+    assert json.loads(f.logs(j)) == [str(f.root), "explicit", "captured", "arg with spaces;$HOME", None]
     original_mask = os.umask(0o027)
     try:
         mask_job = subprocess.run([str(BIN), "--socket", str(f.sock), "--json", "submit", "--", sys.executable, "-c", "open('job-created-file','w').close()"], cwd=f.root, capture_output=True, check=True)

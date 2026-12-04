@@ -1,3 +1,4 @@
+use crate::env::EnvPolicy;
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
@@ -48,6 +49,10 @@ pub struct FileConfig {
     pub max_pending: usize,
     pub performance_while_running: bool,
     pub env: BTreeMap<String, String>,
+    /// Names a job may inherit from its caller, beyond the built-in allowlist.
+    pub env_allow: Vec<String>,
+    /// Let credential-shaped values through. Only for hosts trusted with secrets.
+    pub allow_secret_env: bool,
 }
 impl Default for FileConfig {
     fn default() -> Self {
@@ -66,6 +71,8 @@ impl Default for FileConfig {
             max_pending: 10000,
             performance_while_running: false,
             env: BTreeMap::new(),
+            env_allow: Vec::new(),
+            allow_secret_env: false,
         }
     }
 }
@@ -85,6 +92,8 @@ pub struct Config {
     pub performance_while_running: bool,
     #[serde(skip_serializing)]
     pub env: BTreeMap<String, String>,
+    #[serde(skip_serializing)]
+    pub env_policy: EnvPolicy,
     pub cpu_count: usize,
     pub physical_memory_bytes: u64,
 }
@@ -132,6 +141,12 @@ impl Config {
         for (k, v) in &raw.env {
             validate_env(k, v)?;
         }
+        for name in &raw.env_allow {
+            ensure!(
+                !name.is_empty() && !name.contains(['=', '\0']),
+                "invalid env_allow entry {name:?}"
+            );
+        }
         Ok(Self {
             queues_ms,
             default_timeout_ms,
@@ -145,6 +160,7 @@ impl Config {
             max_pending: raw.max_pending,
             performance_while_running: raw.performance_while_running,
             env: raw.env,
+            env_policy: EnvPolicy::new(&raw.env_allow, raw.allow_secret_env),
             cpu_count,
             physical_memory_bytes,
         })
