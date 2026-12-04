@@ -29,8 +29,92 @@ pub struct Options {
     pub allow_remote_http: bool,
 }
 
+/// What one bearer token may do. A token line without scopes keeps full access.
+#[derive(Clone, PartialEq, Eq)]
+struct Scopes {
+    read: bool,
+    submit: bool,
+    cancel: bool,
+    /// Labels a submission may carry; "*" allows any.
+    labels: Vec<String>,
+}
+impl Scopes {
+    fn full() -> Self {
+        Self {
+            read: true,
+            submit: true,
+            cancel: true,
+            labels: vec!["*".into()],
+        }
+    }
+    fn parse(raw: &str) -> Result<Self> {
+        let mut s = Self {
+            read: false,
+            submit: false,
+            cancel: false,
+            labels: Vec::new(),
+        };
+        for scope in raw.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+            match scope {
+                "read" => s.read = true,
+                "submit" => s.submit = true,
+                "cancel" => s.cancel = true,
+                _ => match scope.strip_prefix("label:") {
+                    Some(label) if !label.is_empty() => s.labels.push(label.into()),
+                    _ => anyhow::bail!(
+                        "unknown token scope {scope:?}; use read, submit, cancel or label:<name>"
+                    ),
+                },
+            }
+        }
+        Ok(s)
+    }
+    fn may_label(&self, label: &str) -> bool {
+        self.labels.iter().any(|l| l == "*" || l == label)
+    }
+}
+
+/// Scope a JSON-RPC message needs: tools/call is checked per tool; everything else
+/// (initialize, tools/list, notifications) needs only a valid token.
+fn authorize(scopes: &Scopes, body: &[u8]) -> std::result::Result<(), String> {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Ok(()); // Not JSON: rmcp rejects it.
+    };
+    let messages = match value {
+        serde_json::Value::Array(items) => items,
+        single => vec![single],
+    };
+    for m in messages {
+        if m["method"] != "tools/call" {
+            continue;
+        }
+        let tool = m["params"]["name"].as_str().unwrap_or("");
+        let (needed, allowed) = match tool {
+            "jobq_submit" => ("submit", scopes.submit),
+            "jobq_cancel" => ("cancel", scopes.cancel),
+            _ => ("read", scopes.read),
+        };
+        if !allowed {
+            return Err(format!("token lacks the {needed} scope for {tool}"));
+        }
+        if tool == "jobq_submit" {
+            for label in m["params"]["arguments"]["labels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|l| l.as_str())
+            {
+                if !scopes.may_label(label) {
+                    return Err(format!("token lacks scope label:{label}"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 // Never derive Debug: credentials must not enter diagnostics.
-struct Tokens(Vec<[u8; 32]>);
+struct Tokens(Vec<([u8; 32], Scopes)>);
 impl Tokens {
     fn load(path: &Path) -> Result<Self> {
         let file = OpenOptions::new()
@@ -54,10 +138,14 @@ impl Tokens {
     }
     fn parse(raw: &str) -> Result<Self> {
         let mut keys = Vec::new();
-        for line in raw.lines().filter(|s| !s.is_empty()) {
-            ensure!((32..=256).contains(&line.len()) && line.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'),
-                "each MCP token must be 32..256 URL-safe characters; generate random tokens, one per line");
-            keys.push(Sha256::digest(line.as_bytes()).into());
+        for line in raw.lines().filter(|s| !s.trim().is_empty()) {
+            let (token, scopes) = match line.split_once(char::is_whitespace) {
+                Some((token, scopes)) => (token, Scopes::parse(scopes)?),
+                None => (line, Scopes::full()),
+            };
+            ensure!((32..=256).contains(&token.len()) && token.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'),
+                "each MCP token must be 32..256 URL-safe characters; generate random tokens, one per line, optionally followed by scopes");
+            keys.push((Sha256::digest(token.as_bytes()).into(), scopes));
         }
         ensure!(
             !keys.is_empty() && keys.len() <= 64,
@@ -65,29 +153,26 @@ impl Tokens {
         );
         Ok(Self(keys))
     }
-    fn verify(&self, headers: &HeaderMap) -> bool {
+    /// The scopes of the presented bearer token, or None when it is not valid.
+    fn verify(&self, headers: &HeaderMap) -> Option<Scopes> {
         let mut values = headers.get_all(header::AUTHORIZATION).iter();
-        let Some(value) = values.next() else {
-            return false;
-        };
+        let value = values.next()?;
         if values.next().is_some() {
-            return false;
+            return None;
         }
-        let Ok(value) = value.to_str() else {
-            return false;
-        };
-        let Some((scheme, token)) = value.split_once(' ') else {
-            return false;
-        };
+        let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
         if !scheme.eq_ignore_ascii_case("Bearer") || !(32..=256).contains(&token.len()) {
-            return false;
+            return None;
         }
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-        let mut matches = subtle::Choice::from(0);
-        for key in &self.0 {
-            matches |= key.ct_eq(&digest);
+        // Compare against every key in constant time; keep the match's scopes.
+        let mut found = None;
+        for (key, scopes) in &self.0 {
+            if bool::from(key.ct_eq(&digest)) {
+                found = Some(scopes.clone());
+            }
         }
-        bool::from(matches)
+        found
     }
 }
 
@@ -136,14 +221,23 @@ async fn authenticate(State(gate): State<Arc<Gate>>, request: Request, next: Nex
                 .into_response();
         }
     }
-    let authorized = gate
+    let scopes = gate
         .tokens
         .read()
         .ok()
-        .and_then(|keys| keys.as_ref().map(|k| k.verify(request.headers())))
-        .unwrap_or(false);
-    let mut response = if authorized {
-        next.run(request).await
+        .and_then(|keys| keys.as_ref().and_then(|k| k.verify(request.headers())));
+    let mut response = if let Some(scopes) = scopes {
+        let (parts, body) = request.into_parts();
+        match axum::body::to_bytes(body, 1024 * 1024).await {
+            Err(_) => (StatusCode::PAYLOAD_TOO_LARGE, "Request body too large\n").into_response(),
+            Ok(bytes) => match authorize(&scopes, &bytes) {
+                Err(why) => (StatusCode::FORBIDDEN, format!("Forbidden: {why}\n")).into_response(),
+                Ok(()) => {
+                    next.run(Request::from_parts(parts, axum::body::Body::from(bytes)))
+                        .await
+                }
+            },
+        }
     } else {
         (
             StatusCode::UNAUTHORIZED,
@@ -236,21 +330,51 @@ mod tests {
         }
     }
     #[test]
+    fn scoped_tokens_limit_tools_and_labels() {
+        let reader = "r".repeat(40);
+        let pusher = "p".repeat(40);
+        let keys =
+            Tokens::parse(&format!("{reader} read\n{pusher} read,submit,label:push\n")).unwrap();
+        let scopes = |t: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                header::AUTHORIZATION,
+                format!("Bearer {t}").parse().unwrap(),
+            );
+            keys.verify(&h).unwrap()
+        };
+        let call = |tool: &str, labels: serde_json::Value| {
+            serde_json::to_vec(
+                &serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":tool,"arguments":{"labels":labels}}}),
+            )
+            .unwrap()
+        };
+        let (r, p) = (scopes(&reader), scopes(&pusher));
+        assert!(authorize(&r, &call("jobq_status", serde_json::json!([]))).is_ok());
+        assert!(authorize(&r, &call("jobq_submit", serde_json::json!([]))).is_err());
+        assert!(authorize(&r, &call("jobq_cancel", serde_json::json!([]))).is_err());
+        assert!(authorize(&p, &call("jobq_submit", serde_json::json!(["push"]))).is_ok());
+        assert!(authorize(&p, &call("jobq_submit", serde_json::json!(["billed"]))).is_err());
+        assert!(authorize(&r, br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).is_ok());
+        assert!(Tokens::parse(&format!("{reader} root")).is_err());
+    }
+    #[test]
     fn token_validation_and_private_file() {
         let key = "a".repeat(43);
         let keys = Tokens::parse(&format!("{key}\n{}\n", "b".repeat(43))).unwrap();
         let mut headers = HeaderMap::new();
-        assert!(!keys.verify(&headers));
+        assert!(keys.verify(&headers).is_none());
         headers.insert(
             header::AUTHORIZATION,
             format!("Bearer {key}").parse().unwrap(),
         );
-        assert!(keys.verify(&headers));
+        assert!(keys.verify(&headers) == Some(Scopes::full()));
         headers.append(
             header::AUTHORIZATION,
             format!("Bearer {key}").parse().unwrap(),
         );
-        assert!(!keys.verify(&headers));
+        assert!(keys.verify(&headers).is_none());
         for value in ["", "short", &"x ".repeat(32)] {
             assert!(Tokens::parse(value).is_err());
         }
