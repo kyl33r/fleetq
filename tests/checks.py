@@ -45,9 +45,13 @@ def config(remote_bin):
     return f"""
 [[hosts]]
 name = "here"
+# Placement tests: CI runners are often loaded above their core count.
+max_load = 1000
 runners = 3
 [[hosts]]
 name = "far"
+# Placement tests: CI runners are often loaded above their core count.
+max_load = 1000
 ssh = "far-host"
 bin = "{remote_bin}"
 runners = 2

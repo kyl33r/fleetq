@@ -22,9 +22,13 @@ exec /bin/sh -c "$*"
 HOSTS = f"""
 [[hosts]]
 name = "here"
+# Placement tests: CI runners are often loaded above their core count.
+max_load = 1000
 runners = 1
 [[hosts]]
 name = "far"
+# Placement tests: CI runners are often loaded above their core count.
+max_load = 1000
 ssh = "far-host"
 bin = "{BIN}"
 tags = ["linux-box"]
