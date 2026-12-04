@@ -4,6 +4,9 @@
 
 First release of the fork: an agent-first offloader across several hosts.
 
+- Composition-first core: the server is split by concern (handlers, placement,
+  lifecycle, checks, recovery). The job store sits behind a `JobStore` trait, execution
+  behind an `Executor` trait (local, ssh), and result shaping behind a `Shaper` trait.
 - Scheduling is a pipeline of stage traits: Admit, Filter, Score, Order, Limit. jobq's
   bucket policy is the built-in order, with high/normal/low priority tiers and aging.
 - Hosts (`[[hosts]]`): the local machine and ssh destinations. Live facts (load, RAM,
