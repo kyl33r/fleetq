@@ -1,64 +1,31 @@
 use crate::{
     config::Config,
     model::{Job, JobState},
+    pipeline::{HostView, Pipeline},
 };
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::HashMap;
 
-fn lane(j: &Job) -> (bool, u64) {
-    if j.emergency {
-        (true, 0)
-    } else {
-        (false, j.queue_limit_ms)
-    }
+/// The local host as the pipeline sees it.
+fn local_host(active: usize, free_memory: u64) -> [HostView; 1] {
+    [HostView {
+        name: "local".into(),
+        active,
+        free_memory,
+    }]
 }
 
 /// All selection, including ETA simulation, uses this one policy.
-pub fn select(jobs: &[Job], cfg: &Config, now: u64, free_memory: u64) -> Option<usize> {
-    let mut heads: BTreeMap<(bool, u64), usize> = BTreeMap::new();
-    for (i, j) in jobs.iter().enumerate().filter(|(_, j)| j.queued()) {
-        let key = lane(j);
-        heads
-            .entry(key)
-            .and_modify(|old| {
-                if jobs[*old].sequence > j.sequence {
-                    *old = i;
-                }
-            })
-            .or_insert(i);
-    }
-    choose_head(
-        jobs,
-        &heads.values().copied().collect::<Vec<_>>(),
-        cfg,
-        now,
-        free_memory,
-    )
-}
-
-fn choose_head(
+pub fn select(
     jobs: &[Job],
-    heads: &[usize],
     cfg: &Config,
     now: u64,
+    active: usize,
     free_memory: u64,
 ) -> Option<usize> {
-    let aged = heads
-        .iter()
-        .copied()
-        .filter(|i| now.saturating_sub(jobs[*i].submitted_at_ms) >= cfg.aging_ms)
-        .min_by_key(|i| jobs[*i].sequence);
-    if let Some(i) = aged {
-        return (jobs[i].max_memory_bytes <= free_memory).then_some(i);
-    }
-    if let Some(i) = heads.iter().copied().find(|i| jobs[*i].emergency) {
-        return (jobs[i].max_memory_bytes <= free_memory).then_some(i);
-    }
-    heads
-        .iter()
-        .copied()
-        .filter(|i| jobs[*i].max_memory_bytes <= free_memory)
-        .min_by_key(|i| jobs[*i].queue_limit_ms)
+    Pipeline::local(cfg)
+        .next(jobs, &local_host(active, free_memory), now)
+        .map(|p| p.index)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -133,17 +100,6 @@ fn simulate(
     let mut jobs: Vec<_> = jobs.iter().filter(|j| !j.terminal()).cloned().collect();
     let mut result = HashMap::new();
     let mut active = Vec::<(usize, u64)>::new();
-    let mut pending: BTreeMap<(bool, u64), VecDeque<usize>> = BTreeMap::new();
-    let mut ordered: Vec<_> = jobs
-        .iter()
-        .enumerate()
-        .filter(|(_, j)| j.queued())
-        .map(|(i, _)| i)
-        .collect();
-    ordered.sort_by_key(|i| jobs[*i].sequence);
-    for i in ordered {
-        pending.entry(lane(&jobs[i])).or_default().push_back(i);
-    }
     let mut clock = now;
     for (i, j) in jobs.iter().enumerate().filter(|(_, j)| j.active()) {
         let end = now.saturating_add(remaining(j, now, h, historical));
@@ -159,15 +115,14 @@ fn simulate(
     loop {
         let reserved: u64 = active.iter().map(|(i, _)| jobs[*i].max_memory_bytes).sum();
         if active.len() < cfg.runners {
-            let heads: Vec<_> = pending
-                .values()
-                .filter_map(|v| v.front().copied())
-                .collect();
-            if let Some(i) =
-                choose_head(&jobs, &heads, cfg, clock, capacity.saturating_sub(reserved))
-            {
+            if let Some(i) = select(
+                &jobs,
+                cfg,
+                clock,
+                active.len(),
+                capacity.saturating_sub(reserved),
+            ) {
                 let end = clock.saturating_add(remaining(&jobs[i], clock, h, historical));
-                pending.get_mut(&lane(&jobs[i])).unwrap().pop_front();
                 jobs[i].state = JobState::Running;
                 result.insert(
                     jobs[i].id.clone(),
@@ -249,8 +204,8 @@ mod tests {
             job(2, 1000, 1, false),
             job(3, 5000, 2, false),
         ];
-        assert_eq!(select(&j, &c, 0, 3), Some(2));
-        assert_eq!(select(&j, &c, 30000, 3), None);
+        assert_eq!(select(&j, &c, 0, 0, 3), Some(2));
+        assert_eq!(select(&j, &c, 30000, 0, 3), None);
     }
     #[test]
     fn emergency_and_continuous_traffic_aging() {
@@ -260,8 +215,8 @@ mod tests {
             job(2, 1000, 4, true),
             job(3, 1000, 4, false),
         ];
-        assert_eq!(select(&j, &c, 0, 4), Some(1));
-        assert_eq!(select(&j, &c, 30000, 4), Some(0));
+        assert_eq!(select(&j, &c, 0, 0, 4), Some(1));
+        assert_eq!(select(&j, &c, 30000, 0, 4), Some(0));
     }
     #[test]
     fn budget_simulation_respects_memory_and_slots() {
@@ -332,7 +287,7 @@ mod tests {
         crate::server::reconcile(&mut jobs, &c).unwrap();
         assert_eq!(jobs[0].queue_limit_ms, 500);
         assert_eq!(jobs[2].queue_limit_ms, 5000);
-        assert_eq!(select(&jobs, &c, 0, 10), Some(2));
+        assert_eq!(select(&jobs, &c, 0, 0, 10), Some(2));
         let mut too_long = vec![job(4, 700000, 1, false)];
         assert!(crate::server::reconcile(&mut too_long, &c).is_err());
     }

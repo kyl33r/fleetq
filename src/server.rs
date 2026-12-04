@@ -368,6 +368,7 @@ impl Server {
                 &self.jobs,
                 &self.cfg,
                 self.now(),
+                self.runners.len(),
                 self.cfg.memory_cap_bytes.saturating_sub(reserved),
             ) else {
                 break;
