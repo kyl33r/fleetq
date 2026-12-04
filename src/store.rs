@@ -168,6 +168,10 @@ mod tests {
             helper_pid: None,
             helper_token: None,
             reservation_quarantined: false,
+            priority: Default::default(),
+            labels: Vec::new(),
+            session: None,
+            keep: false,
         }
     }
     #[test]

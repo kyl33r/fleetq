@@ -4,7 +4,10 @@
 //! them through [`Pipeline`]. Policies never touch the store or the event loop: they see job
 //! facts and host views and return verdicts, which also makes every decision explainable.
 
-use crate::{config::Config, model::Job};
+use crate::{
+    config::Config,
+    model::{Job, Priority},
+};
 use std::collections::BTreeMap;
 
 /// What a stage says about one job (or one job on one host).
@@ -90,8 +93,11 @@ impl Pipeline {
             admit: Vec::new(),
             filter: Vec::new(),
             score: Vec::new(),
-            order: Box::new(BucketOrder {
-                aging_ms: cfg.aging_ms,
+            order: Box::new(TieredOrder {
+                inner: BucketOrder {
+                    aging_ms: cfg.aging_ms,
+                },
+                raise_after_ms: cfg.priority_aging_ms,
             }),
             limit: vec![
                 Box::new(RunnerSlots {
@@ -164,8 +170,23 @@ pub struct BucketOrder {
 }
 impl Order for BucketOrder {
     fn candidates(&self, jobs: &[Job], now_ms: u64) -> Vec<Candidate> {
+        self.candidates_among(jobs, now_ms, |_| true)
+    }
+}
+impl BucketOrder {
+    /// Candidates among the queued jobs that `include` selects.
+    pub fn candidates_among(
+        &self,
+        jobs: &[Job],
+        now_ms: u64,
+        include: impl Fn(&Job) -> bool,
+    ) -> Vec<Candidate> {
         let mut heads: BTreeMap<(bool, u64), usize> = BTreeMap::new();
-        for (i, j) in jobs.iter().enumerate().filter(|(_, j)| j.queued()) {
+        for (i, j) in jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, j)| j.queued() && include(j))
+        {
             heads
                 .entry(lane(j))
                 .and_modify(|old| {
@@ -202,6 +223,38 @@ impl Order for BucketOrder {
                 blocking: false,
             })
             .collect()
+    }
+}
+
+/// Priority tiers, most urgent first, each ordered by the inner bucket policy. A job is
+/// raised one level per `raise_after_ms` of waiting, so low work is never starved.
+/// A blocking candidate in a higher tier stops lower tiers too.
+pub struct TieredOrder {
+    pub inner: BucketOrder,
+    pub raise_after_ms: u64,
+}
+impl TieredOrder {
+    pub fn effective(&self, job: &Job, now_ms: u64) -> Priority {
+        let waited = now_ms.saturating_sub(job.submitted_at_ms);
+        let steps = waited.checked_div(self.raise_after_ms).unwrap_or(0);
+        (0..steps.min(2)).fold(job.priority, |p, _| p.raised())
+    }
+}
+impl Order for TieredOrder {
+    fn candidates(&self, jobs: &[Job], now_ms: u64) -> Vec<Candidate> {
+        let mut out = Vec::new();
+        for tier in Priority::ALL {
+            for c in self
+                .inner
+                .candidates_among(jobs, now_ms, |j| self.effective(j, now_ms) == tier)
+            {
+                out.push(c);
+                if c.blocking {
+                    return out;
+                }
+            }
+        }
+        out
     }
 }
 
@@ -260,6 +313,10 @@ mod tests {
             stats: Stats::default(),
             outcome: None,
             reservation_quarantined: false,
+            priority: Default::default(),
+            labels: Vec::new(),
+            session: None,
+            keep: false,
             helper_pid: None,
             helper_token: None,
         }
@@ -302,6 +359,27 @@ mod tests {
                 Box::new(MemoryReservation),
             ],
         }
+    }
+
+    #[test]
+    fn priority_tiers_then_fifo_and_aging_raises_low_work() {
+        let order = TieredOrder {
+            inner: BucketOrder { aging_ms: u64::MAX },
+            raise_after_ms: 1000,
+        };
+        let mut jobs = [job(1, 1), job(2, 1), job(3, 1)];
+        jobs[0].priority = Priority::Low;
+        jobs[1].priority = Priority::Normal;
+        jobs[2].priority = Priority::High;
+        let first: Vec<usize> = order.candidates(&jobs, 0).iter().map(|c| c.index).collect();
+        assert_eq!(first, [2, 1, 0]);
+        // After 2s of waiting, the low job (submitted at 0) has been raised to high and is
+        // older than the high job submitted later.
+        jobs[2].submitted_at_ms = 2000;
+        jobs[1].submitted_at_ms = 2000;
+        jobs[0].sequence = 0;
+        assert_eq!(order.effective(&jobs[0], 2000), Priority::High);
+        assert_eq!(order.candidates(&jobs, 2000)[0].index, 0);
     }
 
     #[test]

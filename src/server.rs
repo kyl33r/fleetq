@@ -48,6 +48,8 @@ pub struct Server {
     maintenance: MaintenanceMode,
     scheduling: Value,
     power: crate::power::PowerProfile,
+    /// Last heartbeat per session, in wall-clock ms.
+    sessions: HashMap<String, u64>,
 }
 impl Server {
     fn update_power(&mut self) {
@@ -130,11 +132,19 @@ impl Server {
                 max_memory_bytes,
                 emergency,
                 env_overrides,
+                priority,
+                labels,
+                session,
+                keep,
             } => {
                 ensure!(
                     !token.is_empty() && token.len() <= 256,
                     "token must be 1..256 bytes"
                 );
+                validate_tags(&labels, session.as_deref())?;
+                if let Some(s) = &session {
+                    self.touch_session(s);
+                }
                 if let Some(id) = self.store.token(&token)? {
                     return self.snapshot(&id);
                 }
@@ -180,6 +190,10 @@ impl Server {
                     helper_pid: None,
                     helper_token: None,
                     reservation_quarantined: false,
+                    priority,
+                    labels,
+                    session,
+                    keep,
                 };
                 self.store.insert(&mut j, &token, &context)?;
                 let id = j.id.clone();
@@ -277,27 +291,25 @@ impl Server {
             }
             Request::Maintenance {} => Ok(self.maintenance_status()),
             Request::Cancel { id } => {
-                let i = self.index(&id)?;
-                let mut j = self.jobs[i].clone();
-                if j.queued() {
-                    j.cancellation_requested = true;
-                    let mut o = Outcome::interrupted("withdrawn before execution");
-                    o.state = JobState::Cancelled;
-                    j.state = o.state;
-                    j.outcome = Some(o);
-                    self.store.save(&j)?;
-                    self.jobs[i] = j;
-                    self.redact(&id);
-                } else if j.active() {
-                    j.cancellation_requested = true;
-                    j.state = JobState::Cancelling;
-                    self.store.save(&j)?;
-                    self.jobs[i] = j;
-                    if let Some(r) = self.runners.get_mut(&id) {
-                        let _ = r.control.write_all(b"C");
-                    }
-                }
+                self.cancel_job(&id)?;
                 self.snapshot(&id)
+            }
+            Request::CancelSession { session } => {
+                let ids: Vec<String> = self
+                    .jobs
+                    .iter()
+                    .filter(|j| !j.terminal() && j.session.as_deref() == Some(session.as_str()))
+                    .map(|j| j.id.clone())
+                    .collect();
+                for id in &ids {
+                    self.cancel_job(id)?;
+                }
+                Ok(json!({"session":session,"cancelled":ids}))
+            }
+            Request::Heartbeat { session } => {
+                validate_tags(&[], Some(&session))?;
+                self.touch_session(&session);
+                Ok(json!({"session":session,"ttl_ms":self.cfg.session_ttl_ms}))
             }
             Request::Reload {} => {
                 let cfg = Config::load(self.config_path.as_deref())?;
@@ -534,6 +546,70 @@ impl Server {
         }
         Ok(())
     }
+    /// Withdraw a queued job, or ask a running one to stop. Finished jobs are left as they are.
+    fn cancel_job(&mut self, id: &str) -> Result<()> {
+        let i = self.index(id)?;
+        let mut j = self.jobs[i].clone();
+        if j.queued() {
+            j.cancellation_requested = true;
+            let mut o = Outcome::interrupted("withdrawn before execution");
+            o.state = JobState::Cancelled;
+            j.state = o.state;
+            j.outcome = Some(o);
+            self.store.save(&j)?;
+            self.jobs[i] = j;
+            self.redact(id);
+        } else if j.active() {
+            j.cancellation_requested = true;
+            j.state = JobState::Cancelling;
+            self.store.save(&j)?;
+            self.jobs[i] = j;
+            if let Some(r) = self.runners.get_mut(id) {
+                let _ = r.control.write_all(b"C");
+            }
+        }
+        Ok(())
+    }
+
+    fn touch_session(&mut self, session: &str) {
+        let now = self.now();
+        self.sessions.insert(session.to_string(), now);
+    }
+
+    /// Sessions silent for longer than the TTL lose their queued jobs, and their
+    /// running jobs too unless submitted with `keep`.
+    fn expire_sessions(&mut self) -> Result<()> {
+        let now = self.now();
+        let ttl = self.cfg.session_ttl_ms;
+        for j in &self.jobs {
+            if let Some(s) = &j.session {
+                if !j.terminal() {
+                    self.sessions.entry(s.clone()).or_insert(now);
+                }
+            }
+        }
+        let expired: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, seen)| now.saturating_sub(**seen) > ttl)
+            .map(|(s, _)| s.clone())
+            .collect();
+        for session in expired {
+            self.sessions.remove(&session);
+            let ids: Vec<String> = self
+                .jobs
+                .iter()
+                .filter(|j| j.session.as_deref() == Some(session.as_str()))
+                .filter(|j| j.queued() || (j.active() && !j.keep))
+                .map(|j| j.id.clone())
+                .collect();
+            for id in ids {
+                self.cancel_job(&id)?;
+            }
+        }
+        Ok(())
+    }
+
     fn prune(&mut self) -> Result<()> {
         let cutoff = self.now().saturating_sub(self.cfg.retention_ms);
         let expired: Vec<_> = self
@@ -637,6 +713,18 @@ pub fn reconcile(jobs: &mut [Job], cfg: &Config) -> Result<()> {
     }
     Ok(())
 }
+/// Labels and session ids are short printable tokens.
+fn validate_tags(labels: &[String], session: Option<&str>) -> Result<()> {
+    ensure!(labels.len() <= 32, "at most 32 labels");
+    for t in labels.iter().map(String::as_str).chain(session) {
+        ensure!(
+            !t.is_empty() && t.len() <= 128 && t.chars().all(|c| c.is_ascii_graphic()),
+            "labels and sessions must be 1..128 printable ASCII characters without spaces"
+        );
+    }
+    Ok(())
+}
+
 fn validate_context(ctx: &Context) -> Result<()> {
     ensure!(ctx.umask.is_none_or(|m| m <= 0o777), "invalid umask");
     ensure!(
@@ -881,6 +969,7 @@ pub fn run(
         maintenance,
         scheduling: native::scheduling_diagnostics(),
         power: Default::default(),
+        sessions: HashMap::new(),
     };
     let stop = Arc::new(AtomicBool::new(false));
     for sig in [libc::SIGINT, libc::SIGTERM] {
@@ -903,6 +992,7 @@ pub fn run(
             }
         }
         s.reap()?;
+        s.expire_sessions()?;
         s.power.poll();
         if stopping {
             if s.runners.is_empty() {
@@ -1078,6 +1168,7 @@ mod maintenance_tests {
             maintenance: MaintenanceMode::Running,
             scheduling: json!({}),
             power: Default::default(),
+            sessions: HashMap::new(),
         }
     }
     /// A daemon configured to accept credentials (allow_secret_env), where
@@ -1102,7 +1193,81 @@ mod maintenance_tests {
             max_memory_bytes: Some(1024),
             emergency: false,
             env_overrides: Default::default(),
+            priority: Default::default(),
+            labels: Vec::new(),
+            session: None,
+            keep: false,
         }
+    }
+    fn submit_in(dir: &Path, token: &str, session: &str, keep: bool) -> Request {
+        match submit(dir, token) {
+            Request::Submit {
+                token,
+                context,
+                timeout_ms,
+                max_memory_bytes,
+                emergency,
+                env_overrides,
+                priority,
+                labels,
+                ..
+            } => Request::Submit {
+                token,
+                context,
+                timeout_ms,
+                max_memory_bytes,
+                emergency,
+                env_overrides,
+                priority,
+                labels,
+                session: Some(session.into()),
+                keep,
+            },
+            _ => unreachable!(),
+        }
+    }
+    #[test]
+    fn cancel_session_withdraws_only_that_sessions_jobs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = server(tmp.path());
+        s.handle(submit_in(tmp.path(), "a1", "agent-a", false))
+            .unwrap();
+        s.handle(submit_in(tmp.path(), "a2", "agent-a", false))
+            .unwrap();
+        s.handle(submit_in(tmp.path(), "b1", "agent-b", false))
+            .unwrap();
+        let r = s
+            .handle(Request::CancelSession {
+                session: "agent-a".into(),
+            })
+            .unwrap();
+        assert_eq!(r["cancelled"].as_array().unwrap().len(), 2);
+        let states: Vec<_> = s.jobs.iter().map(|j| j.state).collect();
+        assert_eq!(
+            states,
+            [JobState::Cancelled, JobState::Cancelled, JobState::Queued]
+        );
+    }
+    #[test]
+    fn a_silent_session_expires_but_a_heartbeat_keeps_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = server(tmp.path());
+        s.cfg.session_ttl_ms = 60_000;
+        s.handle(submit_in(tmp.path(), "q", "quiet", false))
+            .unwrap();
+        s.handle(submit_in(tmp.path(), "l", "live", false)).unwrap();
+        // Both sessions were last seen 2 minutes ago; only "live" heartbeats now.
+        for seen in s.sessions.values_mut() {
+            *seen -= 120_000;
+        }
+        s.handle(Request::Heartbeat {
+            session: "live".into(),
+        })
+        .unwrap();
+        s.expire_sessions().unwrap();
+        assert_eq!(s.jobs[0].state, JobState::Cancelled);
+        assert_eq!(s.jobs[1].state, JobState::Queued);
+        assert!(!s.sessions.contains_key("quiet"));
     }
     #[test]
     fn caller_secrets_never_reach_the_store() {
@@ -1133,6 +1298,10 @@ mod maintenance_tests {
             max_memory_bytes,
             emergency,
             env_overrides: Default::default(),
+            priority: Default::default(),
+            labels: Vec::new(),
+            session: None,
+            keep: false,
         })
         .unwrap();
         let refused = s.handle(Request::Submit {
@@ -1148,6 +1317,10 @@ mod maintenance_tests {
                 "DEPLOY_TOKEN".into(),
                 secret.into(),
             )]),
+            priority: Default::default(),
+            labels: Vec::new(),
+            session: None,
+            keep: false,
         });
         assert!(refused.is_err());
         drop(s);
@@ -1222,6 +1395,10 @@ mod maintenance_tests {
             max_memory_bytes,
             emergency,
             env_overrides: [("OVERRIDE_KEY".into(), "override-secret".into())].into(),
+            priority: Default::default(),
+            labels: Vec::new(),
+            session: None,
+            keep: false,
         }
     }
     fn assert_redacted(ctx: &crate::model::Context) {
@@ -1356,6 +1533,10 @@ mod recovery_tests {
             helper_pid: None,
             helper_token: None,
             reservation_quarantined: false,
+            priority: Default::default(),
+            labels: Vec::new(),
+            session: None,
+            keep: false,
         };
         let ctx = crate::model::Context {
             command: CommandSpec::Exec {
@@ -1466,6 +1647,7 @@ mod recovery_tests {
             maintenance: MaintenanceMode::Running,
             scheduling: json!({}),
             power: Default::default(),
+            sessions: HashMap::new(),
         };
         s.prune().unwrap();
         assert_eq!(s.jobs.len(), 1, "quarantined job must not be pruned");

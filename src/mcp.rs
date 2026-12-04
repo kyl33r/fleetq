@@ -1,7 +1,7 @@
 //! A stateless MCP client of the shared daemon. It never owns job lifetimes.
 use crate::{
     client, config,
-    model::{CommandSpec, Context, Request},
+    model::{CommandSpec, Context, Priority, Request},
 };
 use anyhow::{ensure, Result};
 use base64::Engine;
@@ -50,8 +50,18 @@ struct SubmitParams {
     #[serde(default)]
     emergency: bool,
     /// Explicit environment overrides, applied after adapter environment and server TOML.
+    /// Credential-shaped values are refused unless the daemon allows secrets.
     #[serde(default)]
     env: BTreeMap<String, String>,
+    /// high, normal (default) or low. Order is priority, then FIFO.
+    #[serde(default)]
+    priority: Priority,
+    /// Tags placement rules can match, e.g. ["personal"].
+    #[serde(default)]
+    labels: Vec<String>,
+    /// Keep running if this agent session expires; queued work is still withdrawn.
+    #[serde(default)]
+    keep: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -188,16 +198,37 @@ pub(crate) struct Adapter {
     socket: PathBuf,
     env: Arc<BTreeMap<String, String>>,
     umask: u32,
+    /// The agent session this adapter submits under: $JOBQ_SESSION, else one per adapter.
+    session: Arc<str>,
     tool_router: ToolRouter<Self>,
 }
 impl Adapter {
     pub(crate) fn new(socket: PathBuf, env: BTreeMap<String, String>, umask: u32) -> Self {
+        let session = env
+            .get("JOBQ_SESSION")
+            .cloned()
+            .unwrap_or_else(|| format!("mcp-{}", uuid::Uuid::new_v4()));
         Self {
             socket,
             env: Arc::new(env),
             umask,
+            session: session.into(),
             tool_router: Self::tool_router(),
         }
+    }
+    /// Heartbeat the session while this adapter process lives. When the agent's
+    /// MCP connection ends, the heartbeat stops and the daemon expires the session.
+    pub(crate) fn keep_session_alive(&self) {
+        let (socket, session) = (self.socket.clone(), self.session.to_string());
+        std::thread::spawn(move || loop {
+            let _ = client::rpc(
+                &socket,
+                Request::Heartbeat {
+                    session: session.clone(),
+                },
+            );
+            std::thread::sleep(Duration::from_secs(60));
+        });
     }
     async fn rpc(&self, request: Request) -> ToolResponse {
         self.rpc_until(request, Instant::now() + Duration::from_secs(10))
@@ -294,6 +325,10 @@ impl Adapter {
             max_memory_bytes: p.max_memory.as_deref().map(config::bytes).transpose()?,
             emergency: p.emergency,
             env_overrides: p.env,
+            priority: p.priority,
+            labels: p.labels,
+            session: Some(self.session.to_string()),
+            keep: p.keep,
         })
     }
     async fn wait_many_for(&self, p: WaitManyParams) -> ToolResponse {
@@ -556,6 +591,7 @@ pub fn wait_many_cli(socket: PathBuf, params: WaitManyParams) -> Result<Value> {
 
 pub fn run(socket: PathBuf, umask: u32) -> Result<()> {
     let adapter = Adapter::new(socket, client::inherited_env()?, umask);
+    adapter.keep_session_alive();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -599,7 +635,7 @@ mod tests {
             json!(["cwd", "submission_token"])
         );
         let properties = submit.input_schema["properties"].as_object().unwrap();
-        assert_eq!(properties.len(), 9);
+        assert_eq!(properties.len(), 12);
         for field in [
             "cwd",
             "submission_token",
@@ -610,6 +646,9 @@ mod tests {
             "max_memory",
             "emergency",
             "env",
+            "priority",
+            "labels",
+            "keep",
         ] {
             assert!(properties.contains_key(field), "missing {field}");
         }
@@ -647,6 +686,7 @@ mod tests {
             max_memory_bytes,
             emergency,
             env_overrides,
+            ..
         } = a.submission(p).unwrap()
         else {
             panic!()

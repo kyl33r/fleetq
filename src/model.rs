@@ -56,6 +56,40 @@ impl Context {
         changed
     }
 }
+/// Submission priority. Ordering is High first; `Ord` follows declaration order.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Serialize,
+    Deserialize,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    rmcp::schemars::JsonSchema,
+)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(rename_all = "snake_case")]
+pub enum Priority {
+    High,
+    #[default]
+    Normal,
+    Low,
+}
+impl Priority {
+    pub const ALL: [Priority; 3] = [Self::High, Self::Normal, Self::Low];
+    /// One level more urgent (High stays High).
+    pub fn raised(self) -> Self {
+        match self {
+            Self::Low => Self::Normal,
+            _ => Self::High,
+        }
+    }
+}
+
 /// Public job state. Serialized as its snake_case name, so the wire format
 /// is unchanged from the string states it replaces.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -195,6 +229,17 @@ pub struct Job {
     /// stays reserved until a later cleanup attempt confirms it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reservation_quarantined: bool,
+    #[serde(default)]
+    pub priority: Priority,
+    /// Free-form tags from the submitter; placement rules can match them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    /// The submitting agent session. Jobs of a session whose heartbeat stops are cancelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// Keep running when the session expires (queued jobs are still withdrawn).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep: bool,
     #[serde(skip)]
     pub helper_pid: Option<i32>,
     #[serde(skip)]
@@ -251,6 +296,14 @@ pub enum Request {
         emergency: bool,
         #[serde(default)]
         env_overrides: BTreeMap<String, String>,
+        #[serde(default)]
+        priority: Priority,
+        #[serde(default)]
+        labels: Vec<String>,
+        #[serde(default)]
+        session: Option<String>,
+        #[serde(default)]
+        keep: bool,
     },
     Status {
         id: String,
@@ -273,6 +326,14 @@ pub enum Request {
     Maintenance {},
     Cancel {
         id: String,
+    },
+    /// Cancel every unfinished job of a session.
+    CancelSession {
+        session: String,
+    },
+    /// Mark a session alive. Any submit with a session also counts.
+    Heartbeat {
+        session: String,
     },
     Reload {},
     Logs {

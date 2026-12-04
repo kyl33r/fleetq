@@ -150,7 +150,7 @@ def test(f):
         assert not {"oneOf", "anyOf", "allOf"} & submit_schema.keys()
         assert set(submit_schema["properties"]) == {
             "cwd", "submission_token", "argv", "shell", "shell_executable",
-            "timeout", "max_memory", "emergency", "env",
+            "timeout", "max_memory", "emergency", "env", "priority", "labels", "keep",
         }
         assert offline.call("jobq_queues", error=True)["error"]["code"] == "daemon_unavailable"
         failure = offline.call(

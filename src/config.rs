@@ -53,6 +53,10 @@ pub struct FileConfig {
     pub env_allow: Vec<String>,
     /// Let credential-shaped values through. Only for hosts trusted with secrets.
     pub allow_secret_env: bool,
+    /// A session with no heartbeat for this long loses its unfinished jobs.
+    pub session_ttl: String,
+    /// A waiting job is raised one priority level per this much waiting.
+    pub priority_aging: String,
 }
 impl Default for FileConfig {
     fn default() -> Self {
@@ -73,6 +77,8 @@ impl Default for FileConfig {
             env: BTreeMap::new(),
             env_allow: Vec::new(),
             allow_secret_env: false,
+            session_ttl: "20m".into(),
+            priority_aging: "20m".into(),
         }
     }
 }
@@ -94,6 +100,8 @@ pub struct Config {
     pub env: BTreeMap<String, String>,
     #[serde(skip_serializing)]
     pub env_policy: EnvPolicy,
+    pub session_ttl_ms: u64,
+    pub priority_aging_ms: u64,
     pub cpu_count: usize,
     pub physical_memory_bytes: u64,
 }
@@ -161,6 +169,8 @@ impl Config {
             performance_while_running: raw.performance_while_running,
             env: raw.env,
             env_policy: EnvPolicy::new(&raw.env_allow, raw.allow_secret_env),
+            session_ttl_ms: duration(&raw.session_ttl)?,
+            priority_aging_ms: duration(&raw.priority_aging)?,
             cpu_count,
             physical_memory_bytes,
         })

@@ -44,8 +44,25 @@ enum Commands {
         shell: Option<String>,
         #[arg(long = "env")]
         env: Vec<String>,
+        /// high, normal (default) or low. Order is priority, then FIFO.
+        #[arg(long, default_value = "normal")]
+        priority: String,
+        /// Tag the job; placement rules can match labels. Repeatable.
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        /// Agent session; jobs are cancelled when its heartbeat stops. Default $JOBQ_SESSION.
+        #[arg(long, env = "JOBQ_SESSION")]
+        session: Option<String>,
+        /// Keep running if the session expires (queued jobs are still withdrawn).
+        #[arg(long)]
+        keep: bool,
         #[arg(last = true)]
         argv: Vec<String>,
+    },
+    /// Keep a session's jobs alive.
+    Heartbeat {
+        #[arg(long, env = "JOBQ_SESSION")]
+        session: String,
     },
     Status {
         id: String,
@@ -74,8 +91,12 @@ enum Commands {
         #[arg(long)]
         follow: bool,
     },
+    /// Cancel one job, or every unfinished job of a session.
     Cancel {
-        id: String,
+        #[arg(required_unless_present = "session")]
+        id: Option<String>,
+        #[arg(long, conflicts_with = "id")]
+        session: Option<String>,
     },
     Reload,
     /// Close admission and hold queued jobs while active work finishes.
@@ -270,6 +291,10 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
             wait,
             token,
             shell,
+            priority,
+            labels,
+            session,
+            keep,
             env,
             argv,
         } => {
@@ -302,7 +327,7 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
                 overrides.insert(k.into(), v.into());
             }
             let token = token.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            let value=client::rpc(&socket,Request::Submit{token:token.clone(),context,timeout_ms:timeout.as_deref().map(config::duration).transpose()?,max_memory_bytes:max_memory.as_deref().map(config::bytes).transpose()?,emergency,env_overrides:overrides})
+            let value=client::rpc(&socket,Request::Submit{token:token.clone(),context,timeout_ms:timeout.as_deref().map(config::duration).transpose()?,max_memory_bytes:max_memory.as_deref().map(config::bytes).transpose()?,emergency,env_overrides:overrides,priority:parse_priority(&priority)?,labels,session,keep})
                 .with_context(||format!("submission token {token}; if outcome is unknown, retry the same submission with --token {token}"))?;
             if wait {
                 let value = client::wait(&socket, value["id"].as_str().context("missing job id")?)?;
@@ -322,7 +347,12 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
             },
         )?,
         Commands::Queues => client::rpc(&socket, Request::Queues {})?,
-        Commands::Cancel { id } => client::rpc(&socket, Request::Cancel { id })?,
+        Commands::Cancel { id, session } => match (id, session) {
+            (Some(id), _) => client::rpc(&socket, Request::Cancel { id })?,
+            (None, Some(session)) => client::rpc(&socket, Request::CancelSession { session })?,
+            (None, None) => anyhow::bail!("give a job id or --session"),
+        },
+        Commands::Heartbeat { session } => client::rpc(&socket, Request::Heartbeat { session })?,
         Commands::Reload => client::rpc(&socket, Request::Reload {})?,
         Commands::Drain { all, wait } => {
             let mut v = client::rpc(&socket, Request::Drain { all })?;
@@ -448,4 +478,9 @@ fn main() {
             std::process::exit(2);
         }
     }
+}
+
+fn parse_priority(s: &str) -> Result<jobq::model::Priority> {
+    serde_json::from_value(serde_json::Value::String(s.into()))
+        .map_err(|_| anyhow::anyhow!("--priority must be high, normal or low"))
 }
