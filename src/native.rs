@@ -20,6 +20,8 @@ pub struct ProcessUsage {
     pub rss: u64,
     pub footprint: u64,
     pub live: bool,
+    /// User + system CPU time consumed so far, in milliseconds.
+    pub cpu_ms: u64,
 }
 
 /// Identity facts any user may read about any process.

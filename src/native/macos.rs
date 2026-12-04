@@ -132,6 +132,25 @@ pub fn scheduling_diagnostics() -> serde_json::Value {
         "launch_service":std::env::var("XPC_SERVICE_NAME").ok(),
         "note":"Requested QoS is not proof of effective worker QoS or core placement. Use the scheduling probe for workload accounting."})
 }
+/// mach_timebase_info_data_t from <mach/mach_time.h>.
+#[repr(C)]
+struct Timebase {
+    numer: u32,
+    denom: u32,
+}
+unsafe extern "C" {
+    fn mach_timebase_info(info: *mut Timebase) -> libc::c_int;
+}
+/// rusage_info times are mach absolute time units; convert with the timebase.
+fn mach_to_ms(t: u64) -> u64 {
+    let mut tb = Timebase { numer: 0, denom: 0 };
+    // SAFETY: mach_timebase_info only writes the struct it is given.
+    let ok = unsafe { mach_timebase_info(&mut tb) } == 0;
+    if !ok || tb.denom == 0 {
+        return 0;
+    }
+    (u128::from(t) * u128::from(tb.numer) / u128::from(tb.denom) / 1_000_000) as u64
+}
 fn usage(pid: i32) -> std::io::Result<Usage> {
     let mut value = Usage::default();
     // SAFETY: Usage matches the SDK's rusage_info_v0; flavor 0 writes exactly that layout.
@@ -242,6 +261,7 @@ pub fn process_usage(pid: i32) -> std::io::Result<ProcessUsage> {
                         rss: value.resident,
                         footprint: value.footprint,
                         live: value.exit == 0 && info.pbi_status != libc::SZOMB,
+                        cpu_ms: mach_to_ms(value.user.saturating_add(value.system)),
                     })
                 }
                 Err(error) => error,
@@ -253,6 +273,7 @@ pub fn process_usage(pid: i32) -> std::io::Result<ProcessUsage> {
                         rss: 0,
                         footprint: 0,
                         live: false,
+                        cpu_ms: 0,
                     })
                 }
                 Err(gone) if gone.raw_os_error() == Some(libc::ESRCH) => return Err(gone),
@@ -263,6 +284,7 @@ pub fn process_usage(pid: i32) -> std::io::Result<ProcessUsage> {
                             rss: 0,
                             footprint: 0,
                             live: false,
+                            cpu_ms: 0,
                         })
                     }
                     Err(gone) if gone.raw_os_error() == Some(libc::ESRCH) => return Err(gone),

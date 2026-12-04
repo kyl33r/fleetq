@@ -1,3 +1,6 @@
+use crate::watchdog::{
+    self, AlwaysPressure, MemoryCap, Monitor, Observation, OomAttribution, Stall,
+};
 use crate::{
     model::*,
     native,
@@ -319,6 +322,11 @@ fn execute(dir: &Path, spec: &RunSpec) -> Result<Outcome> {
     };
     let mut clock = None;
     let mut stats = Stats::default();
+    let mut oom = OomAttribution {
+        events: watchdog::oom_counter(),
+        baseline: None,
+    };
+    oom.baseline = (oom.events)();
     let monitored = monitor(
         dir,
         spec,
@@ -346,6 +354,9 @@ fn execute(dir: &Path, spec: &RunSpec) -> Result<Outcome> {
     let Reaped { status, usage } = guard.reap().map_err(anyhow::Error::msg)?;
     let exit_code = libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status));
     let signal = libc::WIFSIGNALED(status).then(|| libc::WTERMSIG(status));
+    if let (None, Some(sig)) = (&reason, signal) {
+        reason = oom.on_signal_exit(sig);
+    }
     if reason.is_none() && dir.join("exec_error.json").exists() {
         reason = Some((
             JobState::SpawnFailed,
@@ -420,6 +431,7 @@ fn monitor(
         token,
     })?]);
     let mut reason: Option<(JobState, String)> = None;
+    let mut monitors = watchdog_for(spec);
     let mut root_exited = false;
     let mut next_sample = Duration::ZERO;
     let mut next_report = Duration::ZERO;
@@ -477,22 +489,17 @@ fn monitor(
         }
         if elapsed >= next_sample && !root_exited {
             match guard.tree.as_mut().unwrap().sample() {
-                Ok((rss, footprint, count)) => {
+                Ok(sample) => {
                     stats.sampled_at_ms = wall_ms();
-                    stats.rss_bytes = rss;
-                    stats.footprint_bytes = footprint;
-                    stats.sampled_process_count = count;
-                    stats.peak_sampled_rss_bytes = stats.peak_sampled_rss_bytes.max(rss);
+                    stats.rss_bytes = sample.rss;
+                    stats.footprint_bytes = sample.footprint;
+                    stats.sampled_process_count = sample.count;
+                    stats.peak_sampled_rss_bytes = stats.peak_sampled_rss_bytes.max(sample.rss);
                     stats.peak_sampled_footprint_bytes =
-                        stats.peak_sampled_footprint_bytes.max(footprint);
-                    if footprint > spec.memory_bytes {
-                        reason.get_or_insert((
-                            JobState::MemoryExceeded,
-                            format!(
-                                "sampled process tree {} exceeded cap",
-                                native::MEMORY_METRIC
-                            ),
-                        ));
+                        stats.peak_sampled_footprint_bytes.max(sample.footprint);
+                    let obs = Observation { elapsed, sample };
+                    if let Some(stop) = monitors.iter_mut().find_map(|m| m.observe(&obs)) {
+                        reason.get_or_insert(stop);
                     }
                 }
                 Err(e) => {
@@ -585,6 +592,27 @@ fn monitor(
         unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, wait) };
     }
     Ok(reason)
+}
+
+/// The monitors a job runs under: its memory cap, and stall detection when configured.
+fn watchdog_for(spec: &RunSpec) -> Vec<Box<dyn Monitor>> {
+    let mut monitors: Vec<Box<dyn Monitor>> = vec![Box::new(MemoryCap {
+        cap_bytes: spec.memory_bytes,
+        metric: native::MEMORY_METRIC,
+    })];
+    if let Some(window) = spec.stall_after_ms {
+        let pressure = if spec.stall_requires_pressure {
+            watchdog::host_pressure()
+        } else {
+            Box::new(AlwaysPressure)
+        };
+        monitors.push(Box::new(Stall::new(
+            Duration::from_millis(window),
+            Duration::from_millis(spec.stall_min_cpu_ms),
+            pressure,
+        )));
+    }
+    monitors
 }
 
 #[cfg(test)]

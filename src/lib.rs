@@ -15,3 +15,4 @@ pub mod server;
 pub mod store;
 pub mod supervisor;
 pub mod wait_set;
+pub mod watchdog;

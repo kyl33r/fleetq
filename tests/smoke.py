@@ -37,7 +37,7 @@ class Fixture:
             self.close()
             raise
 
-    def configure(self, runners=1, queues='["150ms", "500ms", "2s", "10s"]', cap="192MiB", aging="300ms"):
+    def configure(self, runners=1, queues='["150ms", "500ms", "2s", "10s"]', cap="192MiB", aging="300ms", extra=""):
         self.config.write_text(f'''queues = {queues}
 default_max_memory = "64MiB"
 runners = {runners}
@@ -46,6 +46,7 @@ aging_after = "{aging}"
 monitor_interval = "20ms"
 log_cap = "1KiB"
 env_allow = ["JOBQ_*"]
+{extra}
 [env]
 JOBQ_TEST_OVERRIDE = "server"
 ''')
@@ -164,6 +165,17 @@ def test(f):
     memcode = "import subprocess,sys,time; subprocess.Popen([sys.executable,'-c','import time; a=bytearray(80*1024*1024); time.sleep(5)']); time.sleep(5)"
     memory = f.submit([sys.executable, "-c", memcode], timeout=2000, memory=48 << 20)
     assert f.wait(memory)["state"] == "memory_exceeded"
+
+    # A tree whose CPU stays flat for the stall window is stopped as stalled, with its
+    # SIGTERM-ignoring child; pressure is not required in this configuration.
+    f.configure(extra='stall_after = "1s"\nstall_min_cpu = "100ms"\nstall_requires_pressure = false')
+    f.rpc("reload")
+    stuck = f.submit(["/bin/sh", "-c", "trap '' TERM; sleep 30 & wait"], timeout=10000)
+    result = f.wait(stuck)
+    assert result["state"] == "stalled", result
+    assert result["outcome"]["elapsed_ms"] < 8000, result
+    f.configure()
+    f.rpc("reload")
 
     # Output flooding stays bounded and never postpones the timeout.
     flood = f.submit([sys.executable, "-c", "import os;\nwhile True: os.write(1,b'x'*8192); os.write(2,b'y'*8192)"], timeout=150)

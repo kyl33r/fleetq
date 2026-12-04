@@ -422,6 +422,9 @@ impl Server {
             memory_bytes: j.max_memory_bytes,
             monitor_ms: self.cfg.monitor_ms,
             log_cap_bytes: self.cfg.log_cap_bytes,
+            stall_after_ms: self.cfg.stall_after_ms,
+            stall_min_cpu_ms: self.cfg.stall_min_cpu_ms,
+            stall_requires_pressure: self.cfg.stall_requires_pressure,
         };
         native::atomic_json(&dir.join("spec.json"), &spec)?;
         let mut child = Command::new(std::env::current_exe()?)
@@ -1466,6 +1469,9 @@ mod maintenance_tests {
                 memory_bytes: 1024,
                 monitor_ms: 100,
                 log_cap_bytes: 1024,
+                stall_after_ms: None,
+                stall_min_cpu_ms: 0,
+                stall_requires_pressure: true,
             };
             native::atomic_json(&dir.join("spec.json"), &spec).unwrap();
             ids.push(id);

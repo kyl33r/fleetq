@@ -142,6 +142,16 @@ impl Host for Native {
     }
 }
 
+/// One census of a tracked process tree. `cpu_ms` covers the processes alive now;
+/// CPU of descendants that already exited is not included.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TreeSample {
+    pub rss: u64,
+    pub footprint: u64,
+    pub count: usize,
+    pub cpu_ms: u64,
+}
+
 /// A positively identified, still-running tracked process.
 pub enum Found {
     Readable(ProcessUsage),
@@ -424,15 +434,16 @@ impl<H: Host> ProcessTree<H> {
         Ok(())
     }
 
-    pub fn sample(&mut self) -> Result<(u64, u64, usize)> {
+    pub fn sample(&mut self) -> Result<TreeSample> {
         self.refresh_with_group(!self.host.sample_by_children())?;
-        let (mut rss, mut footprint, mut count) = (0u64, 0u64, 0usize);
+        let mut s = TreeSample::default();
         for identity in self.identities() {
             match lookup(&self.host, identity)? {
                 Some(Found::Readable(value)) => {
-                    rss = rss.saturating_add(value.rss);
-                    footprint = footprint.saturating_add(value.footprint);
-                    count += 1;
+                    s.rss = s.rss.saturating_add(value.rss);
+                    s.footprint = s.footprint.saturating_add(value.footprint);
+                    s.cpu_ms = s.cpu_ms.saturating_add(value.cpu_ms);
+                    s.count += 1;
                 }
                 // Never turn a sustained denial into a zero-memory sample.
                 Some(Found::Unreadable { .. }) => {
@@ -441,7 +452,7 @@ impl<H: Host> ProcessTree<H> {
                 None => {}
             }
         }
-        Ok((rss, footprint, count))
+        Ok(s)
     }
 
     /// Never signal an identity that disappeared, was replaced by a reused
@@ -595,6 +606,7 @@ pub mod fake {
                     rss: 10,
                     footprint: 20,
                     live: true,
+                    cpu_ms: 0,
                 }),
                 Some(Proc::Foreign { .. }) => Err(io::Error::from_raw_os_error(libc::EPERM)),
                 None => Err(esrch()),
@@ -725,7 +737,7 @@ mod tests {
         host.0.borrow_mut().sample_by_children = true;
         let root = enroll(&host, ROOT, 100);
         let mut tree = ProcessTree::with_host(host.clone(), dir.path(), root).unwrap();
-        assert_eq!(tree.sample().unwrap().2, 2);
+        assert_eq!(tree.sample().unwrap().count, 2);
         assert_eq!(host.0.borrow().group_censuses, 0);
         // Cleanup must still discover an orphan omitted by a racing child list.
         tree.kill().unwrap();

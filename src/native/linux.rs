@@ -47,6 +47,7 @@ struct Stat {
     start: u64,
     state: u32,
     rss_pages: u64,
+    cpu_ticks: u64,
 }
 fn parse_stat(raw: &str) -> io::Result<Stat> {
     // comm can contain spaces, parentheses and newlines. Fields start after
@@ -75,6 +76,9 @@ fn parse_stat(raw: &str) -> io::Result<Stat> {
         start: f[19].parse().map_err(|_| invalid())?,
         state,
         rss_pages: f[21].parse::<i64>().map_err(|_| invalid())?.max(0) as u64,
+        // utime + stime (fields 14 and 15 of /proc/<pid>/stat).
+        cpu_ticks: f[11].parse::<u64>().map_err(|_| invalid())?
+            + f[12].parse::<u64>().map_err(|_| invalid())?,
     })
 }
 fn stat(pid: i32) -> io::Result<Stat> {
@@ -134,6 +138,7 @@ pub fn process_usage(pid: i32) -> io::Result<ProcessUsage> {
         rss,
         footprint: rss,
         live: value.state != PROCESS_ZOMBIE,
+        cpu_ms: value.cpu_ticks.saturating_mul(1000) / tick_rate()?,
     })
 }
 pub fn public_process(pid: i32) -> io::Result<PublicProcess> {

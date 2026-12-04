@@ -57,6 +57,12 @@ pub struct FileConfig {
     pub session_ttl: String,
     /// A waiting job is raised one priority level per this much waiting.
     pub priority_aging: String,
+    /// Stall window: a job whose tree burns under `stall_min_cpu` in this long while
+    /// memory is under pressure is stopped as `stalled`. "off" disables it.
+    pub stall_after: String,
+    pub stall_min_cpu: String,
+    /// Without pressure, a flat-CPU job is waiting, not stalled. Set false to stop it anyway.
+    pub stall_requires_pressure: bool,
 }
 impl Default for FileConfig {
     fn default() -> Self {
@@ -79,6 +85,9 @@ impl Default for FileConfig {
             allow_secret_env: false,
             session_ttl: "20m".into(),
             priority_aging: "20m".into(),
+            stall_after: "5m".into(),
+            stall_min_cpu: "1s".into(),
+            stall_requires_pressure: true,
         }
     }
 }
@@ -102,6 +111,9 @@ pub struct Config {
     pub env_policy: EnvPolicy,
     pub session_ttl_ms: u64,
     pub priority_aging_ms: u64,
+    pub stall_after_ms: Option<u64>,
+    pub stall_min_cpu_ms: u64,
+    pub stall_requires_pressure: bool,
     pub cpu_count: usize,
     pub physical_memory_bytes: u64,
 }
@@ -171,6 +183,12 @@ impl Config {
             env_policy: EnvPolicy::new(&raw.env_allow, raw.allow_secret_env),
             session_ttl_ms: duration(&raw.session_ttl)?,
             priority_aging_ms: duration(&raw.priority_aging)?,
+            stall_after_ms: match raw.stall_after.as_str() {
+                "off" => None,
+                s => Some(duration(s)?),
+            },
+            stall_min_cpu_ms: duration(&raw.stall_min_cpu)?,
+            stall_requires_pressure: raw.stall_requires_pressure,
             cpu_count,
             physical_memory_bytes,
         })

@@ -107,9 +107,13 @@ pub enum JobState {
     SpawnFailed,
     MonitoringFailed,
     Interrupted,
+    /// Little CPU progress for the stall window while memory was under pressure.
+    Stalled,
+    /// Killed by the kernel OOM killer.
+    OomKilled,
 }
 impl JobState {
-    pub const ALL: [JobState; 12] = [
+    pub const ALL: [JobState; 14] = [
         Self::Queued,
         Self::Starting,
         Self::Running,
@@ -122,6 +126,8 @@ impl JobState {
         Self::SpawnFailed,
         Self::MonitoringFailed,
         Self::Interrupted,
+        Self::Stalled,
+        Self::OomKilled,
     ];
     pub fn as_str(self) -> &'static str {
         match self {
@@ -137,6 +143,8 @@ impl JobState {
             Self::SpawnFailed => "spawn_failed",
             Self::MonitoringFailed => "monitoring_failed",
             Self::Interrupted => "interrupted",
+            Self::Stalled => "stalled",
+            Self::OomKilled => "oom_killed",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -159,6 +167,8 @@ impl JobState {
             Self::SpawnFailed => Some(127),
             Self::Cancelled => Some(130),
             Self::Interrupted => Some(131),
+            Self::Stalled => Some(132),
+            Self::OomKilled => Some(133),
             _ => None,
         }
     }
@@ -269,6 +279,15 @@ pub struct RunSpec {
     pub memory_bytes: u64,
     pub monitor_ms: u64,
     pub log_cap_bytes: u64,
+    /// Stall window; None disables stall detection.
+    #[serde(default)]
+    pub stall_after_ms: Option<u64>,
+    /// CPU the tree must burn per stall window to count as progress.
+    #[serde(default)]
+    pub stall_min_cpu_ms: u64,
+    /// Require host memory pressure before calling a flat job stalled.
+    #[serde(default)]
+    pub stall_requires_pressure: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
