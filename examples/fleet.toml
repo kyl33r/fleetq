@@ -1,0 +1,75 @@
+# A two-host fleet: a Mac for privileged and macOS-only work, a shared Linux box for the rest.
+queues = ["1m", "10m", "30m", "45m"]
+default_timeout = "30m"
+default_max_memory = "4GiB"
+max_pending = 8
+max_attempts = 2
+session_ttl = "20m"
+env_allow = ["NODE_OPTIONS"]
+
+[[hosts]]
+name = "mac"
+ssh = "me@mac-mini"
+ssh_options = ["-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/jobq-%C", "-o", "ControlPersist=10m"]
+bin = "~/.local/bin/jobq"
+tags = ["macos", "push", "credentials"]
+runners = 3
+heavy_runners = 1
+min_free_disk = "15GiB"
+
+[[hosts]]
+name = "linux"
+ssh = "me@build-box"
+ssh_options = ["-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/jobq-%C", "-o", "ControlPersist=10m"]
+bin = "~/.local/bin/jobq"
+runners = 3
+heavy_runners = 1
+max_load = 32
+min_free_disk = "15GiB"
+
+# Capability pins: privileged work only where its credentials live.
+[[rules]]
+name = "privileged-on-mac"
+when = { labels = "push|credentials|billed" }
+require = { tags = ["credentials"] }
+
+[[rules]]
+name = "macos-tests-on-mac"
+when = { labels = "macos" }
+require = { os = "macos" }
+
+# Preference: urgent work on the Mac, routine work on the Linux box. Either spills.
+[[rules]]
+name = "urgent-prefers-mac"
+when = { priority = "high" }
+prefer = { host = "mac", weight = 50 }
+
+[[rules]]
+name = "routine-prefers-linux"
+when = { priority = "normal" }
+prefer = { host = "linux", weight = 20 }
+
+[[repos]]
+name = "web"
+match = "github.com/acme/web"
+base = "origin/main"
+setup = ["bun install --frozen-lockfile"]
+touched = ["{dir}/{stem}.test.ts", "{dir}/__tests__/{stem}.test.ts"]
+labels = ["web"]
+
+[repos.checks.typecheck]
+run = "NODE_OPTIONS=--max-old-space-size=8192 bun run typecheck"
+parser = "tsc"
+heavy = true
+timeout = "45m"
+memory = "14GiB"
+
+[repos.checks.lint]
+run = "bun run lint"
+timeout = "15m"
+
+[repos.checks.tests]
+run = "bun test {files}"
+parser = "bun"
+heavy_over = 20
+timeout = "30m"

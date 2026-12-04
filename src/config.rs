@@ -292,3 +292,17 @@ pub fn validate_env(k: &str, v: &str) -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod example_tests {
+    use super::*;
+
+    #[test]
+    fn the_documented_fleet_example_is_valid() {
+        let raw: FileConfig = toml::from_str(include_str!("../examples/fleet.toml")).unwrap();
+        let cfg = Config::resolve(raw, 8, 32 << 30).unwrap();
+        assert_eq!(cfg.hosts.len(), 2);
+        assert_eq!(cfg.rules.len(), 4);
+        assert_eq!(cfg.repos[0].checks.len(), 3);
+    }
+}

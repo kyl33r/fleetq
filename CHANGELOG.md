@@ -1,0 +1,26 @@
+# Changelog
+
+## v0.1.0 (unreleased)
+
+First release of the fork: an agent-first offloader across several hosts.
+
+- Scheduling is a pipeline of stage traits: Admit, Filter, Score, Order, Limit. jobq's
+  bucket policy is the built-in order, with high/normal/low priority tiers and aging.
+- Hosts (`[[hosts]]`): the local machine and ssh destinations. Live facts (load, RAM,
+  disk, cgroup headroom) come from a background prober. Remote jobs run under a
+  remote supervisor over plain ssh, with no remote daemon.
+- Placement rules (`[[rules]]`): `when` regex matchers with `require`, `prefer`, `refuse`
+  or `external` command stages. Unplaceable jobs are refused at admit. Also `explain`,
+  `simulate`, and validation that names the rule and field.
+- Intent-level checks (`[[repos]]`): `check typecheck | lint | tests:<files> |
+  tests:touched`, with git bundle sync and per-run worktrees, output parsers (tsc, bun,
+  cargo), baseline comparison against the merge base, flaky detection, dedupe and
+  in-flight joining, and shaped `result`s with a summary line.
+- Safety: environment allowlist (no caller secrets stored), scoped HTTP tokens, sessions
+  with heartbeat expiry and `cancel --session`, a watchdog (memory cap, stall under
+  pressure, OOM attribution) with `stalled`/`oom_killed` states, one retry with the task
+  outline, and `failures.jsonl`.
+- Typed job states. Status replies carry queue position, ETA and a summary line.
+- MCP tools `jobq_check`, `jobq_result`, `jobq_explain`; CLI commands `check`, `result`,
+  `explain`, `simulate`, `failures`, `heartbeat`, `cancel --session`.
+- CI: fmt, clippy and tests on macOS and Linux; tagged releases with checksums.
