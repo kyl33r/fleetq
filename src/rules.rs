@@ -64,19 +64,29 @@ pub struct RuleConfig {
 #[serde(deny_unknown_fields)]
 pub struct ExternalConfig {
     pub command: Vec<String>,
-    /// `filter` or `score`.
-    pub stage: String,
+    pub stage: Stage,
     #[serde(default = "default_external_timeout")]
     pub timeout: String,
     /// When the command fails or times out: `closed` rejects (filter) or scores 0, `open` passes.
-    #[serde(default = "default_fail")]
-    pub fail: String,
+    #[serde(default)]
+    pub fail: Fail,
+}
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Stage {
+    #[default]
+    Filter,
+    Score,
+}
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Fail {
+    #[default]
+    Closed,
+    Open,
 }
 fn default_external_timeout() -> String {
     "500ms".into()
-}
-fn default_fail() -> String {
-    "closed".into()
 }
 
 #[derive(Debug, Clone)]
@@ -312,22 +322,14 @@ fn compile_one(r: &RuleConfig, name: &str, host_names: &[String]) -> Result<Rule
             !x.command.is_empty() && !x.command[0].is_empty(),
             "external.command needs a program"
         );
-        ensure!(
-            x.stage == "filter" || x.stage == "score",
-            "external.stage must be filter or score"
-        );
-        ensure!(
-            x.fail == "closed" || x.fail == "open",
-            "external.fail must be closed or open"
-        );
         let timeout = crate::config::duration(&x.timeout).context("external.timeout")?;
         // Dispatch waits on external stages, so keep them short.
         ensure!(timeout <= 2_000, "external.timeout must be at most 2s");
         Effect::External(External {
             argv: x.command.clone(),
-            filter: x.stage == "filter",
+            filter: x.stage == Stage::Filter,
             timeout: Duration::from_millis(timeout),
-            fail_open: x.fail == "open",
+            fail_open: x.fail == Fail::Open,
             cache: Default::default(),
         })
     } else {

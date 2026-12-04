@@ -15,8 +15,8 @@ pub struct CheckConfig {
     /// Shell command run in the worktree. `{files}` expands to the quoted file list.
     pub run: String,
     /// Output parser: tsc, bun, cargo or generic.
-    #[serde(default = "generic")]
-    pub parser: String,
+    #[serde(default)]
+    pub parser: Parser,
     #[serde(default)]
     pub heavy: bool,
     /// A test list longer than this makes the job heavy.
@@ -27,8 +27,25 @@ pub struct CheckConfig {
     #[serde(default)]
     pub memory: Option<String>,
 }
-fn generic() -> String {
-    "generic".into()
+/// How a check's output is read into failures.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Parser {
+    Tsc,
+    Bun,
+    Cargo,
+    #[default]
+    Generic,
+}
+impl Parser {
+    /// Failures have keys that survive line shifts, so a baseline can be compared.
+    pub fn has_stable_keys(self) -> bool {
+        self != Self::Generic
+    }
+    /// Failing test files can be re-run on their own (flaky detection).
+    pub fn reruns_failures(self) -> bool {
+        matches!(self, Self::Bun | Self::Cargo)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -68,11 +85,6 @@ impl RepoConfig {
     pub fn validate(&self) -> Result<()> {
         Regex::new(&self.matches).with_context(|| format!("repos {}: match", self.name))?;
         for (name, c) in &self.checks {
-            ensure!(
-                ["tsc", "bun", "cargo", "generic"].contains(&c.parser.as_str()),
-                "repos {}: checks.{name}.parser must be tsc, bun, cargo or generic",
-                self.name
-            );
             for (field, v) in [("timeout", &c.timeout), ("memory", &c.memory)] {
                 if let Some(v) = v {
                     let ok = if field == "timeout" {
@@ -139,6 +151,11 @@ impl What {
     }
 }
 
+/// The temporary ref a check job fetches its commit through.
+pub fn job_ref(id: &str) -> String {
+    format!("refs/jobq/{id}")
+}
+
 /// Facts about the caller's repository at one commit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoAt {
@@ -149,7 +166,8 @@ pub struct RepoAt {
     pub tree: String,
 }
 
-fn git(path: &str, args: &[&str]) -> Result<String> {
+/// Run git in `path`; the trimmed stdout, or an error carrying git's stderr.
+pub(crate) fn git(path: &str, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(path)
@@ -244,7 +262,7 @@ pub struct Plan {
     pub repo_name: String,
     pub check: String,
     pub files: Vec<String>,
-    pub parser: String,
+    pub parser: Parser,
     pub heavy: bool,
     pub timeout_ms: Option<u64>,
     pub memory_bytes: Option<u64>,
@@ -271,7 +289,7 @@ pub fn plan(repo: RepoAt, cfg: &RepoConfig, what: &What) -> Result<Plan> {
         What::Run { command } => {
             run_check = CheckConfig {
                 run: command.clone(),
-                parser: generic(),
+                parser: Parser::Generic,
                 heavy: false,
                 heavy_over: None,
                 timeout: None,
@@ -313,7 +331,7 @@ pub fn plan(repo: RepoAt, cfg: &RepoConfig, what: &What) -> Result<Plan> {
         repo_name: cfg.name.clone(),
         check,
         files,
-        parser: c.parser.clone(),
+        parser: c.parser,
         heavy,
         timeout_ms: c
             .timeout
@@ -434,7 +452,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(p.heavy && p.parser == "tsc" && p.timeout_ms == Some(45 * 60_000));
+        assert!(p.heavy && p.parser == Parser::Tsc && p.timeout_ms == Some(45 * 60_000));
         assert!(
             p.script.contains("bun install --frozen-lockfile")
                 && p.script.contains("bun run typecheck")

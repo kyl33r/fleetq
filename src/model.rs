@@ -292,7 +292,7 @@ pub struct CheckMeta {
     pub check: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
-    pub parser: String,
+    pub parser: crate::checks::Parser,
     /// Compare failures with the same check on the merge base.
     #[serde(default)]
     pub want_baseline: bool,
@@ -308,6 +308,9 @@ pub struct CheckMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerun: Option<String>,
 }
+
+/// The label that makes a job count against a host's `heavy_runners`.
+pub const HEAVY_LABEL: &str = "heavy";
 
 fn one() -> u32 {
     1
@@ -345,7 +348,7 @@ impl Job {
     }
     /// Heavy jobs count against a host's `heavy_runners`.
     pub fn heavy(&self) -> bool {
-        self.labels.iter().any(|l| l == "heavy")
+        self.labels.iter().any(|l| l == HEAVY_LABEL)
     }
     pub fn active(&self) -> bool {
         self.state.is_active()

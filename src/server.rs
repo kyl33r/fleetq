@@ -10,7 +10,7 @@ use anyhow::{ensure, Context as _, Result};
 use base64::Engine;
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
     os::{
@@ -58,6 +58,7 @@ pub struct Server {
     /// Last heartbeat per session, in wall-clock ms.
     sessions: HashMap<String, u64>,
     facts: crate::hosts::FactCache,
+    pipeline: std::rc::Rc<Pipeline>,
 }
 impl Server {
     fn update_power(&mut self) {
@@ -205,11 +206,7 @@ impl Server {
                     self.cfg.env_policy.check_override(k, v)?;
                 }
                 // The caller's captured environment is never stored as-is.
-                context.env = self
-                    .cfg
-                    .env_policy
-                    .filter_inherited(std::mem::take(&mut context.env));
-                context.env.extend(self.cfg.env.clone());
+                context.env = self.job_env(std::mem::take(&mut context.env));
                 context.env.extend(env_overrides);
                 let mut j = Job {
                     id: uuid::Uuid::new_v4().to_string(),
@@ -468,6 +465,7 @@ impl Server {
                 self.store.save_many(&jobs)?;
                 self.jobs = jobs;
                 self.cfg = cfg;
+                self.pipeline = std::rc::Rc::new(Pipeline::with_rules(&self.cfg));
                 self.facts.set_hosts(self.cfg.hosts.clone());
                 self.cfg.warn();
                 self.update_power();
@@ -575,6 +573,12 @@ impl Server {
             })
             .collect()
     }
+    /// A job's environment: the allowlisted part of `inherited`, then the daemon's [env].
+    fn job_env(&self, inherited: BTreeMap<String, String>) -> BTreeMap<String, String> {
+        let mut env = self.cfg.env_policy.filter_inherited(inherited);
+        env.extend(self.cfg.env.clone());
+        env
+    }
     /// The most any host could reserve for one job; unknown (unprobed) hosts do not limit.
     fn largest_memory_cap(&self) -> u64 {
         if !self.cfg.probe_hosts {
@@ -594,8 +598,9 @@ impl Server {
             .max()
             .unwrap_or(self.cfg.memory_cap_bytes)
     }
-    fn pipeline(&self) -> Pipeline {
-        Pipeline::with_rules(&self.cfg)
+    /// The scheduling pipeline, built from configuration once and on reload.
+    fn pipeline(&self) -> std::rc::Rc<Pipeline> {
+        self.pipeline.clone()
     }
     fn dispatch(&mut self) -> Result<()> {
         if self.maintenance == MaintenanceMode::Paused {
@@ -625,6 +630,9 @@ impl Server {
                 self.jobs[i] = j;
                 self.redact(&id);
                 eprintln!("job {id}: launch failed: {e:#}");
+                if let Err(e) = self.after_check(i) {
+                    eprintln!("job {id}: check cleanup failed: {e:#}");
+                }
             }
         }
         Ok(())
@@ -812,27 +820,13 @@ impl Server {
         let dir = self.dir(&id);
         native::private_dir(&dir)?;
         native::private_dir(&dir.join("work"))?;
-        let reference = format!("refs/jobq/{id}");
-        let git = |args: &[&str]| -> Result<()> {
-            let ok = Command::new("git")
-                .arg("-C")
-                .arg(&plan.repo.path)
-                .args(args)
-                .status()?;
-            ensure!(ok.success(), "git {}", args.join(" "));
-            Ok(())
-        };
-        // A ref the job (or the remote helper) fetches the commit through; removed when it ends.
-        git(&["update-ref", &reference, &plan.repo.commit])?;
+        let reference = crate::checks::job_ref(&id);
+        let git = |args: &[&str]| crate::checks::git(&plan.repo.path, args).map(|_| ());
         let cache = self
             .state
             .join("repos")
             .join(format!("{}.git", &plan.key[..16]));
-        let mut env = self
-            .cfg
-            .env_policy
-            .filter_inherited(std::env::vars().collect());
-        env.extend(self.cfg.env.clone());
+        let mut env = self.job_env(std::env::vars().collect());
         for (k, v) in [
             ("JOBQ_REPO_CACHE", cache.to_string_lossy().into_owned()),
             ("JOBQ_SOURCE", plan.repo.path.clone()),
@@ -853,7 +847,7 @@ impl Server {
         let mut labels = plan.labels.clone();
         labels.extend(opts.labels);
         if plan.heavy {
-            labels.push("heavy".into());
+            labels.push(crate::model::HEAVY_LABEL.into());
         }
         labels.sort();
         labels.dedup();
@@ -900,7 +894,7 @@ impl Server {
                 tree: plan.repo.tree.clone(),
                 check: plan.check.clone(),
                 files: plan.files.clone(),
-                parser: plan.parser.clone(),
+                parser: plan.parser,
                 want_baseline: opts.want_baseline,
                 baseline_commit: None,
                 baseline: None,
@@ -911,11 +905,16 @@ impl Server {
         if let crate::pipeline::Verdict::Reject { rule, reason } =
             self.pipeline().admit(&j, &self.host_views())
         {
-            let _ = git(&["update-ref", "-d", &format!("refs/jobq/{id}")]);
             anyhow::bail!("refused by {rule}: {reason}");
         }
+        // A ref the job (or the remote helper) fetches the commit through; removed when it ends.
+        git(&[
+            "update-ref",
+            &crate::checks::job_ref(&id),
+            &plan.repo.commit,
+        ])?;
         if let Err(e) = self.store.insert(&mut j, &format!("check-{id}"), &context) {
-            let _ = git(&["update-ref", "-d", &format!("refs/jobq/{id}")]);
+            let _ = git(&["update-ref", "-d", &crate::checks::job_ref(&id)]);
             return Err(e);
         }
         self.jobs.push(j);
@@ -929,11 +928,10 @@ impl Server {
             return Ok(());
         };
         let id = self.jobs[i].id.clone();
-        let _ = Command::new("git")
-            .arg("-C")
-            .arg(&meta.repo_path)
-            .args(["update-ref", "-d", &format!("refs/jobq/{id}")])
-            .status();
+        let _ = crate::checks::git(
+            &meta.repo_path,
+            &["update-ref", "-d", &crate::checks::job_ref(&id)],
+        );
         if self.jobs[i].state != JobState::Failed || meta.for_job.is_some() {
             return Ok(());
         }
@@ -957,8 +955,8 @@ impl Server {
         };
         let mut meta_out = meta.clone();
         // Generic output has no stable failure keys, so a baseline could not be compared.
-        if meta.want_baseline && meta.baseline.is_none() && meta.parser != "generic" {
-            let repo = crate::checks::resolve_repo(&meta.repo_path, Some(&meta.commit))?;
+        let repo = crate::checks::resolve_repo(&meta.repo_path, Some(&meta.commit))?;
+        if meta.want_baseline && meta.baseline.is_none() && meta.parser.has_stable_keys() {
             if let Ok(base) = crate::checks::merge_base(&repo, &cfg.base) {
                 if base != meta.commit {
                     let base_repo = crate::checks::resolve_repo(&meta.repo_path, Some(&base))?;
@@ -982,8 +980,8 @@ impl Server {
             }
         }
         let parsed = self.parse_job(&self.jobs[i]);
-        if meta.parser != "tsc" && meta.rerun.is_none() && !parsed.failing_files.is_empty() {
-            let repo = crate::checks::resolve_repo(&meta.repo_path, Some(&meta.commit))?;
+        if meta.parser.reruns_failures() && meta.rerun.is_none() && !parsed.failing_files.is_empty()
+        {
             let plan = crate::checks::plan(
                 repo,
                 &cfg,
@@ -1015,7 +1013,10 @@ impl Server {
     }
 
     fn parse_job(&self, j: &Job) -> crate::parse::Parsed {
-        let parser = j.check.as_ref().map_or("generic", |c| c.parser.as_str());
+        let parser = j
+            .check
+            .as_ref()
+            .map_or(crate::checks::Parser::Generic, |c| c.parser);
         crate::parse::parse(
             parser,
             &self.job_output(&j.id),
@@ -1028,7 +1029,7 @@ impl Server {
         let j = &self.jobs[self.index(id)?];
         let what = j.kind().trim_start_matches("check:").to_string();
         let target = j.check.as_ref().map_or(String::new(), |c| {
-            format!(" ({}@{})", c.repo_name, &c.commit[..c.commit.len().min(9)])
+            format!(" ({}@{})", c.repo_name, short(&c.commit))
         });
         let log =
             json!({"path": self.dir(id).join("stdout"), "stderr": self.dir(id).join("stderr")});
@@ -1045,7 +1046,7 @@ impl Server {
         let mut flaky: Vec<String> = Vec::new();
         let mut tail = String::new();
         if let Some(meta) = &j.check {
-            if meta.parser == "generic" && j.state == JobState::Failed {
+            if !meta.parser.has_stable_keys() && j.state == JobState::Failed {
                 baseline = json!({"state": "not_comparable", "reason": "generic output has no stable failure keys"});
             }
             if let Some(b) = meta.baseline.as_deref().and_then(|b| self.index(b).ok()) {
@@ -1057,9 +1058,7 @@ impl Server {
                     baseline = json!({"commit": meta.baseline_commit, "state": "done", "id": bj.id, "new": new, "also_on_base": old});
                     tail = format!(
                         "{new} new, {old} also fail on {}",
-                        meta.baseline_commit
-                            .as_deref()
-                            .map_or("base", |c| &c[..c.len().min(9)])
+                        meta.baseline_commit.as_deref().map_or("base", |c| short(c))
                     );
                 } else {
                     baseline =
@@ -1623,6 +1622,11 @@ fn recover<H: crate::process_tree::Host + Clone>(
     Ok(())
 }
 
+/// A commit's short form for summaries.
+fn short(sha: &str) -> &str {
+    &sha[..sha.len().min(9)]
+}
+
 fn human(secs: u64) -> String {
     if secs >= 90 {
         format!("{} min", (secs + 30) / 60)
@@ -1693,6 +1697,7 @@ pub fn run(
     reconcile(&mut jobs, &cfg)?;
     store.save_many(&jobs)?;
     redact_finished(&store, &state, &jobs);
+    let pipeline = std::rc::Rc::new(Pipeline::with_rules(&cfg));
     let mut s = Server {
         cfg,
         config_path,
@@ -1705,6 +1710,7 @@ pub fn run(
         power: Default::default(),
         sessions: HashMap::new(),
         facts: Default::default(),
+        pipeline,
     };
     if s.cfg.probe_hosts {
         s.facts.set_hosts(s.cfg.hosts.clone());
@@ -1910,6 +1916,9 @@ mod maintenance_tests {
             power: Default::default(),
             sessions: HashMap::new(),
             facts: Default::default(),
+            pipeline: std::rc::Rc::new(Pipeline::local(
+                &Config::resolve(Default::default(), 2, 8 << 30).unwrap(),
+            )),
         }
     }
     /// A daemon configured to accept credentials (allow_secret_env), where
@@ -2408,6 +2417,9 @@ mod recovery_tests {
             power: Default::default(),
             sessions: HashMap::new(),
             facts: Default::default(),
+            pipeline: std::rc::Rc::new(Pipeline::local(
+                &Config::resolve(Default::default(), 2, 8 << 30).unwrap(),
+            )),
         };
         s.prune().unwrap();
         assert_eq!(s.jobs.len(), 1, "quarantined job must not be pruned");

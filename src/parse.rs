@@ -55,14 +55,15 @@ fn strip_ansi(s: &str) -> String {
     ANSI.replace_all(s, "").into_owned()
 }
 
-pub fn parse(parser: &str, output: &str, exit_ok: bool) -> Parsed {
+pub fn parse(parser: crate::checks::Parser, output: &str, exit_ok: bool) -> Parsed {
+    use crate::checks::Parser;
     let clean = strip_ansi(output);
     let lines: Vec<&str> = clean.lines().collect();
     let mut p = match parser {
-        "tsc" => tsc(&lines),
-        "bun" => bun(&lines),
-        "cargo" => cargo(&lines),
-        _ => Parsed::default(),
+        Parser::Tsc => tsc(&lines),
+        Parser::Bun => bun(&lines),
+        Parser::Cargo => cargo(&lines),
+        Parser::Generic => Parsed::default(),
     };
     if p.failures.is_empty() && !exit_ok {
         // Nothing recognisable: report the tail of the output as one failure.
@@ -184,11 +185,12 @@ pub fn tag_against_base(failures: &mut [Failure], base: &[Failure]) -> (usize, u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::checks::Parser as P;
 
     #[test]
     fn tsc_both_formats_and_line_free_keys() {
         let out = "src/x.ts(41,7): error TS2345: Argument of type 'string' is not assignable.\n  more detail\n\nsrc/y.ts:3:1 - error TS2300: Duplicate identifier 'a'.\n";
-        let p = parse("tsc", out, false);
+        let p = parse(P::Tsc, out, false);
         assert_eq!(p.failures.len(), 2);
         assert_eq!(
             p.failures[0].key,
@@ -200,7 +202,7 @@ mod tests {
         );
         assert!(p.failures[0].first_lines.contains("more detail"));
         let shifted = parse(
-            "tsc",
+            P::Tsc,
             "src/x.ts(99,1): error TS2345: Argument of type 'string' is not assignable.",
             false,
         );
@@ -210,7 +212,7 @@ mod tests {
     #[test]
     fn bun_failures_carry_their_file_and_error_block() {
         let out = "src/a.test.ts:\n(pass) ok one [1.00ms]\nerror: expect(received).toBe(expected)\nExpected: 2\nReceived: 1\n(fail) math > adds [0.50ms]\nsrc/b.test.ts:\n(pass) fine\n";
-        let p = parse("bun", out, false);
+        let p = parse(P::Bun, out, false);
         assert_eq!(p.failures.len(), 1);
         assert_eq!(p.failures[0].key, "src/a.test.ts > math > adds");
         assert!(p.failures[0].first_lines.starts_with("error: expect"));
@@ -221,24 +223,24 @@ mod tests {
     fn cargo_and_generic_fallback() {
         let out =
             "test a::b ... FAILED\n\nfailures:\n\n---- a::b stdout ----\nassertion failed: x\n\n";
-        let p = parse("cargo", out, false);
+        let p = parse(P::Cargo, out, false);
         assert_eq!(p.failures[0].key, "a::b");
         assert_eq!(p.failures[0].first_lines, "assertion failed: x");
-        let g = parse("generic", "lots\nof\noutput\nboom", false);
+        let g = parse(P::Generic, "lots\nof\noutput\nboom", false);
         assert_eq!(g.failures[0].key, "nonzero exit");
         assert!(g.failures[0].first_lines.ends_with("boom"));
-        assert!(parse("generic", "fine", true).failures.is_empty());
+        assert!(parse(P::Generic, "fine", true).failures.is_empty());
     }
 
     #[test]
     fn baseline_tagging() {
         let mut mine = parse(
-            "tsc",
+            P::Tsc,
             "a.ts(1,1): error TS1: x\nb.ts(1,1): error TS2: y",
             false,
         )
         .failures;
-        let base = parse("tsc", "b.ts(9,9): error TS2: y", false).failures;
+        let base = parse(P::Tsc, "b.ts(9,9): error TS2: y", false).failures;
         assert_eq!(tag_against_base(&mut mine, &base), (1, 1));
         assert_eq!(mine[0].on_base.as_deref(), Some("new"));
         assert_eq!(mine[1].on_base.as_deref(), Some("also_on_base"));

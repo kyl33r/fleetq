@@ -8,7 +8,7 @@ use std::{
     collections::HashMap,
     process::{Command, Stdio},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// One `[[hosts]]` entry of the daemon configuration.
@@ -233,8 +233,8 @@ fn cgroup_room() -> Option<u64> {
     None
 }
 
-/// Facts per host name, with when they were probed.
-type FactMap = HashMap<String, (Instant, Result<Facts, String>)>;
+/// Latest facts (or probe error) per host name.
+type FactMap = HashMap<String, Result<Facts, String>>;
 /// Host facts kept fresh by a background thread, so dispatch never waits on ssh.
 #[derive(Clone, Default)]
 pub struct FactCache {
@@ -243,11 +243,11 @@ pub struct FactCache {
 }
 impl FactCache {
     pub fn get(&self, host: &str) -> Option<Result<Facts, String>> {
-        self.facts.lock().ok()?.get(host).map(|(_, f)| f.clone())
+        self.facts.lock().ok()?.get(host).cloned()
     }
     pub fn set(&self, host: &str, facts: Result<Facts, String>) {
         if let Ok(mut m) = self.facts.lock() {
-            m.insert(host.into(), (Instant::now(), facts));
+            m.insert(host.into(), facts);
         }
     }
     /// The hosts the prober visits; replaced on configuration reload.

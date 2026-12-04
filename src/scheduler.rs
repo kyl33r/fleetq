@@ -6,11 +6,6 @@ use crate::{
 use serde::Serialize;
 use std::collections::HashMap;
 
-/// The local host as the pipeline sees it.
-fn local_host(active: usize, free_memory: u64, runners: usize) -> [HostView; 1] {
-    [HostView::local(active, free_memory, runners)]
-}
-
 /// All selection, including ETA simulation, uses this one policy.
 pub fn select(
     jobs: &[Job],
@@ -20,7 +15,11 @@ pub fn select(
     free_memory: u64,
 ) -> Option<usize> {
     Pipeline::local(cfg)
-        .next(jobs, &local_host(active, free_memory, cfg.runners), now)
+        .next(
+            jobs,
+            &[HostView::local(active, free_memory, cfg.runners)],
+            now,
+        )
         .map(|p| p.index)
 }
 

@@ -9,7 +9,7 @@
 //! daemon. Killing the local tree drops the ssh connection, and the remote supervisor
 //! then interrupts and cleans up its own tree: no remote daemon, no inbound ports.
 
-use crate::{hosts::shell_word, hosts::HostConfig, model::RunSpec};
+use crate::{checks::git, hosts::shell_word, hosts::HostConfig, model::RunSpec};
 use anyhow::{bail, ensure, Context, Result};
 use std::{
     io::{Read, Write},
@@ -136,21 +136,6 @@ pub fn run(host_json: &str, local_dir: &Path) -> Result<i32> {
     }
     outcome?;
     fetched
-}
-
-fn git(path: &str, args: &[&str]) -> Result<Vec<u8>> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(args)
-        .output()?;
-    ensure!(
-        out.status.success(),
-        "git {}: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
-    Ok(out.stdout)
 }
 
 /// Make `commit` available as `reference` in a bare cache on the host, sending only what
