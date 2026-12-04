@@ -223,115 +223,58 @@ impl Server {
         )
     }
     /// The agent-facing result: compact, versioned, with one quotable summary line.
+    /// The agent-facing result: the daemon gathers the facts, the shaper decides the form.
     pub(super) fn shaped_result(&self, id: &str) -> Result<Value> {
+        use crate::shape::{AgentShaper, BaselineFacts, ResultFacts, Shaper};
         let j = &self.jobs[self.index(id)?];
-        let what = j.kind().trim_start_matches("check:").to_string();
-        let target = j.check.as_ref().map_or(String::new(), |c| {
-            format!(" ({}@{})", c.repo_name, short(&c.commit))
-        });
         let log =
             json!({"path": self.dir(id).join("stdout"), "stderr": self.dir(id).join("stderr")});
-        if !j.terminal() {
-            let pos = self.snapshot(id)?["position"].clone();
-            return Ok(
-                json!({"v":1,"kind":"job","data":{"id":id,"state":j.state,"position":pos,"host":j.host},
-                "summary": format!("{what} {}{target}", j.state),
-                "guidance": format!("not finished; wait {id}, or do other work and check back")}),
-            );
-        }
-        let mut parsed = self.parse_job(j);
-        let mut baseline = json!(null);
-        let mut flaky: Vec<String> = Vec::new();
-        let mut tail = String::new();
+        let position = if j.terminal() {
+            Value::Null
+        } else {
+            self.snapshot(id)?["position"].clone()
+        };
+        let mut baseline = BaselineFacts::None;
+        let mut rerun_passed = false;
         if let Some(meta) = &j.check {
             if !meta.parser.has_stable_keys() && j.state == JobState::Failed {
-                baseline = json!({"state": "not_comparable", "reason": "generic output has no stable failure keys"});
+                baseline = BaselineFacts::NotComparable;
             }
             if let Some(b) = meta.baseline.as_deref().and_then(|b| self.index(b).ok()) {
                 let bj = &self.jobs[b];
-                if bj.terminal() {
-                    let base = self.parse_job(bj);
-                    let (new, old) =
-                        crate::parse::tag_against_base(&mut parsed.failures, &base.failures);
-                    baseline = json!({"commit": meta.baseline_commit, "state": "done", "id": bj.id, "new": new, "also_on_base": old});
-                    tail = format!(
-                        "{new} new, {old} also fail on {}",
-                        meta.baseline_commit.as_deref().map_or("base", |c| short(c))
-                    );
+                baseline = if bj.terminal() {
+                    BaselineFacts::Done {
+                        commit: meta.baseline_commit.clone(),
+                        id: bj.id.clone(),
+                        failures: self.parse_job(bj).failures,
+                    }
                 } else {
-                    baseline =
-                        json!({"commit": meta.baseline_commit, "state": "pending", "id": bj.id});
-                    tail = "baseline pending".into();
-                }
+                    BaselineFacts::Pending {
+                        commit: meta.baseline_commit.clone(),
+                        id: bj.id.clone(),
+                    }
+                };
             }
-            if let Some(r) = meta.rerun.as_deref().and_then(|r| self.index(r).ok()) {
-                if self.jobs[r].state == JobState::Succeeded {
-                    flaky = parsed.failures.iter().map(|f| f.key.clone()).collect();
-                }
-            }
+            rerun_passed = meta
+                .rerun
+                .as_deref()
+                .and_then(|r| self.index(r).ok())
+                .is_some_and(|r| self.jobs[r].state == JobState::Succeeded);
         }
-        let status = match j.state {
-            JobState::Succeeded => "passed",
-            JobState::Failed if !flaky.is_empty() => "passed_flaky",
-            JobState::Failed => "failed",
-            other => other.as_str(),
+        let parsed = if j.terminal() {
+            self.parse_job(j)
+        } else {
+            Default::default()
         };
-        let first = parsed.failures.first().map(|f| {
-            let at = f.file.as_ref().map_or(String::new(), |file| match f.line {
-                Some(l) => format!(" ({file}:{l})"),
-                None => format!(" ({file})"),
-            });
-            format!("{}{at}", f.key.split(':').next().unwrap_or(&f.key))
-        });
-        let n = parsed.failures.len();
-        let summary = match status {
-            "passed" => format!(
-                "{what} passed{target} on {}",
-                j.host.as_deref().unwrap_or("local")
-            ),
-            "passed_flaky" => format!("{what} passed on re-run: {n} flaky{target}"),
-            "failed" => format!(
-                "{what} failed: {n} failure{}{}{}{target}",
-                if n == 1 { "" } else { "s" },
-                first.map_or(String::new(), |f| format!(", first {f}")),
-                if tail.is_empty() {
-                    String::new()
-                } else {
-                    format!("; {tail}")
-                }
-            ),
-            other => format!(
-                "{what} {other} after {}s (attempt {}/{}){target}",
-                j.outcome.as_ref().map_or(0, |o| o.elapsed_ms / 1000),
-                j.attempt,
-                j.max_attempts
-            ),
-        };
-        let guidance = match status {
-            "passed" => "nothing to do".to_string(),
-            "passed_flaky" => "flaky tests; consider fixing or quarantining them".into(),
-            "failed" if baseline["state"] == "pending" => {
-                format!(
-                    "fix the failures; wait {} for the baseline to see which are new",
-                    baseline["id"].as_str().unwrap_or("")
-                )
-            }
-            "failed" => "fix the failures marked new; also_on_base ones predate this change".into(),
-            _ => "the job was stopped; see the log, or raise --timeout / memory".into(),
-        };
-        Ok(json!({"v":1,"kind":"result","data":{
-            "id": id, "state": j.state, "status": status, "host": j.host,
-            "attempts": j.attempt, "duration_s": j.outcome.as_ref().map(|o| o.elapsed_ms / 1000),
-            "exit_code": j.outcome.as_ref().and_then(|o| o.exit_code),
-            "check": j.check, "suites": [{"name": what, "status": status, "count": n, "failures": parsed.failures}],
-            "baseline": baseline, "flaky": flaky, "log": log},
-            "summary": summary, "guidance": guidance}))
+        Ok(AgentShaper.shape(ResultFacts {
+            job: j,
+            parsed,
+            baseline,
+            rerun_passed,
+            log,
+            position,
+        }))
     }
-}
-
-/// A commit's short form for summaries.
-pub(super) fn short(sha: &str) -> &str {
-    &sha[..sha.len().min(9)]
 }
 
 #[derive(Clone)]
