@@ -250,11 +250,46 @@ pub struct Job {
     /// Keep running when the session expires (queued jobs are still withdrawn).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep: bool,
+    /// 1-based attempt number of the current or last run.
+    #[serde(default = "one")]
+    pub attempt: u32,
+    /// Attempts allowed. A watchdog kill (timeout, memory, stall, OOM) with attempts
+    /// left re-queues the same job at low priority instead of finishing it.
+    #[serde(default = "one")]
+    pub max_attempts: u32,
+    /// Earlier attempts that were killed and retried.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<AttemptRecord>,
     #[serde(skip)]
     pub helper_pid: Option<i32>,
     #[serde(skip)]
     pub helper_token: Option<u64>,
 }
+fn one() -> u32 {
+    1
+}
+
+/// One finished attempt of a retried job.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AttemptRecord {
+    pub attempt: u32,
+    pub state: JobState,
+    pub message: Option<String>,
+    pub elapsed_ms: u64,
+    pub peak_rss_bytes: u64,
+    pub finished_at_ms: u64,
+}
+
+impl JobState {
+    /// Kills the watchdog makes; only these are retried.
+    pub fn is_watchdog_kill(self) -> bool {
+        matches!(
+            self,
+            Self::TimedOut | Self::MemoryExceeded | Self::Stalled | Self::OomKilled
+        )
+    }
+}
+
 impl Job {
     pub fn queued(&self) -> bool {
         self.state == JobState::Queued
@@ -323,6 +358,9 @@ pub enum Request {
         session: Option<String>,
         #[serde(default)]
         keep: bool,
+        /// Retry once after a watchdog kill (default true).
+        #[serde(default)]
+        retry: Option<bool>,
     },
     Status {
         id: String,
@@ -353,6 +391,11 @@ pub enum Request {
     /// Mark a session alive. Any submit with a session also counts.
     Heartbeat {
         session: String,
+    },
+    /// The most recent watchdog kills, newest last.
+    Failures {
+        #[serde(default)]
+        limit: Option<usize>,
     },
     Reload {},
     Logs {

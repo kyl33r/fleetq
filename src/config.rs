@@ -63,6 +63,8 @@ pub struct FileConfig {
     pub stall_min_cpu: String,
     /// Without pressure, a flat-CPU job is waiting, not stalled. Set false to stop it anyway.
     pub stall_requires_pressure: bool,
+    /// Attempts per job by default; a watchdog kill with attempts left is retried at low priority.
+    pub max_attempts: u32,
 }
 impl Default for FileConfig {
     fn default() -> Self {
@@ -88,6 +90,7 @@ impl Default for FileConfig {
             stall_after: "5m".into(),
             stall_min_cpu: "1s".into(),
             stall_requires_pressure: true,
+            max_attempts: 2,
         }
     }
 }
@@ -114,6 +117,7 @@ pub struct Config {
     pub stall_after_ms: Option<u64>,
     pub stall_min_cpu_ms: u64,
     pub stall_requires_pressure: bool,
+    pub max_attempts: u32,
     pub cpu_count: usize,
     pub physical_memory_bytes: u64,
 }
@@ -189,6 +193,13 @@ impl Config {
             },
             stall_min_cpu_ms: duration(&raw.stall_min_cpu)?,
             stall_requires_pressure: raw.stall_requires_pressure,
+            max_attempts: {
+                ensure!(
+                    (1..=5).contains(&raw.max_attempts),
+                    "max_attempts must be 1..5"
+                );
+                raw.max_attempts
+            },
             cpu_count,
             physical_memory_bytes,
         })

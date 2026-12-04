@@ -189,6 +189,9 @@ mod tests {
             labels: Vec::new(),
             session: None,
             keep: false,
+            attempt: 1,
+            max_attempts: 1,
+            history: Vec::new(),
         }
     }
     #[test]

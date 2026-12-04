@@ -329,6 +329,7 @@ impl Adapter {
             labels: p.labels,
             session: Some(self.session.to_string()),
             keep: p.keep,
+            retry: None,
         })
     }
     async fn wait_many_for(&self, p: WaitManyParams) -> ToolResponse {

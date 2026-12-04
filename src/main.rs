@@ -56,8 +56,16 @@ enum Commands {
         /// Keep running if the session expires (queued jobs are still withdrawn).
         #[arg(long)]
         keep: bool,
+        /// Fail at once after a watchdog kill instead of retrying at low priority.
+        #[arg(long)]
+        no_retry: bool,
         #[arg(last = true)]
         argv: Vec<String>,
+    },
+    /// The most recent watchdog kills (timeouts, memory, stalls, OOM), newest last.
+    Failures {
+        #[arg(long, default_value_t = 10)]
+        last: usize,
     },
     /// Keep a session's jobs alive.
     Heartbeat {
@@ -295,6 +303,7 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
             labels,
             session,
             keep,
+            no_retry,
             env,
             argv,
         } => {
@@ -327,7 +336,7 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
                 overrides.insert(k.into(), v.into());
             }
             let token = token.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            let value=client::rpc(&socket,Request::Submit{token:token.clone(),context,timeout_ms:timeout.as_deref().map(config::duration).transpose()?,max_memory_bytes:max_memory.as_deref().map(config::bytes).transpose()?,emergency,env_overrides:overrides,priority:parse_priority(&priority)?,labels,session,keep})
+            let value=client::rpc(&socket,Request::Submit{token:token.clone(),context,timeout_ms:timeout.as_deref().map(config::duration).transpose()?,max_memory_bytes:max_memory.as_deref().map(config::bytes).transpose()?,emergency,env_overrides:overrides,priority:parse_priority(&priority)?,labels,session,keep,retry:Some(!no_retry)})
                 .with_context(||format!("submission token {token}; if outcome is unknown, retry the same submission with --token {token}"))?;
             if wait {
                 let value = client::wait(&socket, value["id"].as_str().context("missing job id")?)?;
@@ -353,6 +362,9 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
             (None, None) => anyhow::bail!("give a job id or --session"),
         },
         Commands::Heartbeat { session } => client::rpc(&socket, Request::Heartbeat { session })?,
+        Commands::Failures { last } => {
+            client::rpc(&socket, Request::Failures { limit: Some(last) })?
+        }
         Commands::Reload => client::rpc(&socket, Request::Reload {})?,
         Commands::Drain { all, wait } => {
             let mut v = client::rpc(&socket, Request::Drain { all })?;

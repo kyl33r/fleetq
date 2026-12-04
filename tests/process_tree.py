@@ -71,7 +71,8 @@ def sampled(f, job, count=3):
 
 def test(f):
     # An unrelated same-account process must never be included or signalled.
-    unrelated = subprocess.Popen(["/bin/sleep", "30"])
+    # Outlives the longest wait below (a 75 s quarantine deadline), so only a wrong signal ends it.
+    unrelated = subprocess.Popen(["/bin/sleep", "600"])
     try:
         job, pids = launch(f, "cancel")
         sampled(f, job)

@@ -37,7 +37,7 @@ class Fixture:
             self.close()
             raise
 
-    def configure(self, runners=1, queues='["150ms", "500ms", "2s", "10s"]', cap="192MiB", aging="300ms", extra=""):
+    def configure(self, runners=1, queues='["150ms", "500ms", "2s", "10s"]', cap="192MiB", aging="300ms", extra="", attempts=1):
         self.config.write_text(f'''queues = {queues}
 default_max_memory = "64MiB"
 runners = {runners}
@@ -46,6 +46,7 @@ aging_after = "{aging}"
 monitor_interval = "20ms"
 log_cap = "1KiB"
 env_allow = ["JOBQ_*"]
+max_attempts = {attempts}
 {extra}
 [env]
 JOBQ_TEST_OVERRIDE = "server"
@@ -133,6 +134,23 @@ def test(f):
     for job in [occupied[1], waiting]:
         f.rpc("cancel", id=job["id"])
         f.wait(job)
+    f.configure()
+    f.rpc("reload")
+
+    # A watchdog kill with attempts left re-queues the same job at low priority; the
+    # caller's handle stays valid, the first attempt's logs are kept, and both kills
+    # are in the failure log.
+    f.configure(attempts=2)
+    f.rpc("reload")
+    retried = f.submit(["/bin/sh", "-c", "echo attempt; sleep 5"], timeout=150)
+    result = f.wait(retried)
+    assert result["state"] == "timed_out", result
+    assert result["attempt"] == 2 and result["max_attempts"] == 2, result
+    assert [h["state"] for h in result["history"]] == ["timed_out"], result
+    assert (f.state / "jobs" / (retried["id"] + ".attempt-1")).is_dir()
+    failures = f.rpc("failures", limit=10)["failures"]
+    mine = [x["next"] for x in failures if x["id"] == retried["id"]]
+    assert mine == ["requeued", "final"], failures
     f.configure()
     f.rpc("reload")
     assert json.loads(f.logs(j)) == [str(f.root), "explicit", "captured", "arg with spaces;$HOME", None]

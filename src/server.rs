@@ -136,6 +136,7 @@ impl Server {
                 labels,
                 session,
                 keep,
+                retry,
             } => {
                 ensure!(
                     !token.is_empty() && token.len() <= 256,
@@ -194,6 +195,13 @@ impl Server {
                     labels,
                     session,
                     keep,
+                    attempt: 1,
+                    max_attempts: if retry.unwrap_or(true) {
+                        self.cfg.max_attempts
+                    } else {
+                        1
+                    },
+                    history: Vec::new(),
                 };
                 self.store.insert(&mut j, &token, &context)?;
                 let id = j.id.clone();
@@ -305,6 +313,10 @@ impl Server {
                     self.cancel_job(id)?;
                 }
                 Ok(json!({"session":session,"cancelled":ids}))
+            }
+            Request::Failures { limit } => {
+                let limit = limit.unwrap_or(10).clamp(1, 1000);
+                Ok(json!({"failures": self.recent_failures(limit)?}))
             }
             Request::Heartbeat { session } => {
                 validate_tags(&[], Some(&session))?;
@@ -534,6 +546,17 @@ impl Server {
                         o
                     }
                 };
+                if outcome.state.is_watchdog_kill() {
+                    let j = &self.jobs[i];
+                    let retry =
+                        !quarantine && !j.cancellation_requested && j.attempt < j.max_attempts;
+                    self.log_failure(i, &outcome, if retry { "requeued" } else { "final" });
+                    if retry {
+                        self.requeue(i, outcome)?;
+                        self.runners.remove(&id);
+                        continue;
+                    }
+                }
                 let mut j = self.jobs[i].clone();
                 j.reservation_quarantined = quarantine;
                 j.state = outcome.state;
@@ -549,6 +572,83 @@ impl Server {
         }
         Ok(())
     }
+    /// Put a watchdog-killed job back in the queue for its next attempt, at low priority.
+    /// The attempt's directory (logs, result) is kept as `<id>.attempt-<n>`.
+    fn requeue(&mut self, i: usize, outcome: Outcome) -> Result<()> {
+        let mut j = self.jobs[i].clone();
+        let dir = self.dir(&j.id);
+        let kept = dir.with_file_name(format!("{}.attempt-{}", j.id, j.attempt));
+        if dir.exists() {
+            std::fs::rename(&dir, &kept)
+                .with_context(|| format!("keep attempt directory {}", kept.display()))?;
+        }
+        j.history.push(AttemptRecord {
+            attempt: j.attempt,
+            state: outcome.state,
+            message: outcome.message.clone(),
+            elapsed_ms: outcome.elapsed_ms,
+            peak_rss_bytes: outcome.stats.peak_sampled_rss_bytes,
+            finished_at_ms: outcome.finished_at_ms,
+        });
+        j.attempt += 1;
+        j.priority = Priority::Low;
+        j.state = JobState::Queued;
+        j.started_at_ms = None;
+        j.stats = Stats::default();
+        j.outcome = None;
+        j.helper_pid = None;
+        j.helper_token = None;
+        self.store.save(&j)?;
+        self.jobs[i] = j;
+        Ok(())
+    }
+
+    /// Append one watchdog kill to `failures.jsonl` in the state directory: when, the
+    /// task outline (command, cwd, labels, session, priority), why, and what happened next.
+    fn log_failure(&self, i: usize, outcome: &Outcome, next: &str) {
+        let j = &self.jobs[i];
+        let ctx = self.store.context(&j.id).ok();
+        let line = json!({
+            "at_ms": outcome.finished_at_ms,
+            "id": j.id,
+            "attempt": j.attempt,
+            "max_attempts": j.max_attempts,
+            "state": outcome.state,
+            "message": outcome.message,
+            "elapsed_ms": outcome.elapsed_ms,
+            "peak_rss_bytes": outcome.stats.peak_sampled_rss_bytes,
+            "command": ctx.as_ref().map(|c| &c.command),
+            "cwd": ctx.as_ref().map(|c| &c.cwd),
+            "priority": j.priority,
+            "labels": j.labels,
+            "session": j.session,
+            "next": next,
+        });
+        let path = self.state.join("failures.jsonl");
+        let write = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut f| writeln!(f, "{line}"));
+        if let Err(e) = write {
+            eprintln!("failure log {}: {e}", path.display());
+        }
+    }
+
+    fn recent_failures(&self, limit: usize) -> Result<Vec<Value>> {
+        let path = self.state.join("failures.jsonl");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        lines[lines.len().saturating_sub(limit)..]
+            .iter()
+            .map(|l| Ok(serde_json::from_str(l)?))
+            .collect()
+    }
+
     /// Withdraw a queued job, or ask a running one to stop. Finished jobs are left as they are.
     fn cancel_job(&mut self, id: &str) -> Result<()> {
         let i = self.index(id)?;
@@ -1200,6 +1300,7 @@ mod maintenance_tests {
             labels: Vec::new(),
             session: None,
             keep: false,
+            retry: None,
         }
     }
     fn submit_in(dir: &Path, token: &str, session: &str, keep: bool) -> Request {
@@ -1225,6 +1326,7 @@ mod maintenance_tests {
                 labels,
                 session: Some(session.into()),
                 keep,
+                retry: None,
             },
             _ => unreachable!(),
         }
@@ -1305,6 +1407,7 @@ mod maintenance_tests {
             labels: Vec::new(),
             session: None,
             keep: false,
+            retry: None,
         })
         .unwrap();
         let refused = s.handle(Request::Submit {
@@ -1324,6 +1427,7 @@ mod maintenance_tests {
             labels: Vec::new(),
             session: None,
             keep: false,
+            retry: None,
         });
         assert!(refused.is_err());
         drop(s);
@@ -1402,6 +1506,7 @@ mod maintenance_tests {
             labels: Vec::new(),
             session: None,
             keep: false,
+            retry: None,
         }
     }
     fn assert_redacted(ctx: &crate::model::Context) {
@@ -1543,6 +1648,9 @@ mod recovery_tests {
             labels: Vec::new(),
             session: None,
             keep: false,
+            attempt: 1,
+            max_attempts: 1,
+            history: Vec::new(),
         };
         let ctx = crate::model::Context {
             command: CommandSpec::Exec {
