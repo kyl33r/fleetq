@@ -150,12 +150,12 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{CommandSpec, Stats};
+    use crate::model::{CommandSpec, JobState, Stats};
     fn job(id: &str) -> Job {
         Job {
             id: id.into(),
             sequence: 0,
-            state: "queued".into(),
+            state: JobState::Queued,
             emergency: false,
             requested_timeout_ms: 1000,
             queue_limit_ms: 1000,

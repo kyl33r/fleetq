@@ -56,6 +56,85 @@ impl Context {
         changed
     }
 }
+/// Public job state. Serialized as its snake_case name, so the wire format
+/// is unchanged from the string states it replaces.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum JobState {
+    Queued,
+    Starting,
+    Running,
+    Cancelling,
+    Succeeded,
+    Failed,
+    TimedOut,
+    MemoryExceeded,
+    Cancelled,
+    SpawnFailed,
+    MonitoringFailed,
+    Interrupted,
+}
+impl JobState {
+    pub const ALL: [JobState; 12] = [
+        Self::Queued,
+        Self::Starting,
+        Self::Running,
+        Self::Cancelling,
+        Self::Succeeded,
+        Self::Failed,
+        Self::TimedOut,
+        Self::MemoryExceeded,
+        Self::Cancelled,
+        Self::SpawnFailed,
+        Self::MonitoringFailed,
+        Self::Interrupted,
+    ];
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Cancelling => "cancelling",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::TimedOut => "timed_out",
+            Self::MemoryExceeded => "memory_exceeded",
+            Self::Cancelled => "cancelled",
+            Self::SpawnFailed => "spawn_failed",
+            Self::MonitoringFailed => "monitoring_failed",
+            Self::Interrupted => "interrupted",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|state| state.as_str() == s)
+    }
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Starting | Self::Running | Self::Cancelling)
+    }
+    pub fn is_terminal(self) -> bool {
+        self != Self::Queued && !self.is_active()
+    }
+    /// Process exit code a waiting client reports for this terminal state.
+    /// `Failed` uses the command's own code, so it is not decided here.
+    pub fn exit_code(self) -> Option<i32> {
+        match self {
+            Self::Succeeded => Some(0),
+            Self::TimedOut => Some(124),
+            Self::MemoryExceeded => Some(125),
+            Self::MonitoringFailed => Some(126),
+            Self::SpawnFailed => Some(127),
+            Self::Cancelled => Some(130),
+            Self::Interrupted => Some(131),
+            _ => None,
+        }
+    }
+}
+impl std::fmt::Display for JobState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Stats {
     pub sampled_at_ms: u64,
@@ -67,7 +146,7 @@ pub struct Stats {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Outcome {
-    pub state: String,
+    pub state: JobState,
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
     pub message: Option<String>,
@@ -83,7 +162,7 @@ pub struct Outcome {
 impl Outcome {
     pub fn interrupted(message: &str) -> Self {
         Self {
-            state: "interrupted".into(),
+            state: JobState::Interrupted,
             exit_code: None,
             signal: None,
             message: Some(message.into()),
@@ -102,7 +181,7 @@ impl Outcome {
 pub struct Job {
     pub id: String,
     pub sequence: u64,
-    pub state: String,
+    pub state: JobState,
     pub emergency: bool,
     pub requested_timeout_ms: u64,
     pub queue_limit_ms: u64,
@@ -123,10 +202,10 @@ pub struct Job {
 }
 impl Job {
     pub fn queued(&self) -> bool {
-        self.state == "queued"
+        self.state == JobState::Queued
     }
     pub fn active(&self) -> bool {
-        matches!(self.state.as_str(), "starting" | "running" | "cancelling")
+        self.state.is_active()
     }
     pub fn terminal(&self) -> bool {
         !self.queued() && !self.active()

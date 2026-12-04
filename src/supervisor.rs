@@ -66,7 +66,7 @@ pub fn run(dir: &Path) -> Result<()> {
         Ok(o) => o,
         Err(e) => {
             let mut o = Outcome::interrupted(&format!("supervisor failure: {e:#}"));
-            o.state = "monitoring_failed".into();
+            o.state = JobState::MonitoringFailed;
             o
         }
     };
@@ -235,7 +235,7 @@ fn failure_outcome(
         }
         Err(reason) => message.push_str(&format!("; {reason}")),
     }
-    o.state = "monitoring_failed".into();
+    o.state = JobState::MonitoringFailed;
     o.message = Some(message);
     o.elapsed_ms = elapsed.as_millis() as u64;
     o.stats = stats;
@@ -307,7 +307,7 @@ fn execute(dir: &Path, spec: &RunSpec) -> Result<Outcome> {
         Ok(c) => c,
         Err(e) => {
             let mut o = Outcome::interrupted(&e.to_string());
-            o.state = "spawn_failed".into();
+            o.state = JobState::SpawnFailed;
             return Ok(o);
         }
     };
@@ -348,7 +348,7 @@ fn execute(dir: &Path, spec: &RunSpec) -> Result<Outcome> {
     let signal = libc::WIFSIGNALED(status).then(|| libc::WTERMSIG(status));
     if reason.is_none() && dir.join("exec_error.json").exists() {
         reason = Some((
-            "spawn_failed".into(),
+            JobState::SpawnFailed,
             serde_json::from_slice::<String>(&std::fs::read(dir.join("exec_error.json"))?)?,
         ));
     }
@@ -356,11 +356,10 @@ fn execute(dir: &Path, spec: &RunSpec) -> Result<Outcome> {
         Some((s, m)) => (s, Some(m)),
         None => (
             if exit_code == Some(0) {
-                "succeeded"
+                JobState::Succeeded
             } else {
-                "failed"
-            }
-            .into(),
+                JobState::Failed
+            },
             None,
         ),
     };
@@ -392,7 +391,7 @@ fn monitor(
     [out, err]: [&mut Output; 2],
     clock_slot: &mut Option<native::Stopwatch>,
     stats: &mut Stats,
-) -> Result<Option<(String, String)>> {
+) -> Result<Option<(JobState, String)>> {
     let pid = guard.pid;
     let exit_notification = native::exit_notification(pid)?;
     let token = native::token(pid).context("obtain command identity")?;
@@ -420,7 +419,7 @@ fn monitor(
         pid,
         token,
     })?]);
-    let mut reason: Option<(String, String)> = None;
+    let mut reason: Option<(JobState, String)> = None;
     let mut root_exited = false;
     let mut next_sample = Duration::ZERO;
     let mut next_report = Duration::ZERO;
@@ -431,14 +430,16 @@ fn monitor(
         let mut control = [0u8; 32];
         match std::io::stdin().read(&mut control) {
             Ok(0) => {
-                reason
-                    .get_or_insert(("interrupted".into(), "daemon control channel closed".into()));
+                reason.get_or_insert((
+                    JobState::Interrupted,
+                    "daemon control channel closed".into(),
+                ));
             }
             Ok(n) => {
                 if control[..n].contains(&b'C') {
-                    reason.get_or_insert(("cancelled".into(), "withdrawn by client".into()));
+                    reason.get_or_insert((JobState::Cancelled, "withdrawn by client".into()));
                 } else if control[..n].contains(&b'S') {
-                    reason.get_or_insert(("interrupted".into(), "server shutdown".into()));
+                    reason.get_or_insert((JobState::Interrupted, "server shutdown".into()));
                 }
             }
             Err(e)
@@ -447,11 +448,11 @@ fn monitor(
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
                 ) => {}
             Err(e) => {
-                reason.get_or_insert(("monitoring_failed".into(), e.to_string()));
+                reason.get_or_insert((JobState::MonitoringFailed, e.to_string()));
             }
         }
         if elapsed >= Duration::from_millis(spec.timeout_ms) {
-            reason.get_or_insert(("timed_out".into(), "queue wall-clock limit exceeded".into()));
+            reason.get_or_insert((JobState::TimedOut, "queue wall-clock limit exceeded".into()));
         }
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         // WNOWAIT pins the group leader's PID until group cleanup has completed.
@@ -465,7 +466,7 @@ fn monitor(
         };
         if rc < 0 {
             reason.get_or_insert((
-                "monitoring_failed".into(),
+                JobState::MonitoringFailed,
                 std::io::Error::last_os_error().to_string(),
             ));
         } else {
@@ -486,7 +487,7 @@ fn monitor(
                         stats.peak_sampled_footprint_bytes.max(footprint);
                     if footprint > spec.memory_bytes {
                         reason.get_or_insert((
-                            "memory_exceeded".into(),
+                            JobState::MemoryExceeded,
                             format!(
                                 "sampled process tree {} exceeded cap",
                                 native::MEMORY_METRIC
@@ -495,7 +496,7 @@ fn monitor(
                     }
                 }
                 Err(e) => {
-                    reason.get_or_insert(("monitoring_failed".into(), format!("{e:#}")));
+                    reason.get_or_insert((JobState::MonitoringFailed, format!("{e:#}")));
                 }
             }
             next_sample = elapsed + Duration::from_millis(spec.monitor_ms);
@@ -510,7 +511,7 @@ fn monitor(
             if !output.eof {
                 if let Err(e) = output.drain(&mut { input }) {
                     reason.get_or_insert((
-                        "monitoring_failed".into(),
+                        JobState::MonitoringFailed,
                         format!("log write/read failed: {e:#}"),
                     ));
                     guard.tree.as_mut().unwrap().kill()?;
@@ -697,7 +698,7 @@ mod tests {
             Duration::from_secs(3),
             Stats::default(),
         );
-        assert_eq!(outcome.state, "monitoring_failed");
+        assert_eq!(outcome.state, JobState::MonitoringFailed);
         assert_eq!(outcome.signal, Some(libc::SIGKILL));
         let message = outcome.message.unwrap();
         assert!(message.contains("cleanup unresolved"), "{message}");

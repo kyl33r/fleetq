@@ -180,10 +180,7 @@ fn tool_result(result: ToolResponse) -> CallToolResult {
     }
 }
 fn terminal(value: &Value) -> bool {
-    !matches!(
-        value["state"].as_str(),
-        Some("queued" | "starting" | "running" | "cancelling")
-    )
+    crate::wait_set::terminal(value).unwrap_or(true)
 }
 
 #[derive(Clone)]

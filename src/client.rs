@@ -1,4 +1,4 @@
-use crate::model::{Envelope, Request, Response};
+use crate::model::{Envelope, JobState, Request, Response};
 use anyhow::{ensure, Context as _, Result};
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -89,27 +89,19 @@ pub fn rpc(socket: &Path, request: Request) -> Result<serde_json::Value> {
 pub fn wait(socket: &Path, id: &str) -> Result<serde_json::Value> {
     loop {
         let value = rpc(socket, Request::Status { id: id.into() })?;
-        if !matches!(
-            value["state"].as_str(),
-            Some("queued" | "starting" | "running" | "cancelling")
-        ) {
+        if crate::wait_set::terminal(&value).unwrap_or(true) {
             return Ok(value);
         }
         std::thread::sleep(Duration::from_millis(250));
     }
 }
 pub fn outcome_exit(value: &serde_json::Value) -> i32 {
-    match value["state"].as_str().unwrap_or("") {
-        "succeeded" => 0,
-        "failed" => value["outcome"]["exit_code"]
+    match value["state"].as_str().and_then(JobState::parse) {
+        Some(JobState::Failed) => value["outcome"]["exit_code"]
             .as_i64()
             .map(|n| n.clamp(1, 255) as i32)
             .unwrap_or(1),
-        "timed_out" => 124,
-        "memory_exceeded" => 125,
-        "spawn_failed" => 127,
-        "cancelled" => 130,
-        "interrupted" => 131,
-        _ => 126,
+        Some(state) => state.exit_code().unwrap_or(126),
+        None => 126,
     }
 }

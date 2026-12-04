@@ -161,7 +161,7 @@ impl Server {
                 let mut j = Job {
                     id: uuid::Uuid::new_v4().to_string(),
                     sequence: 0,
-                    state: "queued".into(),
+                    state: JobState::Queued,
                     emergency,
                     requested_timeout_ms: timeout,
                     queue_limit_ms: limit,
@@ -276,15 +276,15 @@ impl Server {
                 if j.queued() {
                     j.cancellation_requested = true;
                     let mut o = Outcome::interrupted("withdrawn before execution");
-                    o.state = "cancelled".into();
-                    j.state = o.state.clone();
+                    o.state = JobState::Cancelled;
+                    j.state = o.state;
                     j.outcome = Some(o);
                     self.store.save(&j)?;
                     self.jobs[i] = j;
                     self.redact(&id);
                 } else if j.active() {
                     j.cancellation_requested = true;
-                    j.state = "cancelling".into();
+                    j.state = JobState::Cancelling;
                     self.store.save(&j)?;
                     self.jobs[i] = j;
                     if let Some(r) = self.runners.get_mut(&id) {
@@ -374,15 +374,15 @@ impl Server {
             };
             let id = self.jobs[i].id.clone();
             let mut j = self.jobs[i].clone();
-            j.state = "starting".into();
+            j.state = JobState::Starting;
             self.store.save(&j)?;
             self.jobs[i] = j;
             self.power.update(self.cfg.performance_while_running, true);
             if let Err(e) = self.launch(i) {
                 let mut j = self.jobs[i].clone();
                 let mut o = Outcome::interrupted(&format!("launch failed: {e:#}"));
-                o.state = "spawn_failed".into();
-                j.state = o.state.clone();
+                o.state = JobState::SpawnFailed;
+                j.state = o.state;
                 j.outcome = Some(o);
                 self.store.save(&j)?;
                 self.jobs[i] = j;
@@ -468,7 +468,7 @@ impl Server {
                         let mut j = self.jobs[i].clone();
                         j.started_at_ms = Some(at_ms);
                         if !j.cancellation_requested {
-                            j.state = "running".into();
+                            j.state = JobState::Running;
                         }
                         self.store.save(&j)?;
                         self.jobs[i] = j;
@@ -504,7 +504,7 @@ impl Server {
                             quarantine = true;
                         }
                         let mut o = Outcome::interrupted(&message);
-                        o.state = "monitoring_failed".into();
+                        o.state = JobState::MonitoringFailed;
                         o.elapsed_ms = self.jobs[i]
                             .started_at_ms
                             .map_or(0, |t| self.now().saturating_sub(t));
@@ -514,7 +514,7 @@ impl Server {
                 };
                 let mut j = self.jobs[i].clone();
                 j.reservation_quarantined = quarantine;
-                j.state = outcome.state.clone();
+                j.state = outcome.state;
                 j.stats = outcome.stats.clone();
                 j.outcome = Some(outcome);
                 j.helper_pid = None;
@@ -804,7 +804,7 @@ fn recover<H: crate::process_tree::Host + Clone>(
                 )
             }
         };
-        j.state = outcome.state.clone();
+        j.state = outcome.state;
         j.stats = outcome.stats.clone();
         j.outcome = Some(outcome);
         (j.helper_pid, j.helper_token) = helper;
@@ -1100,7 +1100,7 @@ mod maintenance_tests {
         assert_eq!(m["queued_jobs"], 1);
         assert_eq!(s.store.maintenance().unwrap(), MaintenanceMode::Paused);
         s.dispatch().unwrap();
-        assert_eq!(s.jobs[0].state, "queued");
+        assert_eq!(s.jobs[0].state, JobState::Queued);
         assert!(s.runners.is_empty());
         assert_eq!(
             s.handle(submit(tmp.path(), "t")).unwrap()["id"],
@@ -1114,10 +1114,10 @@ mod maintenance_tests {
         assert!(s.snapshot(first["id"].as_str().unwrap()).unwrap()["estimate"].is_null());
         s.handle(Request::Drain { all: true }).unwrap();
         assert_eq!(s.maintenance_status()["ready_to_restart"], false);
-        s.jobs[0].state = "running".into();
+        s.jobs[0].state = JobState::Running;
         s.handle(Request::Drain { all: false }).unwrap();
         assert_eq!(s.maintenance_status()["ready_to_restart"], false);
-        s.jobs[0].state = "succeeded".into();
+        s.jobs[0].state = JobState::Succeeded;
         assert_eq!(s.maintenance_status()["ready_to_restart"], true);
     }
 
@@ -1167,7 +1167,7 @@ mod maintenance_tests {
             "exported-secret"
         );
         s.handle(Request::Cancel { id: id.clone() }).unwrap();
-        assert_eq!(s.jobs[0].state, "cancelled");
+        assert_eq!(s.jobs[0].state, JobState::Cancelled);
         assert_redacted(&s.store.context(&id).unwrap());
     }
 
@@ -1183,7 +1183,7 @@ mod maintenance_tests {
         // A file where the job directory belongs fails launch before any spawn.
         std::fs::write(s.dir(&id), "not a directory").unwrap();
         s.dispatch().unwrap();
-        assert_eq!(s.jobs[0].state, "spawn_failed");
+        assert_eq!(s.jobs[0].state, JobState::SpawnFailed);
         assert!(s.runners.is_empty());
         assert_redacted(&s.store.context(&id).unwrap());
     }
@@ -1214,9 +1214,9 @@ mod maintenance_tests {
             native::atomic_json(&dir.join("spec.json"), &spec).unwrap();
             ids.push(id);
         }
-        s.jobs[0].state = "succeeded".into();
+        s.jobs[0].state = JobState::Succeeded;
         s.jobs[0].outcome = Some(Outcome::interrupted("fixture"));
-        s.jobs[1].state = "running".into();
+        s.jobs[1].state = JobState::Running;
         let spec = |id: &str| -> RunSpec {
             serde_json::from_slice(&std::fs::read(s.dir(id).join("spec.json")).unwrap()).unwrap()
         };
@@ -1264,7 +1264,7 @@ mod recovery_tests {
         let mut j = Job {
             id: id.into(),
             sequence: 0,
-            state: "running".into(),
+            state: JobState::Running,
             emergency: false,
             requested_timeout_ms: 1000,
             queue_limit_ms: 1000,
@@ -1345,13 +1345,13 @@ mod recovery_tests {
         recover(&host, &store, &mut jobs, &state, Duration::ZERO).unwrap();
 
         let stuck = &jobs[0];
-        assert_eq!(stuck.state, "interrupted");
+        assert_eq!(stuck.state, JobState::Interrupted);
         assert!(stuck.terminal() && stuck.holds_reservation());
         let message = stuck.outcome.as_ref().unwrap().message.clone().unwrap();
         assert!(message.contains("cleanup unresolved"), "{message}");
         assert!(message.contains("pid 2789"), "{message}");
         for j in &jobs[1..] {
-            assert_eq!(j.state, "interrupted");
+            assert_eq!(j.state, JobState::Interrupted);
             assert!(!j.holds_reservation(), "{}", j.id);
         }
         assert!(
@@ -1371,7 +1371,7 @@ mod recovery_tests {
         native::private_dir(&state.join("jobs")).unwrap();
         let mut store = Store::open(&state.join("jobs.sqlite")).unwrap();
         let mut j = job(&mut store, &state, "q");
-        j.state = "interrupted".into();
+        j.state = JobState::Interrupted;
         let mut o = Outcome::interrupted("fixture");
         o.finished_at_ms = 0;
         j.outcome = Some(o);

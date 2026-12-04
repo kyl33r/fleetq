@@ -39,13 +39,12 @@ pub fn validate(ids: &[String], block: bool, wait_ms: Option<u64>) -> Result<Opt
 }
 
 pub fn terminal(job: &Value) -> Result<bool> {
-    match job["state"].as_str() {
-        Some("queued" | "starting" | "running" | "cancelling") => Ok(false),
-        Some(
-            "succeeded" | "failed" | "timed_out" | "memory_exceeded" | "cancelled" | "spawn_failed"
-            | "monitoring_failed" | "interrupted",
-        ) => Ok(true),
-        _ => anyhow::bail!("missing or unknown job state"),
+    match job["state"]
+        .as_str()
+        .and_then(crate::model::JobState::parse)
+    {
+        Some(state) => Ok(state.is_terminal()),
+        None => anyhow::bail!("missing or unknown job state"),
     }
 }
 

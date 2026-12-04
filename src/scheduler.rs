@@ -1,4 +1,7 @@
-use crate::{config::Config, model::Job};
+use crate::{
+    config::Config,
+    model::{Job, JobState},
+};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -77,7 +80,7 @@ fn history(jobs: &[Job]) -> HashMap<u64, Vec<u64>> {
     let mut finished: Vec<_> = jobs
         .iter()
         .filter_map(|j| j.outcome.as_ref().map(|o| (j, o)))
-        .filter(|(_, o)| matches!(o.state.as_str(), "succeeded" | "timed_out"))
+        .filter(|(_, o)| matches!(o.state, JobState::Succeeded | JobState::TimedOut))
         .collect();
     finished.sort_by_key(|(_, o)| std::cmp::Reverse(o.finished_at_ms));
     for (j, o) in finished {
@@ -165,7 +168,7 @@ fn simulate(
             {
                 let end = clock.saturating_add(remaining(&jobs[i], clock, h, historical));
                 pending.get_mut(&lane(&jobs[i])).unwrap().pop_front();
-                jobs[i].state = "running".into();
+                jobs[i].state = JobState::Running;
                 result.insert(
                     jobs[i].id.clone(),
                     Projection {
@@ -183,7 +186,7 @@ fn simulate(
         clock = next;
         active.retain(|(i, end)| {
             if *end <= clock {
-                jobs[*i].state = "succeeded".into();
+                jobs[*i].state = JobState::Succeeded;
                 false
             } else {
                 true
@@ -214,7 +217,7 @@ mod tests {
         Job {
             id: seq.to_string(),
             sequence: seq,
-            state: "queued".into(),
+            state: JobState::Queued,
             emergency,
             requested_timeout_ms: q,
             queue_limit_ms: q,
@@ -280,7 +283,7 @@ mod tests {
         let mut c = config();
         c.memory_cap_bytes = 8;
         let mut quarantined = job(1, 1000, 4, false);
-        quarantined.state = "interrupted".into();
+        quarantined.state = JobState::Interrupted;
         quarantined.reservation_quarantined = true;
         let j = vec![quarantined, job(2, 1000, 8, false), job(3, 5000, 4, false)];
         let e = estimates(&j, &c, 0);
@@ -298,21 +301,21 @@ mod tests {
         for (i, elapsed) in [100, 200, 300, 400, 500, 600].into_iter().enumerate() {
             let mut j = job(i as u64, 1000, 1, false);
             let mut o = crate::model::Outcome::interrupted("fixture");
-            o.state = "succeeded".into();
+            o.state = JobState::Succeeded;
             o.elapsed_ms = elapsed;
-            j.state = o.state.clone();
+            j.state = o.state;
             j.outcome = Some(o);
             jobs.push(j);
         }
         let mut cancelled = job(7, 1000, 1, false);
         let mut o = crate::model::Outcome::interrupted("fixture");
-        o.state = "cancelled".into();
+        o.state = JobState::Cancelled;
         o.elapsed_ms = 999;
-        cancelled.state = o.state.clone();
+        cancelled.state = o.state;
         cancelled.outcome = Some(o);
         jobs.push(cancelled);
         let mut running = job(8, 1000, 1, false);
-        running.state = "running".into();
+        running.state = JobState::Running;
         running.started_at_ms = Some(0);
         jobs.push(running);
         let e = estimates(&jobs, &c, 250);
@@ -324,7 +327,7 @@ mod tests {
     fn reassignment_merges_fifo_and_preserves_running_limits() {
         let c = config();
         let mut running = job(1, 500, 1, false);
-        running.state = "running".into();
+        running.state = JobState::Running;
         let mut jobs = vec![running, job(3, 5000, 1, false), job(2, 2000, 1, false)];
         crate::server::reconcile(&mut jobs, &c).unwrap();
         assert_eq!(jobs[0].queue_limit_ms, 500);
