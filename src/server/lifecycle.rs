@@ -45,7 +45,9 @@ impl Server {
             if let Some(status) = r.child.try_wait()? {
                 let mut quarantine = false;
                 let outcome = match read_result(&self.dir(&id)) {
-                    Ok(Some(outcome)) => remote_outcome(&self.dir(&id)).unwrap_or(outcome),
+                    Ok(Some(outcome)) => self
+                        .executor(&self.jobs[i])
+                        .outcome(&self.dir(&id), outcome),
                     missing => {
                         // An unexpected supervisor failure is not a license to release live
                         // work. An unconfirmed cleanup holds the reservation, not the daemon.

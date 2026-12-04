@@ -1,0 +1,87 @@
+//! How a job is executed on its host. The daemon always runs a local supervisor; the
+//! executor decides what that supervisor runs and whose outcome counts.
+//!
+//! - `Local`: the supervisor runs the job itself.
+//! - `Ssh`: the supervisor runs `jobq __remote`, which starts the job under a supervisor
+//!   on the host over plain ssh and fetches the outcome the host reported.
+
+use crate::{
+    hosts::HostConfig,
+    model::{CommandSpec, Context, Outcome, RunSpec},
+    remote::{REMOTE_RESULT, REMOTE_SPEC},
+};
+use anyhow::Result;
+use std::path::Path;
+
+pub trait Executor {
+    /// The spec the local supervisor runs for `job` (written to `dir/spec.json`).
+    fn supervised_spec(&self, dir: &Path, job: RunSpec) -> Result<RunSpec>;
+    /// The job's outcome, given what the local supervisor reported.
+    fn outcome(&self, _dir: &Path, supervised: Outcome) -> Outcome {
+        supervised
+    }
+}
+
+/// The executor for a job placed on `host` (None or a local host: run here).
+pub fn for_host(host: Option<&HostConfig>) -> Box<dyn Executor> {
+    match host {
+        Some(h) if !h.is_local() => Box::new(Ssh(h.clone())),
+        _ => Box::new(Local),
+    }
+}
+
+pub struct Local;
+impl Executor for Local {
+    fn supervised_spec(&self, _dir: &Path, job: RunSpec) -> Result<RunSpec> {
+        Ok(job)
+    }
+}
+
+/// A remote host reached over ssh.
+pub struct Ssh(pub HostConfig);
+impl Executor for Ssh {
+    /// The job's real spec goes to the host; the local spec only supervises the helper.
+    fn supervised_spec(&self, dir: &Path, job: RunSpec) -> Result<RunSpec> {
+        crate::native::atomic_json(&dir.join(REMOTE_SPEC), &job)?;
+        let exe = std::env::current_exe()?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("non-UTF8 executable path"))?;
+        // The helper needs only what ssh needs from the daemon's own environment.
+        let env = ["PATH", "HOME", "USER", "LOGNAME", "SSH_AUTH_SOCK", "LANG"]
+            .iter()
+            .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
+            .collect();
+        Ok(RunSpec {
+            id: job.id.clone(),
+            context: Context {
+                command: CommandSpec::Exec {
+                    argv: vec![
+                        exe,
+                        "__remote".into(),
+                        serde_json::to_string(&self.0)?,
+                        dir.to_string_lossy().into_owned(),
+                    ],
+                },
+                cwd: dir.to_string_lossy().into_owned(),
+                env,
+                umask: Some(0o077),
+            },
+            // Room to upload, start and fetch around the remote job's own deadline.
+            timeout_ms: job.timeout_ms.saturating_add(120_000),
+            memory_bytes: 512 << 20,
+            monitor_ms: job.monitor_ms.max(200),
+            log_cap_bytes: job.log_cap_bytes,
+            stall_after_ms: None,
+            stall_min_cpu_ms: 0,
+            stall_requires_pressure: true,
+        })
+    }
+    /// The outcome the host reported, when the helper fetched one.
+    fn outcome(&self, dir: &Path, supervised: Outcome) -> Outcome {
+        std::fs::read(dir.join(REMOTE_RESULT))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(supervised)
+    }
+}

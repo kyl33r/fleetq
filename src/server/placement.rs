@@ -135,17 +135,7 @@ impl Server {
             stall_min_cpu_ms: self.cfg.stall_min_cpu_ms,
             stall_requires_pressure: self.cfg.stall_requires_pressure,
         };
-        let host = self
-            .cfg
-            .hosts
-            .iter()
-            .find(|h| Some(&h.name) == j.host.as_ref())
-            .filter(|h| !h.is_local())
-            .cloned();
-        let spec = match host {
-            None => spec,
-            Some(host) => self.remote_spec(&dir, spec, &host)?,
-        };
+        let spec = self.executor(j).supervised_spec(&dir, spec)?;
         native::atomic_json(&dir.join("spec.json"), &spec)?;
         let mut child = Command::new(std::env::current_exe()?)
             .arg("__supervise")
@@ -186,47 +176,13 @@ impl Server {
         );
         Ok(())
     }
-    /// A remote job runs under a local supervisor whose command is `jobq __remote`. The
-    /// job's real spec goes to the host; the local spec only supervises the ssh helper.
-    pub(super) fn remote_spec(
-        &self,
-        dir: &Path,
-        job: RunSpec,
-        host: &crate::hosts::HostConfig,
-    ) -> Result<RunSpec> {
-        native::atomic_json(&dir.join(crate::remote::REMOTE_SPEC), &job)?;
-        let exe = std::env::current_exe()?
-            .into_os_string()
-            .into_string()
-            .map_err(|_| anyhow::anyhow!("non-UTF8 executable path"))?;
-        // The helper needs only what ssh needs from the daemon's own environment.
-        let env = ["PATH", "HOME", "USER", "LOGNAME", "SSH_AUTH_SOCK", "LANG"]
-            .iter()
-            .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
-            .collect();
-        Ok(RunSpec {
-            id: job.id.clone(),
-            context: Context {
-                command: CommandSpec::Exec {
-                    argv: vec![
-                        exe,
-                        "__remote".into(),
-                        serde_json::to_string(host)?,
-                        dir.to_string_lossy().into_owned(),
-                    ],
-                },
-                cwd: dir.to_string_lossy().into_owned(),
-                env,
-                umask: Some(0o077),
-            },
-            // Room to upload, start and fetch around the remote job's own deadline.
-            timeout_ms: job.timeout_ms.saturating_add(120_000),
-            memory_bytes: 512 << 20,
-            monitor_ms: job.monitor_ms.max(200),
-            log_cap_bytes: job.log_cap_bytes,
-            stall_after_ms: None,
-            stall_min_cpu_ms: 0,
-            stall_requires_pressure: true,
-        })
+    /// How this job runs on its host: directly, or over ssh.
+    pub(super) fn executor(&self, j: &Job) -> Box<dyn crate::executor::Executor> {
+        crate::executor::for_host(
+            self.cfg
+                .hosts
+                .iter()
+                .find(|h| Some(&h.name) == j.host.as_ref()),
+        )
     }
 }

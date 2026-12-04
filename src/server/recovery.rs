@@ -9,12 +9,6 @@ pub(super) fn quarantine_message(e: &anyhow::Error) -> String {
     format!("cleanup unresolved: {e:#}; memory reservation held until a later cleanup confirms the process tree is gone")
 }
 
-/// The outcome a remote host reported, which replaces the local helper's.
-pub(super) fn remote_outcome(dir: &Path) -> Option<Outcome> {
-    let bytes = std::fs::read(dir.join(crate::remote::REMOTE_RESULT)).ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
 pub(super) fn read_result(dir: &Path) -> Result<Option<Outcome>> {
     match std::fs::read(dir.join("result.json")) {
         Ok(raw) => Ok(Some(
