@@ -105,11 +105,18 @@ pub enum What {
         files: Vec<String>,
     },
     TestsTouched,
+    /// Any command, run in the checked-out worktree after the repo's setup.
+    Run {
+        command: String,
+    },
 }
 impl What {
     /// `typecheck`, `lint`, `tests:a.ts,b.ts`, `tests:touched`.
     pub fn parse(s: &str) -> Result<Self> {
         Ok(match s.split_once(':') {
+            Some(("run", command)) if !command.trim().is_empty() => Self::Run {
+                command: command.into(),
+            },
             Some(("tests", "touched")) => Self::TestsTouched,
             Some(("tests", files)) => Self::Tests {
                 files: files
@@ -127,6 +134,7 @@ impl What {
             Self::Named { name } => name.clone(),
             Self::Tests { .. } => "tests".into(),
             Self::TestsTouched => "tests:touched".into(),
+            Self::Run { .. } => "run".into(),
         }
     }
 }
@@ -251,22 +259,41 @@ fn quote(s: &str) -> String {
 }
 
 pub fn plan(repo: RepoAt, cfg: &RepoConfig, what: &What) -> Result<Plan> {
+    let run_check;
     let (check, files) = match what {
         What::Named { name } => (name.clone(), Vec::new()),
         What::Tests { files } => (cfg.tests_check.clone(), files.clone()),
         What::TestsTouched => (cfg.tests_check.clone(), touched_tests(&repo, cfg)?),
+        // The command is part of the dedupe key through `files`.
+        What::Run { command } => ("run".to_string(), vec![command.clone()]),
     };
-    let c = cfg
-        .checks
-        .get(&check)
-        .with_context(|| format!("repo {} has no check named {check:?}", cfg.name))?;
-    for f in &files {
+    let c = match what {
+        What::Run { command } => {
+            run_check = CheckConfig {
+                run: command.clone(),
+                parser: generic(),
+                heavy: false,
+                heavy_over: None,
+                timeout: None,
+                memory: None,
+            };
+            &run_check
+        }
+        _ => cfg
+            .checks
+            .get(&check)
+            .with_context(|| format!("repo {} has no check named {check:?}", cfg.name))?,
+    };
+    for f in files.iter().filter(|_| !matches!(what, What::Run { .. })) {
         ensure!(
             !f.starts_with('/') && !f.split('/').any(|p| p == ".."),
             "test file {f:?} must be relative to the repository root"
         );
     }
-    let file_args = files.iter().map(|f| quote(f)).collect::<Vec<_>>().join(" ");
+    let file_args = match what {
+        What::Run { .. } => String::new(),
+        _ => files.iter().map(|f| quote(f)).collect::<Vec<_>>().join(" "),
+    };
     let command = c.run.replace("{files}", &file_args);
     let heavy = c.heavy || c.heavy_over.is_some_and(|n| files.len() > n);
     let script = checkout_script(&cfg.setup, &command);
@@ -388,6 +415,12 @@ mod tests {
             }
         );
         assert!(What::parse("").is_err());
+        assert_eq!(
+            What::parse("run:make docs").unwrap(),
+            What::Run {
+                command: "make docs".into()
+            }
+        );
     }
 
     #[test]

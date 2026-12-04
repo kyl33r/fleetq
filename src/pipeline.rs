@@ -122,8 +122,8 @@ impl Pipeline {
     pub fn local(cfg: &Config) -> Self {
         Self {
             admit: Vec::new(),
-            filter: Vec::new(),
-            score: Vec::new(),
+            filter: vec![Box::new(PinnedHost)],
+            score: vec![Box::new(AvoidFailedHosts)],
             order: Box::new(TieredOrder {
                 inner: BucketOrder {
                     aging_ms: cfg.aging_ms,
@@ -362,6 +362,30 @@ impl Order for TieredOrder {
     }
 }
 
+/// A job pinned to one host runs only there.
+pub struct PinnedHost;
+impl Filter for PinnedHost {
+    fn keep(&self, job: &Job, host: &HostView) -> Verdict {
+        match &job.pin_host {
+            Some(h) if *h != host.name => Verdict::reject("pinned_host", format!("pinned to {h}")),
+            _ => Verdict::Pass,
+        }
+    }
+}
+
+/// A retried job prefers hosts where it has not been killed.
+pub struct AvoidFailedHosts;
+impl Score for AvoidFailedHosts {
+    fn score(&self, job: &Job, host: &HostView) -> i64 {
+        let failed_here = job
+            .history
+            .iter()
+            .filter(|a| a.host.as_deref() == Some(host.name.as_str()))
+            .count() as i64;
+        -100 * failed_here
+    }
+}
+
 /// At most `runners` jobs hold a runner on a host at once.
 pub struct RunnerSlots;
 impl Limit for RunnerSlots {
@@ -488,6 +512,7 @@ mod tests {
             kind: None,
             repo: None,
             host: None,
+            pin_host: None,
             check: None,
             helper_pid: None,
             helper_token: None,

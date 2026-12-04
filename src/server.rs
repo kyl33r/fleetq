@@ -196,8 +196,8 @@ impl Server {
                 let limit = self.cfg.route(timeout)?;
                 let memory = max_memory_bytes.unwrap_or(self.cfg.default_memory_bytes);
                 ensure!(
-                    memory > 0 && memory <= self.cfg.memory_cap_bytes,
-                    "job memory must be positive and fit total memory budget"
+                    memory > 0 && memory <= self.largest_memory_cap(),
+                    "job memory must be positive and fit some host's memory budget"
                 );
                 validate_context(&context)?;
                 for (k, v) in &env_overrides {
@@ -241,6 +241,7 @@ impl Server {
                     kind: None,
                     repo: None,
                     host: None,
+                    pin_host: None,
                     check: None,
                 };
                 if let crate::pipeline::Verdict::Reject { rule, reason } =
@@ -322,6 +323,11 @@ impl Server {
                 Ok(
                     json!({"snapshot_at_ms":self.now(),"config":self.cfg,"ordinary":queues,"maintenance":self.maintenance_status(),"scheduling":self.scheduling,"memory_metric":native::MEMORY_METRIC,"power_profile":self.power.status(self.cfg.performance_while_running),
                     "emergency":{"queued":self.jobs.iter().filter(|j|j.emergency&&j.queued()).count(),"running":self.jobs.iter().filter(|j|j.emergency&&j.active()).count(),"estimate":queue_estimate(&self.jobs,&estimates,|j|j.emergency)},
+                    "hosts": self.host_views().iter().map(|h| json!({"name":h.name,"tags":h.tags,"os":h.os,
+                        "runners":h.runners,"active":h.active,"heavy_runners":h.heavy_runners,"active_heavy":h.active_heavy,
+                        "free_memory_bytes":h.free_memory,
+                        "queued_here":self.jobs.iter().filter(|j| j.queued() && self.pipeline().ranked_hosts(j, std::slice::from_ref(h)).len() == 1).count(),
+                        "facts": h.facts.as_ref().map(|f| match f { Ok(f) => json!(f), Err(e) => json!({"error": e}) })})).collect::<Vec<_>>(),
                     "active_runners":self.runners.len(),"reserved_memory_bytes":reserved,"quarantined_jobs":quarantined,
                     "free_admission_memory_bytes":self.cfg.memory_cap_bytes.saturating_sub(reserved)}),
                 )
@@ -388,6 +394,7 @@ impl Server {
                     plan,
                     &cfg,
                     CheckOptions {
+                        pin_host: None,
                         priority,
                         labels,
                         session,
@@ -567,6 +574,25 @@ impl Server {
                 }
             })
             .collect()
+    }
+    /// The most any host could reserve for one job; unknown (unprobed) hosts do not limit.
+    fn largest_memory_cap(&self) -> u64 {
+        if !self.cfg.probe_hosts {
+            return self.cfg.memory_cap_bytes;
+        }
+        self.cfg
+            .hosts
+            .iter()
+            .map(|h| match &h.memory_cap {
+                Some(c) => crate::config::bytes(c).unwrap_or(0),
+                None if h.is_local() => self.cfg.memory_cap_bytes,
+                None => match self.facts.get(&h.name) {
+                    Some(Ok(f)) => f.physical_memory_bytes / 4 * 3,
+                    _ => u64::MAX,
+                },
+            })
+            .max()
+            .unwrap_or(self.cfg.memory_cap_bytes)
     }
     fn pipeline(&self) -> Pipeline {
         Pipeline::with_rules(&self.cfg)
@@ -838,7 +864,7 @@ impl Server {
         let memory = plan
             .memory_bytes
             .unwrap_or(self.cfg.default_memory_bytes)
-            .min(self.cfg.memory_cap_bytes);
+            .min(self.largest_memory_cap());
         let mut j = Job {
             id: id.clone(),
             sequence: 0,
@@ -865,6 +891,7 @@ impl Server {
             kind: Some(format!("check:{}", plan.check)),
             repo: Some(plan.repo.url.clone()),
             host: None,
+            pin_host: opts.pin_host,
             check: Some(CheckMeta {
                 key: plan.key.clone(),
                 repo_name: cfg.name.clone(),
@@ -920,6 +947,7 @@ impl Server {
             return Ok(());
         };
         let follow = CheckOptions {
+            pin_host: None,
             priority: Priority::Low,
             labels: Vec::new(),
             session: self.jobs[i].session.clone(),
@@ -928,7 +956,8 @@ impl Server {
             for_job: Some(id.clone()),
         };
         let mut meta_out = meta.clone();
-        if meta.want_baseline && meta.baseline.is_none() {
+        // Generic output has no stable failure keys, so a baseline could not be compared.
+        if meta.want_baseline && meta.baseline.is_none() && meta.parser != "generic" {
             let repo = crate::checks::resolve_repo(&meta.repo_path, Some(&meta.commit))?;
             if let Ok(base) = crate::checks::merge_base(&repo, &cfg.base) {
                 if base != meta.commit {
@@ -962,8 +991,12 @@ impl Server {
                     files: parsed.failing_files,
                 },
             )?;
-            // Always a fresh run: a cached result would not test flakiness.
-            meta_out.rerun = Some(self.enqueue_check(plan, &cfg, follow)?);
+            // Always a fresh run, on the same host: a cached result would not test flakiness.
+            let same_host = CheckOptions {
+                pin_host: self.jobs[i].host.clone(),
+                ..follow
+            };
+            meta_out.rerun = Some(self.enqueue_check(plan, &cfg, same_host)?);
         }
         let i = self.index(&id)?;
         let mut j = self.jobs[i].clone();
@@ -1012,6 +1045,9 @@ impl Server {
         let mut flaky: Vec<String> = Vec::new();
         let mut tail = String::new();
         if let Some(meta) = &j.check {
+            if meta.parser == "generic" && j.state == JobState::Failed {
+                baseline = json!({"state": "not_comparable", "reason": "generic output has no stable failure keys"});
+            }
             if let Some(b) = meta.baseline.as_deref().and_then(|b| self.index(b).ok()) {
                 let bj = &self.jobs[b];
                 if bj.terminal() {
@@ -1156,6 +1192,7 @@ impl Server {
             elapsed_ms: outcome.elapsed_ms,
             peak_rss_bytes: outcome.stats.peak_sampled_rss_bytes,
             finished_at_ms: outcome.finished_at_ms,
+            host: j.host.take(),
         });
         j.attempt += 1;
         j.priority = Priority::Low;
@@ -1596,6 +1633,7 @@ fn human(secs: u64) -> String {
 
 #[derive(Clone)]
 struct CheckOptions {
+    pin_host: Option<String>,
     priority: Priority,
     labels: Vec<String>,
     session: Option<String>,
@@ -2256,6 +2294,7 @@ mod recovery_tests {
             kind: None,
             repo: None,
             host: None,
+            pin_host: None,
             check: None,
         };
         let ctx = crate::model::Context {

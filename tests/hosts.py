@@ -41,6 +41,10 @@ require = {{ tags = ["gpu"] }}
 name = "prefer-here"
 when = {{ labels = "spill" }}
 prefer = {{ host = "here", weight = 10 }}
+[[rules]]
+name = "prefer-far"
+when = {{ labels = "spill-back|move" }}
+prefer = {{ host = "far", weight = 10 }}
 """
 
 
@@ -81,8 +85,33 @@ def test(f, remote):
     assert f.wait(blocker, timeout=30)["host"] == "here", f.status(blocker)
     print("PASS: spill to the next-ranked host when the preferred one is full", flush=True)
 
+    # Spill the other way: far is preferred and full (2 runners), so the third goes here.
+    busy = [submit(f, ["/bin/sleep", "4"], ["spill-back"]) for _ in range(2)]
+    back = submit(f, ["/bin/echo", "back"], ["spill-back"])
+    assert f.wait(back, timeout=30)["host"] == "here", f.status(back)
+    assert all(f.wait(b, timeout=30)["host"] == "far" for b in busy)
+    print("PASS: spill in the other direction (preferred far host full)", flush=True)
+
+    # Reload refuses an invalid rule file and keeps the running configuration.
+    good = f.config.read_text()
+    f.config.write_text(good.replace('labels = "gpu"', 'labels = "("', 1))
+    try:
+        f.rpc("reload")
+        raise RuntimeError("invalid rules reloaded")
+    except AssertionError as e:
+        assert "gpu-nowhere" in str(e) and "when.labels" in str(e), e
+    f.config.write_text(good)
+    print("PASS: reload rejects invalid rules, naming the rule and field", flush=True)
+
     f.configure(extra=HOSTS, attempts=2, queues='["2s", "10s", "30s"]', cap="1GiB")
     f.rpc("reload")
+
+    # A killed job retries away from the host that killed it.
+    moved = submit(f, ["/bin/sleep", "20"], ["move"], timeout_ms=2000)
+    result = f.wait(moved, timeout=60)
+    assert result["attempt"] == 2 and result["history"][0]["host"] == "far", result
+    assert result["host"] == "here", result
+    print("PASS: a retry moves to another host", flush=True)
     timed = submit(f, ["/bin/sleep", "20"], ["far"], timeout_ms=2000)
     result = f.wait(timed, timeout=60)
     assert result["state"] == "timed_out", result

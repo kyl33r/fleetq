@@ -191,6 +191,7 @@ mod tests {
             kind: None,
             repo: None,
             host: None,
+            pin_host: None,
             check: None,
         }
     }

@@ -214,8 +214,8 @@ impl Config {
             stall_requires_pressure: raw.stall_requires_pressure,
             max_attempts: {
                 ensure!(
-                    (1..=5).contains(&raw.max_attempts),
-                    "max_attempts must be 1..5"
+                    (1..=2).contains(&raw.max_attempts),
+                    "max_attempts must be 1 or 2 (one retry)"
                 );
                 raw.max_attempts
             },

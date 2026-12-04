@@ -269,6 +269,9 @@ pub struct Job {
     /// The host the job runs or ran on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// Run only on this host (a flaky re-run goes where the failure happened).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_host: Option<String>,
     /// Set for intent-level checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<CheckMeta>,
@@ -319,6 +322,8 @@ pub struct AttemptRecord {
     pub elapsed_ms: u64,
     pub peak_rss_bytes: u64,
     pub finished_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 impl JobState {

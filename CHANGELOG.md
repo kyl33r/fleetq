@@ -20,6 +20,8 @@ First release of the fork: an agent-first offloader across several hosts.
   with heartbeat expiry and `cancel --session`, a watchdog (memory cap, stall under
   pressure, OOM attribution) with `stalled`/`oom_killed` states, one retry with the task
   outline, and `failures.jsonl`.
+- Retries prefer another host; flaky re-runs stay on the failing host. `run:<command>`
+  intent. `queues` shows each host's slots, memory and facts.
 - Typed job states. Status replies carry queue position, ETA and a summary line.
 - MCP tools `jobq_check`, `jobq_result`, `jobq_explain`; CLI commands `check`, `result`,
   `explain`, `simulate`, `failures`, `heartbeat`, `cancel --session`.

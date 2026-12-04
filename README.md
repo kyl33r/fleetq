@@ -100,7 +100,7 @@ queue and identity-checked process-tree supervision are the foundation of this f
 
 | Tool | Use |
 | --- | --- |
-| `jobq_check` | Check a repository at a commit by intent: a configured check name, `tests:<file,file>` or `tests:touched`. Returns a handle with position and ETA at once. The same tree and check returns the cached result, or joins the running job. |
+| `jobq_check` | Check a repository at a commit by intent: a configured check name, `tests:<file,file>`, `tests:touched`, or `run:<command>` (any command in the checked-out worktree). Returns a handle with position and ETA at once. The same tree and check returns the cached result, or joins the running job. |
 | `jobq_wait` / `jobq_wait_many` | Bounded long-poll for one job, or any/all of several. |
 | `jobq_result` | The shaped result (below). |
 | `jobq_status` | State, host, position, ETA and a summary line. |
@@ -140,7 +140,10 @@ Every CLI reply is one JSON line; MCP returns the same object. A result:
 - **baseline**: on a failure, jobq runs the same check on the merge base with the base
   branch, at low priority, and cached when already known. It then tags each failure
   `new` or `also_on_base`.
-- **flaky**: failing test files are re-run once. A pass on the re-run marks them flaky.
+- **flaky**: failing test files are re-run once, on the same host. A pass on the re-run
+  marks them flaky.
+- `generic` checks (and `run:`) have no stable failure keys, so their baseline is
+  `not_comparable`.
 
 Job states: `queued, starting, running, cancelling, succeeded, failed, timed_out,
 memory_exceeded, stalled, oom_killed, cancelled, spawn_failed, monitoring_failed,
@@ -217,8 +220,8 @@ to reuse connections.
   - stall: CPU flat for `stall_after` while memory is under pressure (cgroup v2
     `memory.events` high events on Linux, the VM pressure level on macOS);
   - OOM attribution from the cgroup's `oom_kill`.
-- **One retry** at low priority, carrying the task outline. Every kill goes to
-  `failures.jsonl` (`jobq failures`).
+- **One retry** at low priority, carrying the task outline. It prefers a host other
+  than the one that killed it. Every kill goes to `failures.jsonl` (`jobq failures`).
 - **Bounded queue** (`max_pending`) and per-host slots.
 
 jobq coordinates cooperating agents under one account. It is not a boundary against
@@ -233,7 +236,7 @@ Top level:
 | `queues` | `1s … 600s` | Timeout buckets; a job's limit rounds up to one. |
 | `default_timeout`, `default_max_memory` | `10s`, `4GiB` | For jobs that do not say. |
 | `max_pending` | 10000 | Waiting jobs, all priorities. |
-| `max_attempts` | 2 | Attempts per job; watchdog kills retry. |
+| `max_attempts` | 2 | 1 or 2: whether a watchdog kill retries once. |
 | `session_ttl` | `20m` | Silence after which a session's jobs are cancelled. |
 | `priority_aging` | `20m` | A waiting job rises one priority level per interval. |
 | `stall_after`, `stall_min_cpu`, `stall_requires_pressure` | `5m`, `1s`, `true` | Stall detection; `stall_after = "off"` disables it. |

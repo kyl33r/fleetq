@@ -111,6 +111,14 @@ def test(f, repo):
     assert r["data"]["status"] == "passed_flaky" and r["data"]["flaky"] == ["src/x.test.ts > suite > sometimes"], r
     print("PASS: a failing test that passes on re-run is reported flaky", flush=True)
 
+    ran = check(f, repo, "run:test -f errors.txt && echo ran", baseline=False)
+    r = result_when(f, ran, lambda r: r["kind"] == "result")
+    assert r["data"]["status"] == "passed" and r["data"]["check"]["check"] == "run", r
+    bad = check(f, repo, "run:exit 3")
+    r = result_when(f, bad, lambda r: r["kind"] == "result")
+    assert r["data"]["status"] == "failed" and r["data"]["baseline"]["state"] == "not_comparable", r
+    print("PASS: run:<cmd> intent; generic failures are not compared with a baseline", flush=True)
+
     lint = check(f, repo, "lint", baseline=False)
     r = result_when(f, lint, lambda r: r["kind"] == "result")
     assert r["data"]["status"] == "passed" and r["summary"].startswith("lint passed"), r
