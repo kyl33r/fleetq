@@ -1,5 +1,6 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+pub mod checks;
 pub mod client;
 pub mod config;
 pub mod env;
@@ -8,6 +9,7 @@ pub mod mcp;
 pub mod mcp_http;
 pub mod model;
 pub mod native;
+pub mod parse;
 pub mod pipeline;
 pub mod power;
 pub mod process_tree;
