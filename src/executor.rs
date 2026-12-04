@@ -69,7 +69,9 @@ impl Executor for Ssh {
             },
             // Room to upload, start and fetch around the remote job's own deadline.
             timeout_ms: job.timeout_ms.saturating_add(120_000),
-            memory_bytes: 512 << 20,
+            // The helper bundles the commit for the host: the first sync of a large
+            // repository (full history) can take gigabytes in git.
+            memory_bytes: 4 << 30,
             monitor_ms: job.monitor_ms.max(200),
             log_cap_bytes: job.log_cap_bytes,
             stall_after_ms: None,
