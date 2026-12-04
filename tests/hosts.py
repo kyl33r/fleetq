@@ -88,7 +88,21 @@ def test(f, remote):
     assert result["state"] == "timed_out", result
     assert result["attempt"] == 2 and [h["state"] for h in result["history"]] == ["timed_out"], result
     print("PASS: remote timeout reported as timed_out and retried once", flush=True)
-    print("PASS: hosts, rules, remote execution, spill, admit refusal, explain, remote retry", flush=True)
+    # Simulate: under rules without the far pin, recent far-labelled jobs would rank here first.
+    candidate = f.root / "candidate.toml"
+    candidate.write_text(f.config.read_text().replace('require = { host = "far" }', 'prefer = { host = "here", weight = 5 }'))
+    sim = f.rpc("simulate", config=str(candidate))
+    moved = [c for c in sim["changes"] if "far" in c["labels"]]
+    assert moved and moved[0]["before"]["hosts"] == ["far"] and moved[0]["after"]["hosts"][0] == "here", sim
+    bad = f.root / "bad.toml"
+    bad.write_text(f.config.read_text().replace('labels = "far"', 'labels = "("', 1))
+    try:
+        f.rpc("simulate", config=str(bad))
+        raise RuntimeError("invalid rules accepted")
+    except AssertionError as e:
+        assert "far-only" in str(e) and "when.labels" in str(e), e
+    print("PASS: simulate replays recent jobs under candidate rules; validation names the rule", flush=True)
+    print("PASS: hosts, rules, remote execution, spill, admit refusal, explain, remote retry, simulate", flush=True)
 
 
 if __name__ == "__main__":

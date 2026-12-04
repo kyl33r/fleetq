@@ -84,6 +84,13 @@ enum Commands {
         #[arg(long)]
         wait: bool,
     },
+    /// Replay recent jobs under a candidate configuration's rules; report what would change.
+    Simulate {
+        #[arg(long)]
+        rules: PathBuf,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
     /// A job's shaped result: status, failures (new vs also on base), flaky tests, summary.
     Result {
         id: String,
@@ -410,6 +417,15 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
         Commands::Heartbeat { session } => client::rpc(&socket, Request::Heartbeat { session })?,
         Commands::Explain { id } => client::rpc(&socket, Request::Explain { id })?,
         Commands::Result { id } => client::rpc(&socket, Request::Result { id })?,
+        Commands::Simulate { rules, limit } => client::rpc(
+            &socket,
+            Request::Simulate {
+                config: std::fs::canonicalize(&rules)?
+                    .to_string_lossy()
+                    .into_owned(),
+                limit,
+            },
+        )?,
         Commands::Check {
             what,
             repo,

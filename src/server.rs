@@ -383,6 +383,41 @@ impl Server {
                 Ok(v)
             }
             Request::Result { id } => self.shaped_result(&id),
+            Request::Simulate { config, limit } => {
+                let candidate = Config::load(Some(Path::new(&config)))
+                    .with_context(|| format!("candidate configuration {config}"))?;
+                let hosts = self.host_views();
+                let (before, after) = (self.pipeline(), Pipeline::with_rules(&candidate));
+                let decide = |p: &Pipeline, j: &Job| {
+                    let admit = match p.admit(j, &hosts) {
+                        crate::pipeline::Verdict::Pass => json!("admitted"),
+                        crate::pipeline::Verdict::Reject { rule, reason } => {
+                            json!({"refused_by": rule, "reason": reason})
+                        }
+                    };
+                    let ranked: Vec<&str> = p
+                        .ranked_hosts(j, &hosts)
+                        .into_iter()
+                        .map(|i| hosts[i].name.as_str())
+                        .collect();
+                    json!({"admit": admit, "hosts": ranked})
+                };
+                let limit = limit.unwrap_or(200).clamp(1, 10_000);
+                let mut changed = Vec::new();
+                let mut seen = 0;
+                for j in self.jobs.iter().rev().take(limit) {
+                    seen += 1;
+                    let (b, a) = (decide(&before, j), decide(&after, j));
+                    if b != a {
+                        changed.push(json!({"id": j.id, "kind": j.kind(), "labels": j.labels,
+                            "priority": j.priority, "before": b, "after": a}));
+                    }
+                }
+                Ok(
+                    json!({"jobs": seen, "changed": changed.len(), "changes": changed,
+                    "summary": format!("{} of {seen} recent jobs would be placed or admitted differently", changed.len())}),
+                )
+            }
             Request::Explain { id } => {
                 let i = self.index(&id)?;
                 let mut v = self.pipeline().explain(&self.jobs[i], &self.host_views());

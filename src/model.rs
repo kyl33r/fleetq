@@ -464,6 +464,13 @@ pub enum Request {
     Result {
         id: String,
     },
+    /// Replay recent jobs under another configuration's rules and report what would change.
+    Simulate {
+        /// Path of the candidate daemon configuration (TOML).
+        config: String,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
     /// Stage by stage, why a job is waiting or where it would run.
     Explain {
         id: String,

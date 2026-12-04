@@ -15,6 +15,11 @@ use crate::{
 use anyhow::{bail, ensure, Context, Result};
 use regex::Regex;
 use serde::Deserialize;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +54,29 @@ pub struct RuleConfig {
     pub require: Option<HostMatchConfig>,
     pub prefer: Option<HostMatchConfig>,
     pub refuse: Option<String>,
+    /// A custom stage: an external command that reads `{"v":1,"stage":..,"job":..,"host":..}`
+    /// on stdin and prints `{"keep":true}` / `{"keep":false,"reason":".."}` (filter) or
+    /// `{"score":n}` (score).
+    pub external: Option<ExternalConfig>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalConfig {
+    pub command: Vec<String>,
+    /// `filter` or `score`.
+    pub stage: String,
+    #[serde(default = "default_external_timeout")]
+    pub timeout: String,
+    /// When the command fails or times out: `closed` rejects (filter) or scores 0, `open` passes.
+    #[serde(default = "default_fail")]
+    pub fail: String,
+}
+fn default_external_timeout() -> String {
+    "500ms".into()
+}
+fn default_fail() -> String {
+    "closed".into()
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +141,83 @@ enum Effect {
     Require(HostMatch),
     Prefer(HostMatch, i64),
     Refuse(String),
+    External(External),
+}
+
+/// Verdicts are cached per (job, host) for a few seconds so dispatch does not spawn a
+/// process on every pass.
+type VerdictCache = Arc<Mutex<HashMap<(String, String), (Instant, serde_json::Value)>>>;
+
+#[derive(Debug, Clone)]
+struct External {
+    argv: Vec<String>,
+    filter: bool,
+    timeout: Duration,
+    fail_open: bool,
+    cache: VerdictCache,
+}
+impl External {
+    fn ask(&self, job: &Job, host: &HostView) -> std::result::Result<serde_json::Value, String> {
+        let key = (job.id.clone(), host.name.clone());
+        if let Some((at, v)) = self.cache.lock().ok().and_then(|c| c.get(&key).cloned()) {
+            if at.elapsed() < Duration::from_secs(10) {
+                return Ok(v);
+            }
+        }
+        let input = serde_json::json!({
+            "v": 1,
+            "stage": if self.filter { "filter" } else { "score" },
+            "job": {"id": job.id, "kind": job.kind(), "labels": job.labels, "priority": job.priority,
+                    "session": job.session, "repo": job.repo, "max_memory_bytes": job.max_memory_bytes,
+                    "attempt": job.attempt},
+            "host": {"name": host.name, "tags": host.tags, "os": host.os, "active": host.active,
+                     "runners": host.runners, "facts": host.facts.as_ref().and_then(|f| f.as_ref().ok())},
+        });
+        let v = run_external(&self.argv, &input, self.timeout)?;
+        if let Ok(mut c) = self.cache.lock() {
+            c.insert(key, (Instant::now(), v.clone()));
+        }
+        Ok(v)
+    }
+}
+
+fn run_external(
+    argv: &[String],
+    input: &serde_json::Value,
+    timeout: Duration,
+) -> std::result::Result<serde_json::Value, String> {
+    use std::io::{Read, Write};
+    let mut child = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("start {}: {e}", argv[0]))?;
+    let _ = child
+        .stdin
+        .take()
+        .map(|mut s| s.write_all(input.to_string().as_bytes()));
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("timed out after {} ms", timeout.as_millis()));
+            }
+        }
+    }
+    let mut out = String::new();
+    child
+        .stdout
+        .take()
+        .map(|mut s| s.read_to_string(&mut out))
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    serde_json::from_str(out.trim()).map_err(|e| format!("bad output {out:?}: {e}"))
 }
 
 #[derive(Debug, Clone)]
@@ -170,10 +275,15 @@ fn compile_one(r: &RuleConfig, name: &str, host_names: &[String]) -> Result<Rule
             os: m.os.clone(),
         })
     };
-    let effects = [r.require.is_some(), r.prefer.is_some(), r.refuse.is_some()];
+    let effects = [
+        r.require.is_some(),
+        r.prefer.is_some(),
+        r.refuse.is_some(),
+        r.external.is_some(),
+    ];
     ensure!(
         effects.iter().filter(|e| **e).count() == 1,
-        "give exactly one of require, prefer or refuse"
+        "give exactly one of require, prefer, refuse or external"
     );
     let effect = if let Some(m) = &r.require {
         ensure!(m.weight.is_none(), "require.weight is only valid in prefer");
@@ -188,6 +298,28 @@ fn compile_one(r: &RuleConfig, name: &str, host_names: &[String]) -> Result<Rule
     } else if let Some(reason) = &r.refuse {
         ensure!(!reason.trim().is_empty(), "refuse needs a reason");
         Effect::Refuse(reason.clone())
+    } else if let Some(x) = &r.external {
+        ensure!(
+            !x.command.is_empty() && !x.command[0].is_empty(),
+            "external.command needs a program"
+        );
+        ensure!(
+            x.stage == "filter" || x.stage == "score",
+            "external.stage must be filter or score"
+        );
+        ensure!(
+            x.fail == "closed" || x.fail == "open",
+            "external.fail must be closed or open"
+        );
+        let timeout = crate::config::duration(&x.timeout).context("external.timeout")?;
+        ensure!(timeout <= 10_000, "external.timeout must be at most 10s");
+        Effect::External(External {
+            argv: x.command.clone(),
+            filter: x.stage == "filter",
+            timeout: Duration::from_millis(timeout),
+            fail_open: x.fail == "open",
+            cache: Default::default(),
+        })
     } else {
         bail!("unreachable")
     };
@@ -205,10 +337,25 @@ pub struct Rules(pub Vec<Rule>);
 impl Filter for Rules {
     fn keep(&self, job: &Job, host: &HostView) -> Verdict {
         for r in &self.0 {
-            if let Effect::Require(m) = &r.effect {
-                if r.when.matches(job) && !m.matches(host) {
+            if !r.when.matches(job) {
+                continue;
+            }
+            match &r.effect {
+                Effect::Require(m) if !m.matches(host) => {
                     return Verdict::reject(&r.name, format!("requires {}", m.describe()));
                 }
+                Effect::External(x) if x.filter => match x.ask(job, host) {
+                    Ok(v) if v["keep"] == true => {}
+                    Ok(v) => {
+                        let reason = v["reason"].as_str().unwrap_or("rejected").to_string();
+                        return Verdict::reject(&r.name, reason);
+                    }
+                    Err(_) if x.fail_open => {}
+                    Err(e) => {
+                        return Verdict::reject(&r.name, format!("external rule failed: {e}"))
+                    }
+                },
+                _ => {}
             }
         }
         Verdict::Pass
@@ -218,8 +365,14 @@ impl Score for Rules {
     fn score(&self, job: &Job, host: &HostView) -> i64 {
         self.0
             .iter()
+            .filter(|r| r.when.matches(job))
             .filter_map(|r| match &r.effect {
-                Effect::Prefer(m, w) if r.when.matches(job) && m.matches(host) => Some(*w),
+                Effect::Prefer(m, w) if m.matches(host) => Some(*w),
+                Effect::External(x) if !x.filter => x
+                    .ask(job, host)
+                    .ok()
+                    .and_then(|v| v["score"].as_i64())
+                    .map(|s| s.clamp(-1000, 1000)),
                 _ => None,
             })
             .sum()
@@ -320,6 +473,39 @@ mod tests {
         let urgent = job(&[], Priority::High);
         assert!(r.keep(&urgent, &linux).passed());
         assert_eq!((r.score(&urgent, &mac), r.score(&urgent, &linux)), (50, 5));
+    }
+
+    #[test]
+    fn external_stages_filter_and_score_and_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("rule.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nin=$(cat)\ncase \"$in\" in *'\"name\":\"mac-a\"'*) echo '{\"keep\":false,\"reason\":\"mac is busy\"}';; *) echo '{\"keep\":true,\"score\":7}';; esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let s = script.to_str().unwrap();
+        let r = rules(&format!(
+            "[[rules]]\nname=\"ext-filter\"\nexternal={{command=[\"{s}\"],stage=\"filter\"}}\n[[rules]]\nname=\"ext-score\"\nexternal={{command=[\"{s}\"],stage=\"score\"}}\n[[rules]]\nname=\"broken\"\nwhen={{labels=\"x\"}}\nexternal={{command=[\"/nonexistent\"],stage=\"filter\"}}"
+        ))
+        .unwrap();
+        let j = job(&[], Priority::Normal);
+        assert_eq!(
+            r.keep(&j, &host("mac-a", &[])),
+            Verdict::reject("ext-filter", "mac is busy")
+        );
+        assert!(r.keep(&j, &host("linux-a", &[])).passed());
+        assert_eq!(r.score(&j, &host("linux-a", &[])), 7);
+        let x = job(&["x"], Priority::Normal);
+        match r.keep(&x, &host("linux-a", &[])) {
+            Verdict::Reject { rule, reason } => {
+                assert_eq!(rule, "broken");
+                assert!(reason.starts_with("external rule failed"), "{reason}");
+            }
+            v => panic!("{v:?}"),
+        }
     }
 
     #[test]
