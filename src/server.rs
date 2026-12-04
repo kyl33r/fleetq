@@ -138,7 +138,26 @@ impl Server {
                 .count();
             v["position"] = json!(ahead + 1);
         }
+        v["summary"] = json!(self.status_line(j, &v));
         Ok(v)
+    }
+    /// One quotable line: what, state, where, and for waiting work its position and ETA.
+    fn status_line(&self, j: &Job, v: &Value) -> String {
+        let what = j.kind().trim_start_matches("check:");
+        let host = j
+            .host
+            .as_deref()
+            .map(|h| format!(" on {h}"))
+            .unwrap_or_default();
+        let eta = v["estimate"]["historical"]["finish_at_ms"]
+            .as_u64()
+            .map(|t| t.saturating_sub(self.now()) / 1000);
+        match (j.state, v["position"].as_u64(), eta) {
+            (JobState::Queued, Some(p), Some(s)) => format!("{what} queued #{p}, eta {}", human(s)),
+            (JobState::Queued, Some(p), None) => format!("{what} queued #{p}"),
+            (s, _, Some(e)) if s.is_active() => format!("{what} {s}{host}, eta {}", human(e)),
+            (s, _, _) => format!("{what} {s}{host}"),
+        }
     }
     fn handle(&mut self, request: Request) -> Result<Value> {
         match request {
@@ -1561,6 +1580,14 @@ fn recover<H: crate::process_tree::Host + Clone>(
         store.save(j)?;
     }
     Ok(())
+}
+
+fn human(secs: u64) -> String {
+    if secs >= 90 {
+        format!("{} min", (secs + 30) / 60)
+    } else {
+        format!("{secs}s")
+    }
 }
 
 #[derive(Clone)]
