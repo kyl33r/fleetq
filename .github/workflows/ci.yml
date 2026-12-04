@@ -1,7 +1,7 @@
 name: Platform checks
 on:
   push:
-    branches: [main]
+    branches: [main, 'feat/**', 'fix/**', 'refactor/**']
   pull_request:
   workflow_dispatch:
 permissions:
