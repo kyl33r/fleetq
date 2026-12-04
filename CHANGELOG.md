@@ -29,3 +29,8 @@ First release of the fork: an agent-first offloader across several hosts.
 - MCP tools `jobq_check`, `jobq_result`, `jobq_explain`; CLI commands `check`, `result`,
   `explain`, `simulate`, `failures`, `heartbeat`, `cancel --session`.
 - CI: fmt, clippy and tests on macOS and Linux; tagged releases with checksums.
+- CI does not depend on GitHub's Apple Silicon runner pool: macOS tests run on Intel
+  macOS (the arm64 job runs when capacity allows and never blocks), and the Apple
+  Silicon binary is cross-compiled.
+- Real-host trial fixes: the ssh helper has room to bundle large repositories; check
+  jobs survive daemon restarts; result guidance and first-failure labels read correctly.
