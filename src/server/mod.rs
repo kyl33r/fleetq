@@ -4,7 +4,7 @@ use crate::{
     native,
     pipeline::{HostView, Pipeline},
     scheduler,
-    store::Store,
+    store::{JobStore, Store},
 };
 use anyhow::{ensure, Context as _, Result};
 use base64::Engine;
@@ -57,7 +57,7 @@ pub struct Server {
     cfg: Config,
     config_path: Option<PathBuf>,
     state: PathBuf,
-    store: Store,
+    store: Box<dyn JobStore>,
     jobs: Vec<Job>,
     runners: HashMap<String, Runner>,
     maintenance: MaintenanceMode,
@@ -311,7 +311,7 @@ pub fn run(
         cfg,
         config_path,
         state,
-        store,
+        store: Box::new(store),
         jobs,
         runners: HashMap::new(),
         maintenance,
@@ -517,7 +517,7 @@ mod maintenance_tests {
             cfg: Config::resolve(Default::default(), 2, 8 << 30).unwrap(),
             config_path: None,
             state: dir.to_path_buf(),
-            store: Store::open(&dir.join("jobs.sqlite")).unwrap(),
+            store: Box::new(Store::open(&dir.join("jobs.sqlite")).unwrap()),
             jobs: vec![],
             runners: HashMap::new(),
             maintenance: MaintenanceMode::Running,

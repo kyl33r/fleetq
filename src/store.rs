@@ -3,6 +3,7 @@ use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{os::unix::fs::PermissionsExt, path::Path};
 
+/// The SQLite job store.
 pub struct Store {
     conn: Connection,
 }
@@ -31,7 +32,33 @@ impl Store {
         )?;
         Ok(Self { conn })
     }
-    pub fn maintenance(&self) -> Result<MaintenanceMode> {
+}
+
+/// Durable job records. The daemon talks to its store only through this trait;
+/// `Store` (SQLite) is the implementation.
+pub trait JobStore {
+    /// Persisted maintenance mode (running, paused, finish-accepted).
+    fn maintenance(&self) -> Result<MaintenanceMode>;
+    fn set_maintenance(&self, mode: MaintenanceMode) -> Result<()>;
+    /// Every job, in submission order, with its supervisor identity.
+    fn jobs(&self) -> Result<Vec<Job>>;
+    /// The job accepted under a submission token, if any.
+    fn token(&self, token: &str) -> Result<Option<String>>;
+    /// Durably accept a job: assigns its sequence before the caller replies.
+    fn insert(&mut self, job: &mut Job, token: &str, ctx: &Context) -> Result<()>;
+    fn save(&self, j: &Job) -> Result<()>;
+    /// Save several jobs atomically.
+    fn save_many(&mut self, jobs: &[Job]) -> Result<()>;
+    fn context(&self, id: &str) -> Result<Context>;
+    /// Overwrite a job's stored environment values.
+    fn redact_context(&self, id: &str) -> Result<()>;
+    /// Flush any write-ahead copies, so redacted values leave the disk.
+    fn checkpoint(&self) -> Result<()>;
+    fn delete(&self, id: &str) -> Result<()>;
+}
+
+impl JobStore for Store {
+    fn maintenance(&self) -> Result<MaintenanceMode> {
         let raw: Option<String> = self
             .conn
             .query_row(
@@ -45,14 +72,14 @@ impl Store {
             None => MaintenanceMode::Running,
         })
     }
-    pub fn set_maintenance(&self, mode: MaintenanceMode) -> Result<()> {
+    fn set_maintenance(&self, mode: MaintenanceMode) -> Result<()> {
         self.conn.execute(
             "INSERT INTO service_state(key,value) VALUES('maintenance',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             [serde_json::to_string(&mode)?],
         )?;
         Ok(())
     }
-    pub fn jobs(&self) -> Result<Vec<Job>> {
+    fn jobs(&self) -> Result<Vec<Job>> {
         let mut s = self
             .conn
             .prepare("SELECT job,helper_pid,helper_token FROM jobs ORDER BY seq")?;
@@ -72,13 +99,13 @@ impl Store {
         })
         .collect()
     }
-    pub fn token(&self, token: &str) -> Result<Option<String>> {
+    fn token(&self, token: &str) -> Result<Option<String>> {
         Ok(self
             .conn
             .query_row("SELECT id FROM jobs WHERE token=?1", [token], |r| r.get(0))
             .optional()?)
     }
-    pub fn insert(&mut self, job: &mut Job, token: &str, ctx: &Context) -> Result<()> {
+    fn insert(&mut self, job: &mut Job, token: &str, ctx: &Context) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO jobs(id,token,job,context) VALUES(?1,?2,'',?3)",
@@ -92,7 +119,7 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-    pub fn save(&self, j: &Job) -> Result<()> {
+    fn save(&self, j: &Job) -> Result<()> {
         self.conn.execute(
             "UPDATE jobs SET job=?1,helper_pid=?2,helper_token=?3 WHERE id=?4",
             params![
@@ -106,7 +133,7 @@ impl Store {
         )?;
         Ok(())
     }
-    pub fn save_many(&mut self, jobs: &[Job]) -> Result<()> {
+    fn save_many(&mut self, jobs: &[Job]) -> Result<()> {
         let tx = self.conn.transaction()?;
         for j in jobs {
             tx.execute(
@@ -117,7 +144,7 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-    pub fn context(&self, id: &str) -> Result<Context> {
+    fn context(&self, id: &str) -> Result<Context> {
         let raw: String =
             self.conn
                 .query_row("SELECT context FROM jobs WHERE id=?1", [id], |r| r.get(0))?;
@@ -125,7 +152,7 @@ impl Store {
     }
     /// Overwrite a job's stored environment values. `secure_delete` zeroes the
     /// replaced row; `checkpoint` drops the copies still held in the WAL.
-    pub fn redact_context(&self, id: &str) -> Result<()> {
+    fn redact_context(&self, id: &str) -> Result<()> {
         let mut ctx = self.context(id)?;
         if ctx.redact_env() {
             self.conn.execute(
@@ -136,12 +163,12 @@ impl Store {
         Ok(())
     }
     /// Copy the WAL into the database and truncate it to zero bytes.
-    pub fn checkpoint(&self) -> Result<()> {
+    fn checkpoint(&self) -> Result<()> {
         self.conn
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
         Ok(())
     }
-    pub fn delete(&self, id: &str) -> Result<()> {
+    fn delete(&self, id: &str) -> Result<()> {
         self.conn.execute("DELETE FROM jobs WHERE id=?1", [id])?;
         Ok(())
     }

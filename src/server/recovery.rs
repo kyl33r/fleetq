@@ -82,7 +82,7 @@ pub(super) fn cleanup_unfinished_with<H: crate::process_tree::Host>(
 /// spec.json before its launch gate, which only `launch` opens, and `__exec`
 /// inherits its environment from the supervisor rather than rereading
 /// spec.json. Failures are logged; privacy cleanup must not stop the daemon.
-pub(super) fn redact_job(store: &Store, dir: &Path, id: &str) {
+pub(super) fn redact_job(store: &dyn JobStore, dir: &Path, id: &str) {
     let result = store.redact_context(id).and_then(|()| {
         let path = dir.join("spec.json");
         let raw = match std::fs::read(&path) {
@@ -102,7 +102,7 @@ pub(super) fn redact_job(store: &Store, dir: &Path, id: &str) {
 }
 
 /// Startup sweep: also covers jobs that finished under a daemon without redaction.
-pub(super) fn redact_finished(store: &Store, state: &Path, jobs: &[Job]) {
+pub(super) fn redact_finished(store: &dyn JobStore, state: &Path, jobs: &[Job]) {
     for j in jobs.iter().filter(|j| j.terminal()) {
         redact_job(store, &state.join("jobs").join(&j.id), &j.id);
     }
@@ -143,7 +143,7 @@ pub(super) fn recover_job<H: crate::process_tree::Host>(
 /// terminal with its reservation quarantined and startup continues.
 pub(super) fn recover<H: crate::process_tree::Host + Clone>(
     host: &H,
-    store: &Store,
+    store: &dyn JobStore,
     jobs: &mut [Job],
     state: &Path,
     limit: Duration,
