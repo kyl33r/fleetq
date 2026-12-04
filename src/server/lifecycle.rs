@@ -267,7 +267,7 @@ impl Server {
     }
     /// Call whenever a job becomes terminal.
     pub(super) fn redact(&self, id: &str) {
-        redact_job(&self.store, &self.dir(id), id);
+        redact_job(self.store.as_ref(), &self.dir(id), id);
     }
     pub(super) fn checkpoint(&self) {
         if let Err(e) = self.store.checkpoint() {

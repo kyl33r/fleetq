@@ -846,7 +846,7 @@ mod maintenance_tests {
             serde_json::from_slice(&std::fs::read(s.dir(id).join("spec.json")).unwrap()).unwrap()
         };
 
-        redact_finished(&s.store, &s.state, &s.jobs);
+        redact_finished(s.store.as_ref(), &s.state, &s.jobs);
 
         assert_redacted(&s.store.context(&ids[0]).unwrap());
         assert_redacted(&spec(&ids[0]).context);
@@ -859,7 +859,7 @@ mod maintenance_tests {
         }
         // A missing spec.json (never launched) is not an error.
         std::fs::remove_file(s.dir(&ids[0]).join("spec.json")).unwrap();
-        redact_job(&s.store, &s.dir(&ids[0]), &ids[0]);
+        redact_job(s.store.as_ref(), &s.dir(&ids[0]), &ids[0]);
     }
 
     #[test]

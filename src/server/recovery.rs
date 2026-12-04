@@ -306,7 +306,7 @@ mod recovery_tests {
             cfg: Config::resolve(Default::default(), 2, 8 << 30).unwrap(),
             config_path: None,
             state: state.clone(),
-            store,
+            store: Box::new(store),
             jobs: vec![j],
             runners: HashMap::new(),
             maintenance: MaintenanceMode::Running,
