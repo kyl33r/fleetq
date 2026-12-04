@@ -408,6 +408,10 @@ pub enum Request {
     Heartbeat {
         session: String,
     },
+    /// Stage by stage, why a job is waiting or where it would run.
+    Explain {
+        id: String,
+    },
     /// The most recent watchdog kills, newest last.
     Failures {
         #[serde(default)]

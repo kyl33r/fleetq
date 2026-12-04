@@ -47,6 +47,10 @@ pub struct HostConfig {
     /// Start no job while free disk under `root` is below this (`15GiB`).
     #[serde(default)]
     pub min_free_disk: Option<String>,
+    /// Environment set for every job on this host, after the remote login's PATH/HOME
+    /// (for example a PATH that includes ~/.cargo/bin).
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
 }
 fn default_bin() -> String {
     "jobq".into()
@@ -72,6 +76,7 @@ impl HostConfig {
             memory_cap: None,
             max_load: None,
             min_free_disk: None,
+            env: Default::default(),
         }
     }
     pub fn is_local(&self) -> bool {
@@ -111,9 +116,14 @@ impl HostConfig {
     }
     /// `ssh [options] destination`, ready for the remote command.
     pub fn ssh_command(&self) -> Option<Command> {
+        self.ssh_command_with(&[])
+    }
+    /// As `ssh_command`, with extra ssh options (they must precede the destination).
+    pub fn ssh_command_with(&self, extra: &[&str]) -> Option<Command> {
         let dest = self.ssh.as_ref()?;
         let mut cmd = Command::new("ssh");
-        cmd.args(["-o", "BatchMode=yes", "-o", "ServerAliveInterval=15"])
+        cmd.args(["-T", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15"])
+            .args(extra)
             .args(&self.ssh_options)
             .arg(dest);
         Some(cmd)
@@ -223,29 +233,34 @@ fn cgroup_room() -> Option<u64> {
     None
 }
 
-/// Host facts kept fresh by a background thread, so dispatch never waits on ssh.
 /// Facts per host name, with when they were probed.
 type FactMap = HashMap<String, (Instant, Result<Facts, String>)>;
+/// Host facts kept fresh by a background thread, so dispatch never waits on ssh.
 #[derive(Clone, Default)]
-pub struct FactCache(Arc<Mutex<FactMap>>);
+pub struct FactCache {
+    facts: Arc<Mutex<FactMap>>,
+    hosts: Arc<Mutex<Vec<HostConfig>>>,
+}
 impl FactCache {
     pub fn get(&self, host: &str) -> Option<Result<Facts, String>> {
-        self.0.lock().ok()?.get(host).map(|(_, f)| f.clone())
+        self.facts.lock().ok()?.get(host).map(|(_, f)| f.clone())
     }
     pub fn set(&self, host: &str, facts: Result<Facts, String>) {
-        if let Ok(mut m) = self.0.lock() {
+        if let Ok(mut m) = self.facts.lock() {
             m.insert(host.into(), (Instant::now(), facts));
         }
     }
-    /// Probe every host every `every`, the local one in-process, remotes over ssh.
-    pub fn spawn_prober(
-        &self,
-        hosts: Vec<HostConfig>,
-        local_dir: std::path::PathBuf,
-        every: Duration,
-    ) {
+    /// The hosts the prober visits; replaced on configuration reload.
+    pub fn set_hosts(&self, hosts: Vec<HostConfig>) {
+        if let Ok(mut h) = self.hosts.lock() {
+            *h = hosts;
+        }
+    }
+    /// Probe every host every `every`: the local one in-process, remotes over ssh.
+    pub fn spawn_prober(&self, local_dir: std::path::PathBuf, every: Duration) {
         let cache = self.clone();
         std::thread::spawn(move || loop {
+            let hosts = cache.hosts.lock().map(|h| h.clone()).unwrap_or_default();
             for h in &hosts {
                 let facts = if h.is_local() {
                     probe(&local_dir).map_err(|e| format!("{e:#}"))
@@ -260,16 +275,17 @@ impl FactCache {
 }
 
 fn remote_probe(h: &HostConfig) -> Result<Facts, String> {
-    let mut cmd = h.ssh_command().ok_or("not a remote host")?;
-    cmd.args(["-o", "ConnectTimeout=10"])
-        .arg(format!(
-            "{} __probe {}",
-            shell_word(&h.bin),
-            shell_word(&h.root)
-        ))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut cmd = h
+        .ssh_command_with(&["-o", "ConnectTimeout=10"])
+        .ok_or("not a remote host")?;
+    cmd.arg(format!(
+        "{} __probe {}",
+        shell_word(&h.bin),
+        shell_word(&h.root)
+    ))
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
     let out = cmd.output().map_err(|e| format!("ssh: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);

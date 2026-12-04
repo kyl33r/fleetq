@@ -62,6 +62,10 @@ enum Commands {
         #[arg(last = true)]
         argv: Vec<String>,
     },
+    /// Why a job is waiting, or where it would run: each pipeline stage per host.
+    Explain {
+        id: String,
+    },
     /// The most recent watchdog kills (timeouts, memory, stalls, OOM), newest last.
     Failures {
         #[arg(long, default_value_t = 10)]
@@ -138,6 +142,15 @@ enum Commands {
         /// Acknowledge plaintext HTTP exposure when binding a non-loopback interface.
         #[arg(long, requires = "http")]
         allow_remote_http: bool,
+    },
+    #[command(name = "__remote", hide = true)]
+    Remote {
+        host: String,
+        dir: PathBuf,
+    },
+    #[command(name = "__probe", hide = true)]
+    Probe {
+        root: PathBuf,
     },
     #[command(name = "__supervise", hide = true)]
     Supervise {
@@ -255,7 +268,14 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
             )?;
             return Ok(0);
         }
+        Commands::Remote { host, dir } => return jobq::remote::run(&host, &dir),
+        Commands::Probe { root } => {
+            println!("{}", serde_json::to_string(&jobq::hosts::probe(&root)?)?);
+            return Ok(0);
+        }
         Commands::Supervise { dir } => {
+            // Child processes run in the job's cwd, so the directory must not be relative.
+            let dir = std::fs::canonicalize(&dir)?;
             jobq::supervisor::run(&dir)?;
             return Ok(0);
         }
@@ -362,6 +382,7 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
             (None, None) => anyhow::bail!("give a job id or --session"),
         },
         Commands::Heartbeat { session } => client::rpc(&socket, Request::Heartbeat { session })?,
+        Commands::Explain { id } => client::rpc(&socket, Request::Explain { id })?,
         Commands::Failures { last } => {
             client::rpc(&socket, Request::Failures { limit: Some(last) })?
         }

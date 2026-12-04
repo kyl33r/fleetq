@@ -1,4 +1,11 @@
-use crate::{config::Config, model::*, native, scheduler, store::Store};
+use crate::{
+    config::Config,
+    model::*,
+    native,
+    pipeline::{HostView, Pipeline},
+    scheduler,
+    store::Store,
+};
 use anyhow::{ensure, Context as _, Result};
 use base64::Engine;
 use serde_json::{json, Value};
@@ -50,6 +57,7 @@ pub struct Server {
     power: crate::power::PowerProfile,
     /// Last heartbeat per session, in wall-clock ms.
     sessions: HashMap<String, u64>,
+    facts: crate::hosts::FactCache,
 }
 impl Server {
     fn update_power(&mut self) {
@@ -206,6 +214,11 @@ impl Server {
                     repo: None,
                     host: None,
                 };
+                if let crate::pipeline::Verdict::Reject { rule, reason } =
+                    self.pipeline().admit(&j, &self.host_views())
+                {
+                    anyhow::bail!("refused by {rule}: {reason}");
+                }
                 self.store.insert(&mut j, &token, &context)?;
                 let id = j.id.clone();
                 self.jobs.push(j);
@@ -317,6 +330,14 @@ impl Server {
                 }
                 Ok(json!({"session":session,"cancelled":ids}))
             }
+            Request::Explain { id } => {
+                let i = self.index(&id)?;
+                let mut v = self.pipeline().explain(&self.jobs[i], &self.host_views());
+                v["id"] = json!(id);
+                v["state"] = json!(self.jobs[i].state);
+                v["host"] = json!(self.jobs[i].host);
+                Ok(v)
+            }
             Request::Failures { limit } => {
                 let limit = limit.unwrap_or(10).clamp(1, 1000);
                 Ok(json!({"failures": self.recent_failures(limit)?}))
@@ -333,6 +354,7 @@ impl Server {
                 self.store.save_many(&jobs)?;
                 self.jobs = jobs;
                 self.cfg = cfg;
+                self.facts.set_hosts(self.cfg.hosts.clone());
                 self.cfg.warn();
                 self.update_power();
                 Ok(json!({"reloaded":true,"config":self.cfg}))
@@ -386,29 +408,77 @@ impl Server {
             }
         }
     }
+    /// Each configured host as the pipeline sees it now.
+    fn host_views(&self) -> Vec<HostView> {
+        let hosts = &self.cfg.hosts;
+        let first = hosts.first().map(|h| h.name.clone());
+        hosts
+            .iter()
+            .map(|h| {
+                let on_host = |j: &&Job| j.host.as_ref().or(first.as_ref()) == Some(&h.name);
+                let active: Vec<&Job> = self
+                    .jobs
+                    .iter()
+                    .filter(|j| j.active())
+                    .filter(on_host)
+                    .collect();
+                let reserved: u64 = self
+                    .jobs
+                    .iter()
+                    .filter(|j| j.holds_reservation())
+                    .filter(on_host)
+                    .map(|j| j.max_memory_bytes)
+                    .sum();
+                let facts = self.cfg.probe_hosts.then(|| {
+                    self.facts
+                        .get(&h.name)
+                        .unwrap_or_else(|| Err("not probed yet".into()))
+                });
+                let probed = facts.as_ref().and_then(|f| f.as_ref().ok());
+                let cap = match &h.memory_cap {
+                    Some(c) => crate::config::bytes(c).unwrap_or(0),
+                    None if h.is_local() => self.cfg.memory_cap_bytes,
+                    None => probed.map_or(0, |f| f.physical_memory_bytes / 4 * 3),
+                };
+                HostView {
+                    name: h.name.clone(),
+                    tags: h.tags.clone(),
+                    os: probed
+                        .map(|f| f.os.clone())
+                        .or_else(|| h.is_local().then(|| std::env::consts::OS.to_string())),
+                    runners: h.runners,
+                    active: active.len(),
+                    active_heavy: active.iter().filter(|j| j.heavy()).count(),
+                    heavy_runners: h.heavy_runners,
+                    free_memory: cap.saturating_sub(reserved),
+                    facts,
+                    max_load: h.max_load,
+                    min_free_disk: h
+                        .min_free_disk
+                        .as_deref()
+                        .and_then(|d| crate::config::bytes(d).ok()),
+                }
+            })
+            .collect()
+    }
+    fn pipeline(&self) -> Pipeline {
+        Pipeline::with_rules(&self.cfg)
+    }
     fn dispatch(&mut self) -> Result<()> {
         if self.maintenance == MaintenanceMode::Paused {
             return Ok(());
         }
-        while self.runners.len() < self.cfg.runners {
-            let reserved: u64 = self
-                .jobs
-                .iter()
-                .filter(|j| j.holds_reservation())
-                .map(|j| j.max_memory_bytes)
-                .sum();
-            let Some(i) = scheduler::select(
-                &self.jobs,
-                &self.cfg,
-                self.now(),
-                self.runners.len(),
-                self.cfg.memory_cap_bytes.saturating_sub(reserved),
-            ) else {
+        let pipeline = self.pipeline();
+        loop {
+            let hosts = self.host_views();
+            let Some(placement) = pipeline.next(&self.jobs, &hosts, self.now()) else {
                 break;
             };
+            let i = placement.index;
             let id = self.jobs[i].id.clone();
             let mut j = self.jobs[i].clone();
             j.state = JobState::Starting;
+            j.host = Some(hosts[placement.host].name.clone());
             self.store.save(&j)?;
             self.jobs[i] = j;
             self.power.update(self.cfg.performance_while_running, true);
@@ -440,6 +510,17 @@ impl Server {
             stall_after_ms: self.cfg.stall_after_ms,
             stall_min_cpu_ms: self.cfg.stall_min_cpu_ms,
             stall_requires_pressure: self.cfg.stall_requires_pressure,
+        };
+        let host = self
+            .cfg
+            .hosts
+            .iter()
+            .find(|h| Some(&h.name) == j.host.as_ref())
+            .filter(|h| !h.is_local())
+            .cloned();
+        let spec = match host {
+            None => spec,
+            Some(host) => self.remote_spec(&dir, spec, &host)?,
         };
         native::atomic_json(&dir.join("spec.json"), &spec)?;
         let mut child = Command::new(std::env::current_exe()?)
@@ -523,7 +604,7 @@ impl Server {
             if let Some(status) = r.child.try_wait()? {
                 let mut quarantine = false;
                 let outcome = match read_result(&self.dir(&id)) {
-                    Ok(Some(outcome)) => outcome,
+                    Ok(Some(outcome)) => remote_outcome(&self.dir(&id)).unwrap_or(outcome),
                     missing => {
                         // An unexpected supervisor failure is not a license to release live
                         // work. An unconfirmed cleanup holds the reservation, not the daemon.
@@ -575,6 +656,50 @@ impl Server {
         }
         Ok(())
     }
+    /// A remote job runs under a local supervisor whose command is `jobq __remote`. The
+    /// job's real spec goes to the host; the local spec only supervises the ssh helper.
+    fn remote_spec(
+        &self,
+        dir: &Path,
+        job: RunSpec,
+        host: &crate::hosts::HostConfig,
+    ) -> Result<RunSpec> {
+        native::atomic_json(&dir.join(crate::remote::REMOTE_SPEC), &job)?;
+        let exe = std::env::current_exe()?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("non-UTF8 executable path"))?;
+        // The helper needs only what ssh needs from the daemon's own environment.
+        let env = ["PATH", "HOME", "USER", "LOGNAME", "SSH_AUTH_SOCK", "LANG"]
+            .iter()
+            .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
+            .collect();
+        Ok(RunSpec {
+            id: job.id.clone(),
+            context: Context {
+                command: CommandSpec::Exec {
+                    argv: vec![
+                        exe,
+                        "__remote".into(),
+                        serde_json::to_string(host)?,
+                        dir.to_string_lossy().into_owned(),
+                    ],
+                },
+                cwd: dir.to_string_lossy().into_owned(),
+                env,
+                umask: Some(0o077),
+            },
+            // Room to upload, start and fetch around the remote job's own deadline.
+            timeout_ms: job.timeout_ms.saturating_add(120_000),
+            memory_bytes: 512 << 20,
+            monitor_ms: job.monitor_ms.max(200),
+            log_cap_bytes: job.log_cap_bytes,
+            stall_after_ms: None,
+            stall_min_cpu_ms: 0,
+            stall_requires_pressure: true,
+        })
+    }
+
     /// Put a watchdog-killed job back in the queue for its next attempt, at low priority.
     /// The attempt's directory (logs, result) is kept as `<id>.attempt-<n>`.
     fn requeue(&mut self, i: usize, outcome: Outcome) -> Result<()> {
@@ -861,6 +986,11 @@ const RECOVERY_CLEANUP_LIMIT: Duration = Duration::from_secs(5);
 fn quarantine_message(e: &anyhow::Error) -> String {
     format!("cleanup unresolved: {e:#}; memory reservation held until a later cleanup confirms the process tree is gone")
 }
+/// The outcome a remote host reported, which replaces the local helper's.
+fn remote_outcome(dir: &Path) -> Option<Outcome> {
+    let bytes = std::fs::read(dir.join(crate::remote::REMOTE_RESULT)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
 fn read_result(dir: &Path) -> Result<Option<Outcome>> {
     match std::fs::read(dir.join("result.json")) {
         Ok(raw) => Ok(Some(
@@ -1076,7 +1206,13 @@ pub fn run(
         scheduling: native::scheduling_diagnostics(),
         power: Default::default(),
         sessions: HashMap::new(),
+        facts: Default::default(),
     };
+    if s.cfg.probe_hosts {
+        s.facts.set_hosts(s.cfg.hosts.clone());
+        s.facts
+            .spawn_prober(s.state.join("jobs"), Duration::from_secs(5));
+    }
     let stop = Arc::new(AtomicBool::new(false));
     for sig in [libc::SIGINT, libc::SIGTERM] {
         signal_hook::flag::register(sig, stop.clone())?;
@@ -1275,6 +1411,7 @@ mod maintenance_tests {
             scheduling: json!({}),
             power: Default::default(),
             sessions: HashMap::new(),
+            facts: Default::default(),
         }
     }
     /// A daemon configured to accept credentials (allow_secret_env), where
@@ -1768,6 +1905,7 @@ mod recovery_tests {
             scheduling: json!({}),
             power: Default::default(),
             sessions: HashMap::new(),
+            facts: Default::default(),
         };
         s.prune().unwrap();
         assert_eq!(s.jobs.len(), 1, "quarantined job must not be pruned");

@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Multi-host placement over ssh, with an ssh-shaped fake: a `ssh` on PATH that runs the
+remote command locally in a separate home directory. Covers remote execution and log
+return, the remote probe, rule pins and refusal at admit, spill to a second host,
+remote watchdog states with retry, and explain.
+Run: python3 tests/hosts.py [target/release/jobq]"""
+import os, stat, sys, tempfile, uuid
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+from smoke import BIN, Fixture  # noqa: E402
+
+FAKE_SSH = """#!/bin/sh
+# ssh-shaped fake: skip options and the destination, run the command in a fake remote home.
+while [ $# -gt 1 ]; do
+  case "$1" in -o) shift 2 ;; -*) shift ;; *) dest="$1"; shift; break ;; esac
+done
+HOME="{remote}/$dest"; export HOME; mkdir -p "$HOME"; cd "$HOME"
+exec /bin/sh -c "$*"
+"""
+
+HOSTS = f"""
+[[hosts]]
+name = "here"
+runners = 1
+[[hosts]]
+name = "far"
+ssh = "far-host"
+bin = "{BIN}"
+tags = ["linux-box"]
+runners = 2
+[[rules]]
+name = "far-only"
+when = {{ labels = "far" }}
+require = {{ host = "far" }}
+[[rules]]
+name = "gpu-nowhere"
+when = {{ labels = "gpu" }}
+require = {{ tags = ["gpu"] }}
+[[rules]]
+name = "prefer-here"
+when = {{ labels = "spill" }}
+prefer = {{ host = "here", weight = 10 }}
+"""
+
+
+def submit(f, argv, labels, timeout_ms=10000):
+    return f.rpc("submit", token=str(uuid.uuid4()), labels=labels, timeout_ms=timeout_ms,
+                 max_memory_bytes=16 << 20,
+                 context=dict(command=dict(kind="exec", argv=argv), cwd=str(f.root), env={}))
+
+
+def test(f, remote):
+    # A pinned job runs on the remote host; its output comes back into local logs.
+    job = submit(f, ["/bin/sh", "-c", "echo hello from $HOME; pwd"], ["far"])
+    result = f.wait(job, timeout=30)
+    assert result["state"] == "succeeded", result
+    assert result["host"] == "far", result
+    out = f.logs(result).decode()
+    assert "hello from " + str(remote / "far-host") in out, out
+    assert "/jobs/" + job["id"] + "/work" in out, out
+    print("PASS: pinned remote execution, remote env and scratch cwd, logs returned", flush=True)
+
+    why = f.rpc("explain", id=job["id"])
+    verdicts = {h["host"]: h["filter"] for h in why["hosts"]}
+    assert verdicts["here"]["ok"] is False and verdicts["here"]["rule"] == "far-only", why
+    assert verdicts["far"]["ok"] is True, why
+    print("PASS: explain names the rule per host", flush=True)
+
+    try:
+        submit(f, ["/usr/bin/true"], ["gpu"])
+        raise RuntimeError("gpu job was admitted")
+    except AssertionError as e:
+        message = str(e)
+        assert "gpu-nowhere" in message and "here:" in message and "far:" in message, message
+    print("PASS: unplaceable job refused at admit, naming the rule per host", flush=True)
+
+    blocker = submit(f, ["/bin/sleep", "3"], ["spill"])
+    spilled = submit(f, ["/bin/echo", "spilled"], ["spill"])
+    assert f.wait(spilled, timeout=30)["host"] == "far", f.status(spilled)
+    assert f.wait(blocker, timeout=30)["host"] == "here", f.status(blocker)
+    print("PASS: spill to the next-ranked host when the preferred one is full", flush=True)
+
+    f.configure(extra=HOSTS, attempts=2, queues='["2s", "10s", "30s"]', cap="1GiB")
+    f.rpc("reload")
+    timed = submit(f, ["/bin/sleep", "20"], ["far"], timeout_ms=2000)
+    result = f.wait(timed, timeout=60)
+    assert result["state"] == "timed_out", result
+    assert result["attempt"] == 2 and [h["state"] for h in result["history"]] == ["timed_out"], result
+    print("PASS: remote timeout reported as timed_out and retried once", flush=True)
+    print("PASS: hosts, rules, remote execution, spill, admit refusal, explain, remote retry", flush=True)
+
+
+if __name__ == "__main__":
+    tmp = Path(tempfile.mkdtemp(prefix="jq-hosts-", dir="/tmp")).resolve()
+    remote = tmp / "remote"
+    (tmp / "bin").mkdir()
+    ssh = tmp / "bin" / "ssh"
+    ssh.write_text(FAKE_SSH.format(remote=remote))
+    ssh.chmod(ssh.stat().st_mode | stat.S_IXUSR)
+    os.environ["PATH"] = f"{tmp / 'bin'}:{os.environ['PATH']}"
+    fixture = Fixture()
+    try:
+        fixture.stop()
+        fixture.configure(extra=HOSTS, queues='["2s", "10s", "30s"]', cap="1GiB")
+        fixture.start()
+        test(fixture, remote)
+    except BaseException:
+        print((fixture.root / "server.log").read_text(), file=sys.stderr)
+        raise
+    finally:
+        fixture.close()

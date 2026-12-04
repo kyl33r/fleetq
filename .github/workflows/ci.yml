@@ -43,6 +43,7 @@ jobs:
           python3 tests/legacy_gate.py
           python3 tests/wait_many.py target/release/jobq
           python3 tests/waits.py target/release/jobq
+          python3 tests/hosts.py target/release/jobq
       - name: Linux-specific integration tests
         if: runner.os == 'Linux'
         run: |

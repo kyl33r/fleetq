@@ -11,6 +11,7 @@ pub mod native;
 pub mod pipeline;
 pub mod power;
 pub mod process_tree;
+pub mod remote;
 pub mod rules;
 pub mod scheduler;
 pub mod server;

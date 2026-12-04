@@ -129,6 +129,8 @@ pub struct Config {
     pub stall_requires_pressure: bool,
     pub max_attempts: u32,
     pub hosts: Vec<HostConfig>,
+    /// Hosts were configured explicitly, so their live room is probed and enforced.
+    pub probe_hosts: bool,
     #[serde(skip_serializing)]
     pub rules: Vec<Rule>,
     pub cpu_count: usize,
@@ -233,6 +235,7 @@ impl Config {
                 );
                 hosts
             },
+            probe_hosts: !raw.hosts.is_empty(),
             rules: {
                 let names: Vec<String> = if raw.hosts.is_empty() {
                     vec!["local".into()]
