@@ -101,6 +101,9 @@ enum Commands {
         /// Skip the comparison with the base branch.
         #[arg(long)]
         no_baseline: bool,
+        /// Run again even if this commit's result is cached (an in-flight run is still joined).
+        #[arg(long)]
+        fresh: bool,
         #[arg(long)]
         wait: bool,
     },
@@ -475,6 +478,7 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
             session,
             keep,
             no_baseline,
+            fresh,
             wait,
         } => {
             let repo_path = std::fs::canonicalize(&repo)?
@@ -492,6 +496,7 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
                     session,
                     keep,
                     baseline: Some(!no_baseline),
+                    fresh,
                 },
             )?;
             if !wait {

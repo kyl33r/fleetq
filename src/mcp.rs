@@ -85,6 +85,9 @@ struct CheckParams {
     /// Keep running if this agent session expires.
     #[serde(default)]
     keep: bool,
+    /// Run again even if this commit's result is cached.
+    #[serde(default)]
+    fresh: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -507,6 +510,7 @@ impl Adapter {
                 session: Some(self.session.to_string()),
                 keep: p.keep,
                 baseline: p.baseline,
+                fresh: p.fresh,
             })
             .await,
         )

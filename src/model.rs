@@ -477,6 +477,9 @@ pub enum Request {
         /// Compare failures with the base commit (default true).
         #[serde(default)]
         baseline: Option<bool>,
+        /// Run again even when a finished result for this check is cached.
+        #[serde(default)]
+        fresh: bool,
     },
     /// A job's shaped result: suites, failures, baseline comparison, flaky tests.
     Result {

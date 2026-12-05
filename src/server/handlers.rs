@@ -214,6 +214,7 @@ impl Server {
                 session,
                 keep,
                 baseline,
+                fresh,
             } => {
                 validate_tags(&labels, session.as_deref())?;
                 if let Some(s) = &session {
@@ -224,7 +225,10 @@ impl Server {
                     .with_context(|| format!("no [[repos]] entry matches {}", repo.url))?
                     .clone();
                 let plan = crate::checks::plan(repo, &cfg, &crate::checks::What::parse(&what)?)?;
-                if let Some((id, joined)) = self.existing_check(&plan.key) {
+                let existing = self
+                    .existing_check(&plan.key)
+                    .filter(|(_, in_flight)| *in_flight || !fresh);
+                if let Some((id, joined)) = existing {
                     let mut v = self.snapshot(&id)?;
                     v["joined"] = json!(joined);
                     v["cached"] = json!(!joined);

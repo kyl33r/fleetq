@@ -106,6 +106,11 @@ def test(f, repo):
     assert again["id"] == tc["id"] and again["cached"] is True, again
     print("PASS: same repo tree and check returns the cached result", flush=True)
 
+    rerun = check(f, repo, "typecheck", fresh=True)
+    assert rerun["id"] != tc["id"] and rerun["cached"] is False, rerun
+    result_when(f, rerun, lambda r: r["kind"] == "result")
+    print("PASS: fresh runs again instead of returning the cached result", flush=True)
+
     first = check(f, repo, "tests:src/x.test.ts", baseline=False)
     joined = check(f, repo, "tests:src/x.test.ts", baseline=False)
     assert joined["id"] == first["id"] and joined["joined"] is True, joined
