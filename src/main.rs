@@ -19,6 +19,26 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Commands {
+    /// Install fleetq for this user: binary in ~/.local/bin, a starter config, the daemon at
+    /// login (launchd / systemd), the MCP server for Claude Code and Codex, and optionally the
+    /// agents convention in repositories. Idempotent; --uninstall reverses it.
+    Setup {
+        /// Configuration file (default ~/.config/fleetq/config.toml).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Do not install or remove the login daemon.
+        #[arg(long)]
+        no_daemon: bool,
+        /// Do not register or unregister the MCP server.
+        #[arg(long)]
+        no_mcp: bool,
+        /// Write the fleetq agents convention into this repository's AGENTS.md (and CLAUDE.md
+        /// when present). Repeatable.
+        #[arg(long = "agents")]
+        agents: Vec<PathBuf>,
+        #[arg(long)]
+        uninstall: bool,
+    },
     Server {
         #[arg(long)]
         config: Option<PathBuf>,
@@ -302,6 +322,26 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
             return Ok(0);
         }
         Commands::Remote { host, dir } => return fleetq::remote::run(&host, &dir),
+        Commands::Setup {
+            config,
+            no_daemon,
+            no_mcp,
+            agents,
+            uninstall,
+        } => {
+            let report = fleetq::setup::run(fleetq::setup::Options {
+                config,
+                daemon: !no_daemon,
+                mcp: !no_mcp,
+                agents,
+                uninstall,
+            })?;
+            println!("{}", serde_json::to_string(&report)?);
+            let failed = report["data"]["steps"]
+                .as_array()
+                .is_some_and(|s| s.iter().any(|x| x["ok"] == false));
+            return Ok(i32::from(failed));
+        }
         Commands::Probe { root } => {
             println!("{}", serde_json::to_string(&fleetq::hosts::probe(&root)?)?);
             return Ok(0);

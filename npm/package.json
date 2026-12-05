@@ -1,0 +1,12 @@
+{
+  "name": "fleetq",
+  "version": "0.1.0",
+  "description": "One work queue for a fleet of coding agents across machines. `npx fleetq setup` installs it.",
+  "bin": { "fleetq": "bin/fleetq.js" },
+  "files": ["bin/", "README.md"],
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/kyl33r/fleetq.git" },
+  "homepage": "https://github.com/kyl33r/fleetq",
+  "keywords": ["agents", "mcp", "job-queue", "ci", "claude-code", "codex"],
+  "engines": { "node": ">=18" }
+}

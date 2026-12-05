@@ -28,6 +28,18 @@ Remote hosts need only the binary and plain `ssh`: no remote daemon, no open por
 fleetq is a fork of [chrihop/jobq](https://github.com/chrihop/jobq). Its durable SQLite
 queue and identity-checked process-tree supervision are the foundation of this fork.
 
+## Install
+
+```sh
+npx fleetq setup                          # binary, daemon at login, MCP for Claude Code and Codex
+npx fleetq setup --agents ~/code/my-repo  # also teach that repo's agents (AGENTS.md / CLAUDE.md)
+npx skills add kyl33r/fleetq              # the agent skill
+```
+
+`fleetq setup` is idempotent; `fleetq setup --uninstall` reverses it. The daemon starts at
+login (launchd on macOS, a systemd user unit on Linux) and restarts if it exits. Execution
+hosts need only the binary (`npx fleetq --version` there, or a release download).
+
 ## Quickstart
 
 1. Install the binary from a [release](https://github.com/kyl33r/fleetq/releases)

@@ -18,6 +18,7 @@ pub mod remote;
 pub mod rules;
 pub mod scheduler;
 pub mod server;
+pub mod setup;
 pub mod shape;
 pub mod store;
 pub mod supervisor;

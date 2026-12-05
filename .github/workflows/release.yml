@@ -48,3 +48,20 @@ jobs:
           pre=; case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; esac
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
             --notes "See CHANGELOG.md." $pre fleetq-*.tar.gz SHA256SUMS
+  npm:
+    # Publishes the npx launcher once an NPM_TOKEN secret is configured; skipped otherwise.
+    needs: release
+    runs-on: ubuntu-latest
+    env:
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: env.NODE_AUTH_TOKEN != ''
+      - name: Publish the npx launcher
+        if: env.NODE_AUTH_TOKEN != ''
+        working-directory: npm
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          npm version --no-git-tag-version "$version"
+          echo "//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}" > ~/.npmrc
+          case "$version" in *-*) npm publish --access public --tag next ;; *) npm publish --access public ;; esac
