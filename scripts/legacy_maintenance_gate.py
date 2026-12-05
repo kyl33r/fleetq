@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-time migration gate for a pre-drain jobq daemon. Never signals jobs.
+"""One-time migration gate for a pre-drain fleetq daemon. Never signals jobs.
 
 Move the live socket to --upstream and serve a maintenance gate at --socket.
 Read/status/cancel requests and retries of committed tokens are forwarded.
@@ -66,7 +66,7 @@ async def run(args):
                         response = json.dumps(value).encode()+b"\n"
                 else:
                     response = json.dumps({"version": 1, "ok": False, "error": {
-                        "code": "maintenance", "message": "Admission closed for safe jobq upgrade. Existing jobs continue. Retry the same token after maintenance; this request was not accepted."}}).encode()+b"\n"
+                        "code": "maintenance", "message": "Admission closed for safe fleetq upgrade. Existing jobs continue. Retry the same token after maintenance; this request was not accepted."}}).encode()+b"\n"
                 writer.write(response)
                 await writer.drain()
         except Exception as exc:

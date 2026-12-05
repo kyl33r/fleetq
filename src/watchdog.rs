@@ -1,6 +1,6 @@
 //! Watchdog monitors the supervisor consults on every sample. Each monitor looks at one
 //! observation of the job's process tree and may ask for the job to be stopped with a
-//! terminal state and a reason. The supervisor then kills the whole tree with jobq's
+//! terminal state and a reason. The supervisor then kills the whole tree with fleetq's
 //! identity-checked cleanup.
 
 use crate::{model::JobState, process_tree::TreeSample};

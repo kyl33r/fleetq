@@ -1,10 +1,10 @@
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-compile_error!("jobq requires macOS or Linux");
+compile_error!("fleetq requires macOS or Linux");
 
 use anyhow::{ensure, Context as _, Result};
 use base64::Engine;
 use clap::{Parser, Subcommand};
-use jobq::{client, config, model::*, native};
+use fleetq::{client, config, model::*, native};
 use std::{collections::BTreeMap, io::Write, path::PathBuf};
 
 #[derive(Parser)]
@@ -50,8 +50,8 @@ enum Commands {
         /// Tag the job; placement rules can match labels. Repeatable.
         #[arg(long = "label")]
         labels: Vec<String>,
-        /// Agent session; jobs are cancelled when its heartbeat stops. Default $JOBQ_SESSION.
-        #[arg(long, env = "JOBQ_SESSION")]
+        /// Agent session; jobs are cancelled when its heartbeat stops. Default $FLEETQ_SESSION.
+        #[arg(long, env = "FLEETQ_SESSION")]
         session: Option<String>,
         /// Keep running if the session expires (queued jobs are still withdrawn).
         #[arg(long)]
@@ -74,7 +74,7 @@ enum Commands {
         priority: String,
         #[arg(long = "label")]
         labels: Vec<String>,
-        #[arg(long, env = "JOBQ_SESSION")]
+        #[arg(long, env = "FLEETQ_SESSION")]
         session: Option<String>,
         #[arg(long)]
         keep: bool,
@@ -106,7 +106,7 @@ enum Commands {
     },
     /// Keep a session's jobs alive.
     Heartbeat {
-        #[arg(long, env = "JOBQ_SESSION")]
+        #[arg(long, env = "FLEETQ_SESSION")]
         session: String,
     },
     Status {
@@ -293,7 +293,7 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
             state_dir,
             maintenance,
         } => {
-            jobq::server::run(
+            fleetq::server::run(
                 config,
                 state_dir.unwrap_or_else(native::state_dir),
                 socket,
@@ -301,19 +301,19 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
             )?;
             return Ok(0);
         }
-        Commands::Remote { host, dir } => return jobq::remote::run(&host, &dir),
+        Commands::Remote { host, dir } => return fleetq::remote::run(&host, &dir),
         Commands::Probe { root } => {
-            println!("{}", serde_json::to_string(&jobq::hosts::probe(&root)?)?);
+            println!("{}", serde_json::to_string(&fleetq::hosts::probe(&root)?)?);
             return Ok(0);
         }
         Commands::Supervise { dir } => {
             // Child processes run in the job's cwd, so the directory must not be relative.
             let dir = std::fs::canonicalize(&dir)?;
-            jobq::supervisor::run(&dir)?;
+            fleetq::supervisor::run(&dir)?;
             return Ok(0);
         }
         Commands::Exec { dir } => {
-            jobq::supervisor::exec_job(&dir)?;
+            fleetq::supervisor::exec_job(&dir)?;
             return Ok(0);
         }
         Commands::Mcp {
@@ -329,10 +329,10 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
                 "--json cannot be used with mcp; stdout is reserved for MCP"
             );
             if http {
-                jobq::mcp_http::run(
+                fleetq::mcp_http::run(
                     socket,
                     inherited_umask,
-                    jobq::mcp_http::Options {
+                    fleetq::mcp_http::Options {
                         listen: listen.unwrap_or_else(|| "127.0.0.1:8765".parse().unwrap()),
                         token_file: token_file.context("--token-file is required with --http")?,
                         allowed_hosts: allowed_host,
@@ -341,7 +341,7 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
                     },
                 )?;
             } else {
-                jobq::mcp::run(socket, inherited_umask)?;
+                fleetq::mcp::run(socket, inherited_umask)?;
             }
             return Ok(0);
         }
@@ -489,14 +489,14 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
             wait_ms,
         } => {
             if any || all || wait_ms.is_some() {
-                let v = jobq::mcp::wait_many_cli(
+                let v = fleetq::mcp::wait_many_cli(
                     socket,
-                    jobq::mcp::WaitManyParams {
+                    fleetq::mcp::WaitManyParams {
                         ids,
                         mode: if any {
-                            jobq::wait_set::WaitMode::Any
+                            fleetq::wait_set::WaitMode::Any
                         } else {
-                            jobq::wait_set::WaitMode::All
+                            fleetq::wait_set::WaitMode::All
                         },
                         block: wait_ms.is_none(),
                         wait_ms,
@@ -505,7 +505,7 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
                 let code = if v["wait_expired"] == true {
                     124
                 } else if v["jobs"].as_array().unwrap().iter().any(|j| {
-                    jobq::wait_set::terminal(j).unwrap_or(false) && j["state"] != "succeeded"
+                    fleetq::wait_set::terminal(j).unwrap_or(false) && j["state"] != "succeeded"
                 }) {
                     1
                 } else {
@@ -587,14 +587,14 @@ fn main() {
                         .unwrap()
                 );
             } else {
-                eprintln!("jobq: {e:#}");
+                eprintln!("fleetq: {e:#}");
             }
             std::process::exit(2);
         }
     }
 }
 
-fn parse_priority(s: &str) -> Result<jobq::model::Priority> {
+fn parse_priority(s: &str) -> Result<fleetq::model::Priority> {
     serde_json::from_value(serde_json::Value::String(s.into()))
         .map_err(|_| anyhow::anyhow!("--priority must be high, normal or low"))
 }

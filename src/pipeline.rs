@@ -117,7 +117,7 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
-    /// jobq's single-host policy: FIFO timeout buckets, emergency first, aging,
+    /// fleetq's single-host policy: FIFO timeout buckets, emergency first, aging,
     /// runner slots and memory reservations.
     pub fn local(cfg: &Config) -> Self {
         Self {
@@ -139,7 +139,7 @@ impl Pipeline {
         }
     }
 
-    /// jobq's policy plus the daemon's placement rules.
+    /// fleetq's policy plus the daemon's placement rules.
     pub fn with_rules(cfg: &Config) -> Self {
         let mut p = Self::local(cfg);
         let rules = crate::rules::Rules(cfg.rules.clone());
@@ -266,7 +266,7 @@ fn lane(j: &Job) -> (bool, u64) {
     }
 }
 
-/// jobq's ordering. Only FIFO heads of each timeout bucket are eligible. The oldest head past
+/// fleetq's ordering. Only FIFO heads of each timeout bucket are eligible. The oldest head past
 /// `aging_ms` goes alone and blocks; otherwise an emergency head goes first and blocks; otherwise
 /// ordinary heads go shortest bucket first and never block each other.
 pub struct BucketOrder {

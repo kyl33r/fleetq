@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A fake socket/database validates the migration gate without a jobq daemon."""
+"""A fake socket/database validates the migration gate without a fleetq daemon."""
 import json
 from pathlib import Path
 import socket
@@ -11,7 +11,7 @@ import threading
 import time
 
 
-with tempfile.TemporaryDirectory(prefix="jobq-gate-test-", dir="/tmp") as name:
+with tempfile.TemporaryDirectory(prefix="fleetq-gate-test-", dir="/tmp") as name:
     root = Path(name)
     socket_path, upstream = root/"socket", root/"upstream"
     db = sqlite3.connect(root/"db")

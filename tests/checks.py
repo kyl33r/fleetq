@@ -3,7 +3,7 @@
 a tsc-style typecheck whose base commit already has one of its two errors, a test
 runner that fails once and then passes (flaky), a passing lint, dedupe and joining,
 and a check sent to a remote host (ssh-shaped fake) through the bundle sync.
-Run: python3 tests/checks.py [target/release/jobq]"""
+Run: python3 tests/checks.py [target/release/fleetq]"""
 import json, os, subprocess, sys, tempfile, time, uuid
 from pathlib import Path
 

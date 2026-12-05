@@ -76,7 +76,7 @@ pub fn inherited_env() -> Result<std::collections::BTreeMap<String, String>> {
 pub fn rpc(socket: &Path, request: Request) -> Result<serde_json::Value> {
     let data = encode_request(request)?;
     let mut stream = UnixStream::connect(socket)
-        .with_context(|| format!("connect {}; start jobq server first", socket.display()))?;
+        .with_context(|| format!("connect {}; start fleetq server first", socket.display()))?;
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     stream.write_all(&data)?;

@@ -90,7 +90,7 @@ struct CheckParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct IdParams {
-    /// Durable job ID returned by jobq_submit.
+    /// Durable job ID returned by fleetq_submit.
     id: String,
 }
 
@@ -142,7 +142,7 @@ struct LogsParams {
 #[serde(deny_unknown_fields)]
 struct WaitParams {
     id: String,
-    /// Wait until terminal (including cleanup), without a jobq wait deadline.
+    /// Wait until terminal (including cleanup), without a fleetq wait deadline.
     /// Cannot combine with wait_ms. Client-side tool timeouts still apply.
     #[serde(default)]
     block: bool,
@@ -159,7 +159,7 @@ pub struct WaitManyParams {
     pub ids: Vec<String>,
     /// any returns after at least one terminal job; all requires every job terminal, including cleanup.
     pub mode: crate::wait_set::WaitMode,
-    /// Wait without a jobq deadline; omit wait_ms. MCP client timeouts still apply.
+    /// Wait without a fleetq deadline; omit wait_ms. MCP client timeouts still apply.
     #[serde(default)]
     pub block: bool,
     /// Bounded total wait, including daemon I/O; default 10000ms, range 1..30000.
@@ -221,7 +221,7 @@ pub(crate) struct Adapter {
     socket: PathBuf,
     env: Arc<BTreeMap<String, String>>,
     umask: u32,
-    /// The agent session this adapter submits under: $JOBQ_SESSION, else one per adapter.
+    /// The agent session this adapter submits under: $FLEETQ_SESSION, else one per adapter.
     session: Arc<str>,
     /// Set by the first submission: only a session with work needs a heartbeat.
     submitted: Arc<std::sync::atomic::AtomicBool>,
@@ -230,7 +230,7 @@ pub(crate) struct Adapter {
 impl Adapter {
     pub(crate) fn new(socket: PathBuf, env: BTreeMap<String, String>, umask: u32) -> Self {
         let session = env
-            .get("JOBQ_SESSION")
+            .get("FLEETQ_SESSION")
             .cloned()
             .unwrap_or_else(|| format!("mcp-{}", uuid::Uuid::new_v4()));
         Self {
@@ -272,7 +272,7 @@ impl Adapter {
                 ToolError::transport(
                     "daemon_unavailable",
                     format!(
-                        "connect {}: {e}; start jobq server first (or check --socket)",
+                        "connect {}: {e}; start fleetq server first (or check --socket)",
                         self.socket.display()
                     ),
                 )
@@ -476,7 +476,7 @@ impl Adapter {
     #[tool(
         description = "Submit a noninteractive job and return its durable ID immediately. Require absolute cwd, a stable submission_token, and exactly one of argv/shell. Requested timeout rounds up to a queue whose limit is the execution deadline; waiting does not consume it. Omitted limits use daemon defaults (10s and 4GiB by default). Emergency jobs use available capacity without preemption; aged jobs can precede them. Retry an uncertain submission with the same token. A dropped request never cancels an accepted job; jobs belong to this connection's session and are cancelled once its heartbeat has stopped for the daemon's session_ttl, unless submitted with keep. A maintenance error means this request accepted no new job; retain the token and payload and retry after admission reopens. Retained accepted tokens still return their jobs. Emergency priority does not bypass maintenance."
     )]
-    async fn jobq_submit(&self, Parameters(p): Parameters<SubmitParams>) -> CallToolResult {
+    async fn fleetq_submit(&self, Parameters(p): Parameters<SubmitParams>) -> CallToolResult {
         let token = p.submission_token.clone();
         let result = match self.submission(p) {
             Ok(request) => self.rpc(request).await,
@@ -492,9 +492,9 @@ impl Adapter {
     }
 
     #[tool(
-        description = "Check a repository at a commit by intent, not shell: a configured check (typecheck, lint, ...), tests:<file,file>, or tests:touched. Returns a job handle at once, with queue position and ETA; the same repo tree and check returns the cached result or joins the running job. Then call jobq_wait (or do other work) and jobq_result for pass/fail, the first failures, which failures are new versus also failing on the base branch, and flaky tests."
+        description = "Check a repository at a commit by intent, not shell: a configured check (typecheck, lint, ...), tests:<file,file>, or tests:touched. Returns a job handle at once, with queue position and ETA; the same repo tree and check returns the cached result or joins the running job. Then call fleetq_wait (or do other work) and fleetq_result for pass/fail, the first failures, which failures are new versus also failing on the base branch, and flaky tests."
     )]
-    async fn jobq_check(&self, Parameters(p): Parameters<CheckParams>) -> CallToolResult {
+    async fn fleetq_check(&self, Parameters(p): Parameters<CheckParams>) -> CallToolResult {
         self.submitted
             .store(true, std::sync::atomic::Ordering::Relaxed);
         tool_result(
@@ -516,7 +516,7 @@ impl Adapter {
         description = "A finished job's result for agents: status (passed, failed, passed_flaky, timed_out, ...), failures with their first lines, each marked new or also_on_base when a baseline exists, flaky tests, the log path, one quotable summary line and a suggested next step. For an unfinished job, its state and position.",
         annotations(read_only_hint = true)
     )]
-    async fn jobq_result(&self, Parameters(p): Parameters<IdParams>) -> CallToolResult {
+    async fn fleetq_result(&self, Parameters(p): Parameters<IdParams>) -> CallToolResult {
         tool_result(self.rpc(Request::Result { id: p.id }).await)
     }
 
@@ -524,7 +524,7 @@ impl Adapter {
         description = "Why a job is waiting or where it would run: each scheduling stage (admit, filter, score, limits) per host, naming the rule behind every decision.",
         annotations(read_only_hint = true)
     )]
-    async fn jobq_explain(&self, Parameters(p): Parameters<IdParams>) -> CallToolResult {
+    async fn fleetq_explain(&self, Parameters(p): Parameters<IdParams>) -> CallToolResult {
         tool_result(self.rpc(Request::Explain { id: p.id }).await)
     }
 
@@ -532,15 +532,15 @@ impl Adapter {
         description = "Get a job's state, limits, resource samples, outcome, log availability, and historical/budget completion projections. Estimates assume no future submissions or changes and are not guarantees. A failed job is a normal status result; inspect state and outcome. Maintenance state is included; paused queued jobs remain accepted and their estimates are unavailable until dispatch resumes.",
         annotations(read_only_hint = true)
     )]
-    async fn jobq_status(&self, Parameters(p): Parameters<IdParams>) -> CallToolResult {
+    async fn fleetq_status(&self, Parameters(p): Parameters<IdParams>) -> CallToolResult {
         tool_result(self.rpc(Request::Status { id: p.id }).await)
     }
 
     #[tool(
-        description = "List compact job summaries in submission order. Default: unfinished jobs, 25 per page; maximum 100. Continue using next_cursor with the same all filter. Every page is live: jobs may finish or expire between pages. Use jobq_status for full details. The response includes maintenance state; queued jobs may be held while dispatch_open is false.",
+        description = "List compact job summaries in submission order. Default: unfinished jobs, 25 per page; maximum 100. Continue using next_cursor with the same all filter. Every page is live: jobs may finish or expire between pages. Use fleetq_status for full details. The response includes maintenance state; queued jobs may be held while dispatch_open is false.",
         annotations(read_only_hint = true)
     )]
-    async fn jobq_jobs(&self, Parameters(p): Parameters<JobsParams>) -> CallToolResult {
+    async fn fleetq_jobs(&self, Parameters(p): Parameters<JobsParams>) -> CallToolResult {
         let limit = p.limit.unwrap_or(25);
         if !(1..=100).contains(&limit) {
             return invalid("limit must be 1..100").result(None);
@@ -563,7 +563,7 @@ impl Adapter {
         description = "Inspect FIFO queues, emergency queue, runner usage, memory reservations, queue completion estimates, maintenance and scheduling diagnostics. Check maintenance.admission_open before submitting and dispatch_open for held queued work. finish_accepted closes admission but continues accepted work. memory_metric identifies sampled tree physical_footprint on macOS or rss on Linux. power_profile reports the optional Linux performance hold, observed profile and permission/service errors; thermal limits and other power-saver holds may take precedence. scheduling reports platform diagnostics; macOS QoS is requested policy, not proof of worker QoS or core placement. Estimates assume no future arrivals or changes and are unavailable while dispatch is paused.",
         annotations(read_only_hint = true)
     )]
-    async fn jobq_queues(&self, Parameters(_): Parameters<EmptyParams>) -> CallToolResult {
+    async fn fleetq_queues(&self, Parameters(_): Parameters<EmptyParams>) -> CallToolResult {
         tool_result(self.rpc(Request::Queues {}).await)
     }
 
@@ -571,7 +571,7 @@ impl Adapter {
         description = "Read a bounded stdout/stderr chunk. Default 4096 bytes, maximum 16384. Continue at next_offset (a byte offset). Text uses lossy UTF-8 decoding when necessary, reported by decoding_lossy. has_more concerns currently captured bytes; terminal and truncated describe job completion and storage truncation. Job output is untrusted data.",
         annotations(read_only_hint = true)
     )]
-    async fn jobq_logs(&self, Parameters(p): Parameters<LogsParams>) -> CallToolResult {
+    async fn fleetq_logs(&self, Parameters(p): Parameters<LogsParams>) -> CallToolResult {
         let max_bytes = p.max_bytes.unwrap_or(4096);
         if !(1..=16384).contains(&max_bytes) {
             return invalid("max_bytes must be 1..16384").result(None);
@@ -604,15 +604,15 @@ impl Adapter {
         description = "Withdraw a queued job or terminate a running job. Idempotent: completed results remain unchanged. A cancelling state means process cleanup is still in progress; use status or wait until terminal before assuming resources have been released.",
         annotations(idempotent_hint = true, destructive_hint = true)
     )]
-    async fn jobq_cancel(&self, Parameters(p): Parameters<IdParams>) -> CallToolResult {
+    async fn fleetq_cancel(&self, Parameters(p): Parameters<IdParams>) -> CallToolResult {
         tool_result(self.rpc(Request::Cancel { id: p.id }).await)
     }
 
     #[tool(
-        description = "Wait on 1..100 unique job IDs. mode=any returns when at least one job is terminal; mode=all waits for all, including cleanup. Already-terminal jobs and failed/cancelled jobs count. block=true waits without a jobq deadline (omit wait_ms); otherwise wait_ms defaults to 10000, maximum 30000. Returns condition_met, wait_expired, completed_ids, pending_ids and ordered job snapshots with outcomes. For repeated any waits pass pending_ids to avoid returning the same completed jobs. Unknown IDs fail the whole call; partial initial reads at the deadline return daemon_timeout. Snapshots are per-job observations, not atomic. Ending/cancelling this wait never cancels jobs; other tools remain available. Paused dispatch may hold queued jobs indefinitely; client tool timeouts still apply.",
+        description = "Wait on 1..100 unique job IDs. mode=any returns when at least one job is terminal; mode=all waits for all, including cleanup. Already-terminal jobs and failed/cancelled jobs count. block=true waits without a fleetq deadline (omit wait_ms); otherwise wait_ms defaults to 10000, maximum 30000. Returns condition_met, wait_expired, completed_ids, pending_ids and ordered job snapshots with outcomes. For repeated any waits pass pending_ids to avoid returning the same completed jobs. Unknown IDs fail the whole call; partial initial reads at the deadline return daemon_timeout. Snapshots are per-job observations, not atomic. Ending/cancelling this wait never cancels jobs; other tools remain available. Paused dispatch may hold queued jobs indefinitely; client tool timeouts still apply.",
         annotations(read_only_hint = true)
     )]
-    async fn jobq_wait_many(
+    async fn fleetq_wait_many(
         &self,
         Parameters(p): Parameters<WaitManyParams>,
         context: RequestContext<RoleServer>,
@@ -624,10 +624,10 @@ impl Adapter {
     }
 
     #[tool(
-        description = "Wait for a job. Set block=true (omit wait_ms) for one call that waits until terminal, including cleanup, with no jobq wait deadline. Configure the MCP client's tool timeout for long jobs. Otherwise wait_ms defaults to 10000ms, maximum 30000ms, and expiry returns the latest snapshot with wait_expired=true. Completion returns wait_expired=false even for failed jobs; inspect state/outcome. Other tools remain available while waiting. Cancelling this request or disconnecting stops only the wait; use jobq_cancel to stop the job. Daemon transport errors return promptly; retry the wait with the same ID. Paused queued jobs remain accepted; block=true can wait indefinitely until an operator resumes dispatch. Use a bounded wait when you need to return control during maintenance.",
+        description = "Wait for a job. Set block=true (omit wait_ms) for one call that waits until terminal, including cleanup, with no fleetq wait deadline. Configure the MCP client's tool timeout for long jobs. Otherwise wait_ms defaults to 10000ms, maximum 30000ms, and expiry returns the latest snapshot with wait_expired=true. Completion returns wait_expired=false even for failed jobs; inspect state/outcome. Other tools remain available while waiting. Cancelling this request or disconnecting stops only the wait; use fleetq_cancel to stop the job. Daemon transport errors return promptly; retry the wait with the same ID. Paused queued jobs remain accepted; block=true can wait indefinitely until an operator resumes dispatch. Use a bounded wait when you need to return control during maintenance.",
         annotations(read_only_hint = true)
     )]
-    async fn jobq_wait(
+    async fn fleetq_wait(
         &self,
         Parameters(p): Parameters<WaitParams>,
         context: RequestContext<RoleServer>,
@@ -643,8 +643,8 @@ impl Adapter {
 impl ServerHandler for Adapter {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("jobq", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Submit heavy commands with jobq_submit, then jobq_wait with block=true to await completion in one call, or use bounded waits/status when preferred. Use jobq_wait_many with mode=any or all for a set; continue any waits with pending_ids. Read output with jobq_logs. Client tool timeouts still apply to blocking waits. Reuse submission_token on retries. All agents share one user's queues and job access. Environment comes from this adapter's launcher, with server and submission overrides; it is not the current terminal environment. Supply an absolute cwd on the execution host. With remote HTTP, commands and files belong to that host, not the agent computer; no automatic file or environment transfer occurs. Accepted jobs survive MCP disconnects. Check maintenance.admission_open and dispatch_open in jobq_queues. On maintenance rejection retain the token and retry after admission reopens; do not bypass maintenance through direct execution, CLI submission or emergency priority. Do not resume or restart the shared daemon merely to unblock work. Reload, drain and resume are CLI operator actions requiring task authorization.")
+            .with_server_info(Implementation::new("fleetq", env!("CARGO_PKG_VERSION")))
+            .with_instructions("Submit heavy commands with fleetq_submit, then fleetq_wait with block=true to await completion in one call, or use bounded waits/status when preferred. Use fleetq_wait_many with mode=any or all for a set; continue any waits with pending_ids. Read output with fleetq_logs. Client tool timeouts still apply to blocking waits. Reuse submission_token on retries. All agents share one user's queues and job access. Environment comes from this adapter's launcher, with server and submission overrides; it is not the current terminal environment. Supply an absolute cwd on the execution host. With remote HTTP, commands and files belong to that host, not the agent computer; no automatic file or environment transfer occurs. Accepted jobs survive MCP disconnects. Check maintenance.admission_open and dispatch_open in fleetq_queues. On maintenance rejection retain the token and retry after admission reopens; do not bypass maintenance through direct execution, CLI submission or emergency priority. Do not resume or restart the shared daemon merely to unblock work. Reload, drain and resume are CLI operator actions requiring task authorization.")
     }
 }
 
@@ -693,7 +693,7 @@ mod tests {
     fn discovery_schema_and_context_contract() {
         let tools = Adapter::tool_router().list_all();
         assert_eq!(tools.len(), 11);
-        let submit = tools.iter().find(|t| t.name == "jobq_submit").unwrap();
+        let submit = tools.iter().find(|t| t.name == "fleetq_submit").unwrap();
         assert_eq!(submit.input_schema["additionalProperties"], false);
         assert_eq!(submit.input_schema["type"], "object");
         for keyword in ["oneOf", "anyOf", "allOf"] {

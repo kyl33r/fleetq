@@ -25,14 +25,14 @@ jobs:
       - name: Package
         shell: bash
         run: |
-          name=jobq-${GITHUB_REF_NAME}-${{ matrix.target }}
-          mkdir "$name" && cp target/${{ matrix.target }}/release/jobq README.md LICENSE "$name"/
+          name=fleetq-${GITHUB_REF_NAME}-${{ matrix.target }}
+          mkdir "$name" && cp target/${{ matrix.target }}/release/fleetq README.md LICENSE "$name"/
           tar czf "$name.tar.gz" "$name"
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.target }}
-          path: jobq-*.tar.gz*
+          path: fleetq-*.tar.gz*
   release:
     needs: build
     runs-on: ubuntu-latest
@@ -44,7 +44,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cat jobq-*.sha256 > SHA256SUMS
+          cat fleetq-*.sha256 > SHA256SUMS
           pre=; case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; esac
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
-            --notes "See CHANGELOG.md." $pre jobq-*.tar.gz SHA256SUMS
+            --notes "See CHANGELOG.md." $pre fleetq-*.tar.gz SHA256SUMS

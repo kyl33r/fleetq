@@ -1,10 +1,10 @@
 [package]
-name = "jobq"
+name = "fleetq"
 version = "0.1.0"
 edition = "2021"
 description = "One work queue for a fleet of coding agents across machines: intent-level checks, placement rules, watchdog"
 license = "MIT"
-repository = "https://github.com/kyl33r/jobq"
+repository = "https://github.com/kyl33r/fleetq"
 readme = "README.md"
 keywords = ["agents", "job-queue", "mcp", "scheduler", "linux"]
 categories = ["command-line-utilities", "development-tools"]

@@ -7,7 +7,7 @@ First release of the fork: an agent-first offloader across several hosts.
 - Composition-first core: the server is split by concern (handlers, placement,
   lifecycle, checks, recovery). The job store sits behind a `JobStore` trait, execution
   behind an `Executor` trait (local, ssh), and result shaping behind a `Shaper` trait.
-- Scheduling is a pipeline of stage traits: Admit, Filter, Score, Order, Limit. jobq's
+- Scheduling is a pipeline of stage traits: Admit, Filter, Score, Order, Limit. fleetq's
   bucket policy is the built-in order, with high/normal/low priority tiers and aging.
 - Hosts (`[[hosts]]`): the local machine and ssh destinations. Live facts (load, RAM,
   disk, cgroup headroom) come from a background prober. Remote jobs run under a
@@ -26,7 +26,7 @@ First release of the fork: an agent-first offloader across several hosts.
 - Retries prefer another host; flaky re-runs stay on the failing host. `run:<command>`
   intent. `queues` shows each host's slots, memory and facts.
 - Typed job states. Status replies carry queue position, ETA and a summary line.
-- MCP tools `jobq_check`, `jobq_result`, `jobq_explain`; CLI commands `check`, `result`,
+- MCP tools `fleetq_check`, `fleetq_result`, `fleetq_explain`; CLI commands `check`, `result`,
   `explain`, `simulate`, `failures`, `heartbeat`, `cancel --session`.
 - CI: fmt, clippy and tests on macOS and Linux; tagged releases with checksums.
 - CI does not depend on GitHub's Apple Silicon runner pool: macOS tests run on Intel

@@ -1,11 +1,11 @@
-# jobq
+# fleetq
 
 **One work queue for a fleet of coding agents, across your machines.**
 
 Agents run checks all day: typechecks, lints, test files, one-off commands. Run them
 on the agent's laptop and the laptop melts. Let every agent ssh into a build box and
 the box ends up with ten copies of `tsc` in a memory-limited cgroup that never finish.
-jobq sits in between:
+fleetq sits in between:
 
 - **Agents ask for intents, not shells.** `check typecheck`, `check tests:touched`.
   The repository's own configuration says what that runs.
@@ -25,14 +25,14 @@ jobq sits in between:
 One Rust binary is the daemon, the CLI, the per-job supervisor and an MCP server.
 Remote hosts need only the binary and plain `ssh`: no remote daemon, no open ports.
 
-jobq is a fork of [chrihop/jobq](https://github.com/chrihop/jobq). Its durable SQLite
+fleetq is a fork of [chrihop/jobq](https://github.com/chrihop/jobq). Its durable SQLite
 queue and identity-checked process-tree supervision are the foundation of this fork.
 
 ## Quickstart
 
-1. Install the binary from a [release](https://github.com/kyl33r/jobq/releases)
-   on the machine your agents use and on every execution host (`~/.local/bin/jobq`).
-2. Write `~/.config/jobq/config.toml` on the agents' machine. A full example is
+1. Install the binary from a [release](https://github.com/kyl33r/fleetq/releases)
+   on the machine your agents use and on every execution host (`~/.local/bin/fleetq`).
+2. Write `~/.config/fleetq/config.toml` on the agents' machine. A full example is
    [`examples/fleet.toml`](examples/fleet.toml); a short one:
 
    ```toml
@@ -42,7 +42,7 @@ queue and identity-checked process-tree supervision are the foundation of this f
    [[hosts]]
    name = "mac"
    ssh = "me@build-mac"
-   bin = "~/.local/bin/jobq"
+   bin = "~/.local/bin/fleetq"
    tags = ["macos", "push"]
    runners = 3
    heavy_runners = 1
@@ -50,7 +50,7 @@ queue and identity-checked process-tree supervision are the foundation of this f
    [[hosts]]
    name = "linux"
    ssh = "me@build-box"
-   bin = "~/.local/bin/jobq"
+   bin = "~/.local/bin/fleetq"
    runners = 3
    heavy_runners = 1
    min_free_disk = "15GiB"
@@ -83,32 +83,32 @@ queue and identity-checked process-tree supervision are the foundation of this f
    heavy_over = 20
    ```
 
-3. Start the daemon: `jobq server --config ~/.config/jobq/config.toml`.
+3. Start the daemon: `fleetq server --config ~/.config/fleetq/config.toml`.
 4. Give agents the MCP server (stdio):
 
    ```json
-   {"mcpServers": {"jobq": {"command": "/home/me/.local/bin/jobq", "args": ["mcp"]}}}
+   {"mcpServers": {"fleetq": {"command": "/home/me/.local/bin/fleetq", "args": ["mcp"]}}}
    ```
 
 5. Check something, from inside the repository:
 
    ```sh
-   jobq --json check typecheck --wait
+   fleetq --json check typecheck --wait
    ```
 
 ## For agents: the MCP tools
 
 | Tool | Use |
 | --- | --- |
-| `jobq_check` | Check a repository at a commit by intent: a configured check name, `tests:<file,file>`, `tests:touched`, or `run:<command>` (any command in the checked-out worktree). Returns a handle with position and ETA at once. The same tree and check returns the cached result, or joins the running job. |
-| `jobq_wait` / `jobq_wait_many` | Bounded long-poll for one job, or any/all of several. |
-| `jobq_result` | The shaped result (below). |
-| `jobq_status` | State, host, position, ETA and a summary line. |
-| `jobq_explain` | Why a job waits or where it would run: each scheduling stage per host, naming the rule behind each decision. |
-| `jobq_cancel` | Cancel a job. |
-| `jobq_queues` / `jobq_jobs` | The queue across all hosts. |
-| `jobq_submit` | Raw commands: the escape hatch. |
-| `jobq_logs` | Log excerpts by offset. |
+| `fleetq_check` | Check a repository at a commit by intent: a configured check name, `tests:<file,file>`, `tests:touched`, or `run:<command>` (any command in the checked-out worktree). Returns a handle with position and ETA at once. The same tree and check returns the cached result, or joins the running job. |
+| `fleetq_wait` / `fleetq_wait_many` | Bounded long-poll for one job, or any/all of several. |
+| `fleetq_result` | The shaped result (below). |
+| `fleetq_status` | State, host, position, ETA and a summary line. |
+| `fleetq_explain` | Why a job waits or where it would run: each scheduling stage per host, naming the rule behind each decision. |
+| `fleetq_cancel` | Cancel a job. |
+| `fleetq_queues` / `fleetq_jobs` | The queue across all hosts. |
+| `fleetq_submit` | Raw commands: the escape hatch. |
+| `fleetq_logs` | Log excerpts by offset. |
 
 Each MCP connection is one session. Jobs it submitted are cancelled when its heartbeat
 stops (`session_ttl`, default 20 min), unless they were submitted with `keep`.
@@ -137,7 +137,7 @@ Every CLI reply is one JSON line; MCP returns the same object. A result:
 - **Failure keys** are stable across line shifts:
   - tsc: code + file + message;
   - tests: file + test name.
-- **baseline**: on a failure, jobq runs the same check on the merge base with the base
+- **baseline**: on a failure, fleetq runs the same check on the merge base with the base
   branch, at low priority, and cached when already known. It then tags each failure
   `new` or `also_on_base`.
 - **flaky**: failing test files are re-run once, on the same host. A pass on the re-run
@@ -181,19 +181,19 @@ external = { command = ["/usr/local/bin/office-hours"], stage = "filter", timeou
 
 Supporting commands:
 
-- `jobq explain <id>`: each stage's verdict per host.
-- `jobq simulate --rules new.toml`: replays recent jobs under candidate rules and
+- `fleetq explain <id>`: each stage's verdict per host.
+- `fleetq simulate --rules new.toml`: replays recent jobs under candidate rules and
   reports what would change.
 - Validation runs at load. Errors name the rule and the field.
-- `jobq reload` swaps in a new configuration atomically.
+- `fleetq reload` swaps in a new configuration atomically.
 
 ## Hosts
 
-A host without `ssh` is the local machine. For a remote host jobq:
+A host without `ssh` is the local machine. For a remote host fleetq:
 
-1. probes its facts every 5 s over ssh (`jobq __probe`): load, cores, free RAM, disk,
+1. probes its facts every 5 s over ssh (`fleetq __probe`): load, cores, free RAM, disk,
    cgroup v2 `memory.high - memory.current`;
-2. runs each job under a local supervisor whose command opens `ssh -T host jobq
+2. runs each job under a local supervisor whose command opens `ssh -T host fleetq
    __supervise`; the remote supervisor enforces the job's limits on that host;
 3. for checks, sends the commit as an incremental git bundle into a bare cache on the
    host, and checks it out into a per-run worktree that is removed afterwards;
@@ -221,10 +221,10 @@ to reuse connections.
     `memory.events` high events on Linux, the VM pressure level on macOS);
   - OOM attribution from the cgroup's `oom_kill`.
 - **One retry** at low priority, carrying the task outline. It prefers a host other
-  than the one that killed it. Every kill goes to `failures.jsonl` (`jobq failures`).
+  than the one that killed it. Every kill goes to `failures.jsonl` (`fleetq failures`).
 - **Bounded queue** (`max_pending`) and per-host slots.
 
-jobq coordinates cooperating agents under one account. It is not a boundary against
+fleetq coordinates cooperating agents under one account. It is not a boundary against
 untrusted code.
 
 ## Configuration reference

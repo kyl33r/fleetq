@@ -90,10 +90,10 @@ fn authorize(scopes: &Scopes, body: &[u8]) -> std::result::Result<(), String> {
         }
         let tool = m["params"]["name"].as_str().unwrap_or("");
         let (needed, allowed) = match tool {
-            "jobq_submit" | "jobq_check" => ("submit", scopes.submit),
-            "jobq_cancel" => ("cancel", scopes.cancel),
-            "jobq_status" | "jobq_jobs" | "jobq_queues" | "jobq_logs" | "jobq_wait"
-            | "jobq_wait_many" | "jobq_result" | "jobq_explain" => ("read", scopes.read),
+            "fleetq_submit" | "fleetq_check" => ("submit", scopes.submit),
+            "fleetq_cancel" => ("cancel", scopes.cancel),
+            "fleetq_status" | "fleetq_jobs" | "fleetq_queues" | "fleetq_logs" | "fleetq_wait"
+            | "fleetq_wait_many" | "fleetq_result" | "fleetq_explain" => ("read", scopes.read),
             // Deny by default: a new tool must be classified before tokens can call it.
             _ => return Err(format!("tool {tool} is not available over HTTP")),
         };
@@ -244,7 +244,7 @@ async fn authenticate(State(gate): State<Arc<Gate>>, request: Request, next: Nex
     } else {
         (
             StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Bearer realm=\"jobq\"")],
+            [(header::WWW_AUTHENTICATE, "Bearer realm=\"fleetq\"")],
             "Unauthorized\n",
         )
             .into_response()
@@ -292,7 +292,7 @@ pub fn run(socket: PathBuf, umask: u32, options: Options) -> Result<()> {
         let app = Router::new().route_service("/mcp", service)
             .layer(middleware::from_fn_with_state(gate, authenticate));
         let listener = tokio::net::TcpListener::bind(options.listen).await?;
-        eprintln!("jobq MCP HTTP listening on http://{}/mcp (bearer token required)", listener.local_addr()?);
+        eprintln!("fleetq MCP HTTP listening on http://{}/mcp (bearer token required)", listener.local_addr()?);
         if !options.listen.ip().is_loopback() {
             eprintln!("warning: this listener uses plaintext HTTP; protect network traffic with a trusted encrypted transport");
         }
@@ -356,15 +356,15 @@ mod tests {
             .unwrap()
         };
         let (r, p) = (scopes(&reader), scopes(&pusher));
-        assert!(authorize(&r, &call("jobq_status", serde_json::json!([]))).is_ok());
-        assert!(authorize(&r, &call("jobq_submit", serde_json::json!([]))).is_err());
-        assert!(authorize(&r, &call("jobq_cancel", serde_json::json!([]))).is_err());
-        assert!(authorize(&r, &call("jobq_check", serde_json::json!([]))).is_err());
-        assert!(authorize(&p, &call("jobq_check", serde_json::json!(["billed"]))).is_err());
-        assert!(authorize(&p, &call("jobq_check", serde_json::json!(["push"]))).is_ok());
-        assert!(authorize(&p, &call("jobq_future_tool", serde_json::json!([]))).is_err());
-        assert!(authorize(&p, &call("jobq_submit", serde_json::json!(["push"]))).is_ok());
-        assert!(authorize(&p, &call("jobq_submit", serde_json::json!(["billed"]))).is_err());
+        assert!(authorize(&r, &call("fleetq_status", serde_json::json!([]))).is_ok());
+        assert!(authorize(&r, &call("fleetq_submit", serde_json::json!([]))).is_err());
+        assert!(authorize(&r, &call("fleetq_cancel", serde_json::json!([]))).is_err());
+        assert!(authorize(&r, &call("fleetq_check", serde_json::json!([]))).is_err());
+        assert!(authorize(&p, &call("fleetq_check", serde_json::json!(["billed"]))).is_err());
+        assert!(authorize(&p, &call("fleetq_check", serde_json::json!(["push"]))).is_ok());
+        assert!(authorize(&p, &call("fleetq_future_tool", serde_json::json!([]))).is_err());
+        assert!(authorize(&p, &call("fleetq_submit", serde_json::json!(["push"]))).is_ok());
+        assert!(authorize(&p, &call("fleetq_submit", serde_json::json!(["billed"]))).is_err());
         assert!(authorize(&r, br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).is_ok());
         assert!(Tokens::parse(&format!("{reader} root")).is_err());
     }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run real CLI/MCP blocking wait checks with an exclusive, test-owned daemon.
 
-python3 tests/waits.py target/release/jobq
+python3 tests/waits.py target/release/fleetq
 Never stops an existing daemon; the normal singleton lock remains enforced.
 """
 import os
@@ -16,7 +16,7 @@ if __name__ == "__main__":
     try:
         fixture.configure(runners=3, queues='["1s", "5s", "10s", "60s"]', cap="256MiB")
         fixture.rpc("reload")
-        env = dict(os.environ, JOBQ_TEST_SOCKET=str(fixture.sock))
+        env = dict(os.environ, FLEETQ_TEST_SOCKET=str(fixture.sock))
         scripts = Path(__file__).parent
         subprocess.run([sys.executable, str(scripts / "wait_live.py"), str(BIN),
                         str(fixture.root / "wait-evidence")], env=env, check=True, timeout=120)

@@ -30,10 +30,10 @@ impl Server {
             .join(format!("{}.git", &plan.key[..16]));
         let mut env = self.job_env(std::env::vars().collect());
         for (k, v) in [
-            ("JOBQ_REPO_CACHE", cache.to_string_lossy().into_owned()),
-            ("JOBQ_SOURCE", plan.repo.path.clone()),
-            ("JOBQ_REF", reference),
-            ("JOBQ_COMMIT", plan.repo.commit.clone()),
+            ("FLEETQ_REPO_CACHE", cache.to_string_lossy().into_owned()),
+            ("FLEETQ_SOURCE", plan.repo.path.clone()),
+            ("FLEETQ_REF", reference),
+            ("FLEETQ_COMMIT", plan.repo.commit.clone()),
         ] {
             env.insert(k.into(), v);
         }

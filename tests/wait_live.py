@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Blocking CLI/MCP checks against the existing daemon; never restart/reload it.
 
-python3 tests/wait_live.py /absolute/jobq /absolute/new-evidence-directory
+python3 tests/wait_live.py /absolute/fleetq /absolute/new-evidence-directory
 Creates only small owned jobs. The long-wait control takes at least 35 seconds.
 """
 import json
@@ -20,7 +20,7 @@ from smoke import BIN
 def main():
     root = Path(sys.argv[2]).resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=False)
-    socket_path = os.environ.get("JOBQ_TEST_SOCKET", f"/tmp/jobq-{os.getuid()}/socket")
+    socket_path = os.environ.get("FLEETQ_TEST_SOCKET", f"/tmp/fleetq-{os.getuid()}/socket")
     client = McpClient(socket_path)
     jobs, records, processes = [], [], []
 
@@ -35,7 +35,7 @@ def main():
         return job["id"]
 
     def begin(id):
-        return client.begin("tools/call", dict(name="jobq_wait", arguments=dict(id=id, block=True)))
+        return client.begin("tools/call", dict(name="fleetq_wait", arguments=dict(id=id, block=True)))
 
     def finish(future, state, timeout=15):
         reply = future.result(timeout)
@@ -52,21 +52,21 @@ def main():
 
     try:
         tools = client.request("tools/list")["tools"]
-        schema = next(t["inputSchema"] for t in tools if t["name"] == "jobq_wait")
+        schema = next(t["inputSchema"] for t in tools if t["name"] == "fleetq_wait")
         assert schema["properties"]["block"]["type"] == "boolean"
         assert schema["properties"]["block"]["default"] is False
         assert not {"oneOf", "anyOf", "allOf"} & schema.keys()
         record("wait-schema", schema)
-        assert client.call("jobq_wait", error=True, id="missing", block=True, wait_ms=1)["error"]["code"] == "invalid_input"
-        assert client.call("jobq_wait", error=True, id="missing", block=True)["error"]["code"] == "request_failed"
+        assert client.call("fleetq_wait", error=True, id="missing", block=True, wait_ms=1)["error"]["code"] == "invalid_input"
+        assert client.call("fleetq_wait", error=True, id="missing", block=True)["error"]["code"] == "request_failed"
 
         # One request crosses the previous 30s ceiling; both interfaces block.
         id = submit(["/bin/sleep", "35"], timeout="60s")
         start = time.monotonic()
         _, waiting = begin(id)
         process = cli("wait", id)
-        assert client.call("jobq_wait", id=id, wait_ms=50)["wait_expired"] is True
-        assert client.call("jobq_status", id=id)["state"] in {"queued", "starting", "running"}
+        assert client.call("fleetq_wait", id=id, wait_ms=50)["wait_expired"] is True
+        assert client.call("fleetq_status", id=id)["state"] in {"queued", "starting", "running"}
         time.sleep(31)
         assert not waiting.done() and process.poll() is None
         finish(waiting, "succeeded", timeout=60)
@@ -77,8 +77,8 @@ def main():
         # Same adapter handles status/cancel while a blocking request is pending.
         id = submit(["/bin/sleep", "5"])
         _, waiting = begin(id)
-        assert client.call("jobq_status", id=id)["state"] in {"queued", "starting", "running"}
-        client.call("jobq_cancel", id=id)
+        assert client.call("fleetq_status", id=id)["state"] in {"queued", "starting", "running"}
+        client.call("fleetq_cancel", id=id)
         finish(waiting, "cancelled")
 
         # Cancelling only the MCP wait leaves the underlying job alive.
@@ -94,13 +94,13 @@ def main():
         except TimeoutError:
             reply = {"cancelled_request_response": "omitted"}
         record("wait-request-cancelled", reply)
-        assert client.call("jobq_status", id=id)["state"] in {"queued", "starting", "running"}
+        assert client.call("fleetq_status", id=id)["state"] in {"queued", "starting", "running"}
         finish(begin(id)[1], "succeeded")
 
         # Disconnect a waiting adapter; another adapter can finish waiting.
         id = submit(["/bin/sleep", "2"])
         other = McpClient(socket_path)
-        other.begin("tools/call", dict(name="jobq_wait", arguments=dict(id=id, block=True)))
+        other.begin("tools/call", dict(name="fleetq_wait", arguments=dict(id=id, block=True)))
         other.close(kill=True)
         finish(begin(id)[1], "succeeded")
 
@@ -136,9 +136,9 @@ def main():
                 p.communicate(timeout=5)
         # Only this test's jobs can be cleaned up, never other users' work.
         for id in jobs:
-            status = client.call("jobq_status", id=id)
+            status = client.call("fleetq_status", id=id)
             if status["state"] in {"queued", "starting", "running", "cancelling"}:
-                client.call("jobq_cancel", id=id)
+                client.call("fleetq_cancel", id=id)
                 finish(begin(id)[1], "cancelled")
         client.close()
 

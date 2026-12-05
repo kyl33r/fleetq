@@ -110,7 +110,7 @@ pub fn atomic_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
     Ok(())
 }
 pub fn runtime_dir() -> PathBuf {
-    PathBuf::from(format!("/tmp/jobq-{}", unsafe { libc::geteuid() }))
+    PathBuf::from(format!("/tmp/fleetq-{}", unsafe { libc::geteuid() }))
 }
 pub fn socket_path() -> PathBuf {
     runtime_dir().join("socket")
@@ -119,7 +119,7 @@ pub fn state_dir() -> PathBuf {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     #[cfg(target_os = "macos")]
     {
-        home.join("Library/Application Support/jobq")
+        home.join("Library/Application Support/fleetq")
     }
     #[cfg(target_os = "linux")]
     {
@@ -127,7 +127,7 @@ pub fn state_dir() -> PathBuf {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .unwrap_or_else(|| home.join(".local/state"))
-            .join("jobq")
+            .join("fleetq")
     }
 }
 pub fn lock(path: &Path) -> Result<File> {
@@ -142,7 +142,7 @@ pub fn lock(path: &Path) -> Result<File> {
     // SAFETY: the descriptor stays alive in the returned File for the entire lock lifetime.
     ensure!(
         unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
-        "another jobq daemon is already running for this account"
+        "another fleetq daemon is already running for this account"
     );
     Ok(file)
 }

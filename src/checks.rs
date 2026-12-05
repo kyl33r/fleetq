@@ -153,7 +153,7 @@ impl What {
 
 /// The temporary ref a check job fetches its commit through.
 pub fn job_ref(id: &str) -> String {
-    format!("refs/jobq/{id}")
+    format!("refs/fleetq/{id}")
 }
 
 /// Facts about the caller's repository at one commit.
@@ -346,16 +346,16 @@ pub fn plan(repo: RepoAt, cfg: &RepoConfig, what: &What) -> Result<Plan> {
     })
 }
 
-/// The job command. Expects `JOBQ_REPO_CACHE` (a bare repository on the running host),
-/// `JOBQ_COMMIT`, and optionally `JOBQ_SOURCE` + `JOBQ_REF` to fetch the commit from.
+/// The job command. Expects `FLEETQ_REPO_CACHE` (a bare repository on the running host),
+/// `FLEETQ_COMMIT`, and optionally `FLEETQ_SOURCE` + `FLEETQ_REF` to fetch the commit from.
 pub fn checkout_script(setup: &[String], command: &str) -> String {
     let mut s = String::from(
         r#"set -eu
-cache="$JOBQ_REPO_CACHE"
+cache="$FLEETQ_REPO_CACHE"
 [ -d "$cache" ] || git init -q --bare "$cache"
-if [ -n "${JOBQ_SOURCE:-}" ]; then git -C "$cache" fetch -q "$JOBQ_SOURCE" "+$JOBQ_REF:$JOBQ_REF"; fi
+if [ -n "${FLEETQ_SOURCE:-}" ]; then git -C "$cache" fetch -q "$FLEETQ_SOURCE" "+$FLEETQ_REF:$FLEETQ_REF"; fi
 wt="$PWD/wt"
-git -C "$cache" worktree add -q --detach "$wt" "$JOBQ_COMMIT"
+git -C "$cache" worktree add -q --detach "$wt" "$FLEETQ_COMMIT"
 trap 'cd /; git -C "$cache" worktree remove --force "$wt" >/dev/null 2>&1 || rm -rf "$wt"' EXIT
 cd "$wt"
 "#,

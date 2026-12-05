@@ -3,7 +3,7 @@
 remote command locally in a separate home directory. Covers remote execution and log
 return, the remote probe, rule pins and refusal at admit, spill to a second host,
 remote watchdog states with retry, and explain.
-Run: python3 tests/hosts.py [target/release/jobq]"""
+Run: python3 tests/hosts.py [target/release/fleetq]"""
 import os, stat, sys, tempfile, uuid
 from pathlib import Path
 

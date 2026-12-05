@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Submit-schema regression against an existing daemon; never restarts it.
 
-Usage: python3 tests/mcp_submit_live.py /absolute/jobq /absolute/new-evidence-dir
+Usage: python3 tests/mcp_submit_live.py /absolute/fleetq /absolute/new-evidence-dir
 Only submits short, non-emergency printf commands with 64MiB reservations.
 """
 import json
@@ -16,7 +16,7 @@ from mcp import McpClient, TOOLS
 def main():
     root = Path(sys.argv[2]).resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=False)
-    socket = Path(f"/tmp/jobq-{os.getuid()}/socket")
+    socket = Path(f"/tmp/fleetq-{os.getuid()}/socket")
     evidence = []
     client = McpClient(socket)
 
@@ -30,7 +30,7 @@ def main():
         tools = client.request("tools/list")["tools"]
         (root / "tools.json").write_text(json.dumps(tools, indent=2))
         assert {t["name"] for t in tools} == TOOLS
-        schema = next(t["inputSchema"] for t in tools if t["name"] == "jobq_submit")
+        schema = next(t["inputSchema"] for t in tools if t["name"] == "fleetq_submit")
         assert schema["type"] == "object" and schema["additionalProperties"] is False
         assert set(schema["required"]) == {"cwd", "submission_token"}
         assert not {"oneOf", "anyOf", "allOf"} & schema.keys()
@@ -48,7 +48,7 @@ def main():
             token = str(uuid.uuid4())
             args = dict(cwd=str(root), submission_token=token)
             args.update(invalid)
-            result = call("jobq_submit", error=True, **args)
+            result = call("fleetq_submit", error=True, **args)
             assert result["error"]["code"] == "invalid_input", result
             assert result["error"]["submission_token"] == token
             assert not result["error"]["outcome_unknown"]
@@ -57,7 +57,7 @@ def main():
             {"argv": ["/usr/bin/true"], "cwd": str(root)},
             {"argv": ["/usr/bin/true"], "cwd": str(root), "submission_token": "unknown", "unknown": True},
         ]:
-            _, future = client.begin("tools/call", dict(name="jobq_submit", arguments=args))
+            _, future = client.begin("tools/call", dict(name="fleetq_submit", arguments=args))
             reply = future.result(12)
             assert "error" in reply or reply["result"].get("isError"), reply
             evidence.append(dict(invalid_arguments=args, reply=reply))
@@ -65,20 +65,20 @@ def main():
         expected = "arg with spaces;$HOME"
         for command, output in [
             ({"argv": ["/usr/bin/printf", "%s", expected]}, expected),
-            ({"shell": 'printf "%s|%s" "$PWD" "$JOBQ_SCHEMA_PROBE"',
+            ({"shell": 'printf "%s|%s" "$PWD" "$FLEETQ_SCHEMA_PROBE"',
               "shell_executable": "/bin/sh"}, f"{root}|explicit value"),
         ]:
             args = dict(cwd=str(root), submission_token=str(uuid.uuid4()),
                         timeout="3s", max_memory="64MiB", emergency=False,
-                        env={"JOBQ_SCHEMA_PROBE": "explicit value"}, **command)
-            job = call("jobq_submit", **args)
+                        env={"FLEETQ_SCHEMA_PROBE": "explicit value"}, **command)
+            job = call("fleetq_submit", **args)
             assert job["requested_timeout_ms"] == 3000
             assert job["max_memory_bytes"] == 64 << 20 and not job["emergency"]
-            duplicate = call("jobq_submit", **args)
+            duplicate = call("fleetq_submit", **args)
             assert duplicate["id"] == job["id"]
-            result = call("jobq_wait", id=job["id"], wait_ms=30000)
+            result = call("fleetq_wait", id=job["id"], wait_ms=30000)
             assert result["state"] == "succeeded", result
-            logs = call("jobq_logs", id=job["id"], stream="stdout", max_bytes=4096)
+            logs = call("fleetq_logs", id=job["id"], stream="stdout", max_bytes=4096)
             assert logs["text"] == output, logs
         print(f"PASS: schema, invalid inputs, argv/shell, context, limits and dedup; evidence: {root}")
     finally:

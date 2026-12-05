@@ -2,7 +2,7 @@
 """Linux power-profile regression using a private D-Bus and fake power daemon.
 
 Requires dbus-daemon and system Python with PyGObject. Never changes host power.
-/usr/bin/python3 tests/power.py target/release/jobq
+/usr/bin/python3 tests/power.py target/release/fleetq
 """
 import json
 import os
@@ -14,7 +14,7 @@ from gi.repository import Gio, GLib
 
 NAME = 'org.freedesktop.UPower.PowerProfiles'
 PATH = '/org/freedesktop/UPower/PowerProfiles'
-ADMIN = 'org.jobq.TestPower'
+ADMIN = 'org.fleetq.TestPower'
 PROPS = 'org.freedesktop.DBus.Properties'
 XML = f'''<node><interface name="{NAME}">
 <method name="HoldProfile"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="u" direction="out"/></method>

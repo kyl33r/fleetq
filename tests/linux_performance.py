@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exclusive Linux CPU throughput control. No daemon restart or privilege changes.
 
-python3 tests/linux_performance.py target/release/jobq [--workers N] [--rounds 3]
+python3 tests/linux_performance.py target/release/fleetq [--workers N] [--rounds 3]
 Runs fixed native work directly before/after each queued batch. Reports total
 throughput (including durable admission and cleanup), not a CPU microbenchmark.
 """

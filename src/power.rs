@@ -150,7 +150,7 @@ mod linux {
                 .method_call(
                     interface,
                     "HoldProfile",
-                    ("performance", "Running queued jobs", "org.jobq.Jobq"),
+                    ("performance", "Running queued jobs", "org.fleetq.Fleetq"),
                 )
                 .context(
                     "HoldProfile denied or unavailable; authorize the hold-profile Polkit action",

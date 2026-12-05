@@ -44,24 +44,24 @@ jobs:
         run: cargo +stable build --release --locked
       - name: Native integration tests
         run: |
-          python3 tests/smoke.py target/release/jobq
-          python3 tests/mcp.py target/release/jobq
-          python3 tests/http_mcp.py target/release/jobq
-          python3 tests/process_tree.py target/release/jobq
-          python3 tests/maintenance.py target/release/jobq
+          python3 tests/smoke.py target/release/fleetq
+          python3 tests/mcp.py target/release/fleetq
+          python3 tests/http_mcp.py target/release/fleetq
+          python3 tests/process_tree.py target/release/fleetq
+          python3 tests/maintenance.py target/release/fleetq
           python3 tests/legacy_gate.py
-          python3 tests/wait_many.py target/release/jobq
-          python3 tests/waits.py target/release/jobq
-          python3 tests/hosts.py target/release/jobq
-          python3 tests/checks.py target/release/jobq
+          python3 tests/wait_many.py target/release/fleetq
+          python3 tests/waits.py target/release/fleetq
+          python3 tests/hosts.py target/release/fleetq
+          python3 tests/checks.py target/release/fleetq
       - name: Linux-specific integration tests
         if: runner.os == 'Linux'
         run: |
-          python3 tests/linux.py target/release/jobq
-          python3 tests/linux_performance.py target/release/jobq --workers 2 --rounds 1 --cpu-seconds 1
+          python3 tests/linux.py target/release/fleetq
+          python3 tests/linux_performance.py target/release/fleetq --workers 2 --rounds 1 --cpu-seconds 1
       - name: Linux temporary power-profile integration
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y dbus-daemon python3-gi
-          /usr/bin/python3 tests/power.py target/release/jobq
+          /usr/bin/python3 tests/power.py target/release/fleetq

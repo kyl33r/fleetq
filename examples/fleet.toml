@@ -10,8 +10,8 @@ env_allow = ["NODE_OPTIONS"]
 [[hosts]]
 name = "mac"
 ssh = "me@build-mac"
-ssh_options = ["-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/jobq-%C", "-o", "ControlPersist=10m"]
-bin = "~/.local/bin/jobq"
+ssh_options = ["-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/fleetq-%C", "-o", "ControlPersist=10m"]
+bin = "~/.local/bin/fleetq"
 tags = ["macos", "push", "credentials"]
 runners = 3
 heavy_runners = 1
@@ -20,8 +20,8 @@ min_free_disk = "15GiB"
 [[hosts]]
 name = "linux"
 ssh = "me@build-box"
-ssh_options = ["-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/jobq-%C", "-o", "ControlPersist=10m"]
-bin = "~/.local/bin/jobq"
+ssh_options = ["-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/fleetq-%C", "-o", "ControlPersist=10m"]
+bin = "~/.local/bin/fleetq"
 runners = 3
 heavy_runners = 1
 max_load = 32

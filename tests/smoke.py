@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Real Unix subprocess/API tests. Uses temporary state; never touches production jobs.
-Requires no existing jobq daemon for this account (the singleton is intentional).
-Run: python3 tests/smoke.py [target/release/jobq]
+Requires no existing fleetq daemon for this account (the singleton is intentional).
+Run: python3 tests/smoke.py [target/release/fleetq]
 """
 import base64
 import concurrent.futures
@@ -17,7 +17,7 @@ import tempfile
 import time
 import uuid
 
-BIN = Path(sys.argv[1] if len(sys.argv) > 1 else "target/release/jobq").resolve()
+BIN = Path(sys.argv[1] if len(sys.argv) > 1 else "target/release/fleetq").resolve()
 ACTIVE = {"queued", "starting", "running", "cancelling"}
 
 
@@ -45,11 +45,11 @@ memory_cap = "{cap}"
 aging_after = "{aging}"
 monitor_interval = "20ms"
 log_cap = "1KiB"
-env_allow = ["JOBQ_*"]
+env_allow = ["FLEETQ_*"]
 max_attempts = {attempts}
 {extra}
 [env]
-JOBQ_TEST_OVERRIDE = "server"
+FLEETQ_TEST_OVERRIDE = "server"
 ''')
 
     def start(self):
@@ -109,10 +109,10 @@ JOBQ_TEST_OVERRIDE = "server"
 
 def test(f):
     # Real client, direct argv boundaries, exported env, cwd, and override precedence.
-    # Only allowlisted names (env_allow = JOBQ_*) cross from the caller into the job.
-    env = dict(os.environ, JOBQ_TEST_OVERRIDE="client", JOBQ_CLIENT_ONLY="captured", UNLISTED_VAR="must-not-pass")
-    code = "import os,sys,json; print(json.dumps([os.getcwd(),os.environ['JOBQ_TEST_OVERRIDE'],os.environ['JOBQ_CLIENT_ONLY'],sys.argv[1],os.environ.get('UNLISTED_VAR')]))"
-    cmd = [str(BIN), "--socket", str(f.sock), "--json", "submit", "--env", "JOBQ_TEST_OVERRIDE=explicit", "--", sys.executable, "-c", code, "arg with spaces;$HOME"]
+    # Only allowlisted names (env_allow = FLEETQ_*) cross from the caller into the job.
+    env = dict(os.environ, FLEETQ_TEST_OVERRIDE="client", FLEETQ_CLIENT_ONLY="captured", UNLISTED_VAR="must-not-pass")
+    code = "import os,sys,json; print(json.dumps([os.getcwd(),os.environ['FLEETQ_TEST_OVERRIDE'],os.environ['FLEETQ_CLIENT_ONLY'],sys.argv[1],os.environ.get('UNLISTED_VAR')]))"
+    cmd = [str(BIN), "--socket", str(f.sock), "--json", "submit", "--env", "FLEETQ_TEST_OVERRIDE=explicit", "--", sys.executable, "-c", code, "arg with spaces;$HOME"]
     cli = subprocess.run(cmd, cwd=f.root, env=env, check=True, capture_output=True)
     j = json.loads(cli.stdout)
     assert j["requested_timeout_ms"] == 10000
@@ -176,7 +176,7 @@ def test(f):
     assert 140 <= result["outcome"]["elapsed_ms"] < 1000
     failed = f.submit(["/bin/sh", "-c", "exit 7"])
     assert f.wait(failed)["outcome"]["exit_code"] == 7
-    spawned = f.submit(["/definitely/missing/jobq-executable"])
+    spawned = f.submit(["/definitely/missing/fleetq-executable"])
     assert f.wait(spawned)["state"] == "spawn_failed"
 
     # Sustained aggregate memory, including children, exceeds one job's footprint cap.

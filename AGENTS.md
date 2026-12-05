@@ -1,6 +1,6 @@
-# jobq contributor guide
+# fleetq contributor guide
 
-jobq is a general-purpose macOS and Linux job scheduler for cooperating AI agents.
+fleetq is a general-purpose macOS and Linux job scheduler for cooperating AI agents.
 Keep examples and fixtures self-contained. Do not add personal paths, internal
 project names, real job records, exported environments, or private test output.
 Use synthetic subprocesses for integration tests.

@@ -334,7 +334,7 @@ pub fn run(
     let mut next_prune = Instant::now();
     let mut stopping = false;
     eprintln!(
-        "jobq ready: {} ({} runners, {} bytes budget)",
+        "fleetq ready: {} ({} runners, {} bytes budget)",
         socket.display(),
         s.cfg.runners,
         s.cfg.memory_cap_bytes

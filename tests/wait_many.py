@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Set-wait regressions without stopping the daemon.
-Run: python3 tests/wait_many.py /absolute/jobq [--live]
+Run: python3 tests/wait_many.py /absolute/fleetq [--live]
 Default: private protocol fixtures. --live also submits small owned jobs to the
 existing daemon, with explicit limits, and tests CLI/MCP interoperability.
 Add --long with --live to verify a >30s blocking set wait and CLI interruption.
@@ -80,32 +80,32 @@ def mock_tests():
     f = Fixture(respond); c=f.client
     try:
         tools=c.request("tools/list")["tools"]
-        t=next(t for t in tools if t["name"]=="jobq_wait_many")
+        t=next(t for t in tools if t["name"]=="fleetq_wait_many")
         assert t["inputSchema"]["type"]=="object"
         assert not any(k in t["inputSchema"] for k in ["oneOf","anyOf","allOf"])
         for ids in [[],["x","x"],[""],[" "],["x"*257],[str(i) for i in range(101)]]:
-            assert c.call("jobq_wait_many",error=True,ids=ids,mode="all",block=True)["error"]["code"]=="invalid_input"
+            assert c.call("fleetq_wait_many",error=True,ids=ids,mode="all",block=True)["error"]["code"]=="invalid_input"
         for fields in [dict(block=True,wait_ms=1),dict(wait_ms=0),dict(wait_ms=30001)]:
-            assert c.call("jobq_wait_many",error=True,ids=["held"],mode="all",**fields)["error"]["code"]=="invalid_input"
-        v=c.call("jobq_wait_many",ids=["held","bad","done","cleanup"],mode="any",block=True)
+            assert c.call("fleetq_wait_many",error=True,ids=["held"],mode="all",**fields)["error"]["code"]=="invalid_input"
+        v=c.call("fleetq_wait_many",ids=["held","bad","done","cleanup"],mode="any",block=True)
         assert v["condition_met"] and not v["wait_expired"]
         assert v["completed_ids"]==["bad","done"] and v["pending_ids"]==["held","cleanup"]
         assert [j["id"] for j in v["jobs"]]==["held","bad","done","cleanup"]
-        assert c.call("jobq_wait_many",error=True,ids=["done","missing"],mode="any",block=True)["error"]["code"]=="not_found"
+        assert c.call("fleetq_wait_many",error=True,ids=["done","missing"],mode="any",block=True)["error"]["code"]=="not_found"
         start=time.monotonic()
-        v=c.call("jobq_wait_many",ids=["held","cleanup"],mode="all",wait_ms=100)
+        v=c.call("fleetq_wait_many",ids=["held","cleanup"],mode="all",wait_ms=100)
         assert v["wait_expired"] and time.monotonic()-start<1
         assert v["pending_ids"]==["held","cleanup"]
         # any + previously completed IDs returns immediately; pending IDs avoid repeats.
-        v=c.call("jobq_wait_many",ids=["done"],mode="any",block=True)
+        v=c.call("fleetq_wait_many",ids=["done"],mode="any",block=True)
         assert v["completed_ids"]==["done"]
         states.update({state:state for state in ["succeeded","failed","cancelled","timed_out","memory_exceeded","spawn_failed","monitoring_failed","interrupted"]})
         ids=list(states)[4:]
-        assert c.call("jobq_wait_many",ids=ids,mode="all",block=True)["completed_ids"]==ids
+        assert c.call("fleetq_wait_many",ids=ids,mode="all",block=True)["completed_ids"]==ids
         hundred = ["batch-"+str(i) for i in range(100)]
         states.update({id:"succeeded" for id in hundred})
-        assert c.call("jobq_wait_many",ids=hundred,mode="all",block=True)["completed_ids"]==hundred
-        _,future=c.begin("tools/call",dict(name="jobq_wait_many",arguments=dict(ids=["held","cleanup"],mode="any",block=True)))
+        assert c.call("fleetq_wait_many",ids=hundred,mode="all",block=True)["completed_ids"]==hundred
+        _,future=c.begin("tools/call",dict(name="fleetq_wait_many",arguments=dict(ids=["held","cleanup"],mode="any",block=True)))
         time.sleep(.1)
         assert not future.done()
         states["held"]="succeeded"
@@ -113,22 +113,22 @@ def mock_tests():
         assert next_done["completed_ids"]==["held"] and next_done["pending_ids"]==["cleanup"]
         states["held"]="queued"
         states["weird"]="unknown_state"
-        assert c.call("jobq_wait_many",error=True,ids=["weird"],mode="all",block=True)["error"]["code"]=="invalid_response"
+        assert c.call("fleetq_wait_many",error=True,ids=["weird"],mode="all",block=True)["error"]["code"]=="invalid_response"
         # Cached terminal observations survive record pruning during a long wait.
         calls.clear()
-        _,future=c.begin("tools/call",dict(name="jobq_wait_many",arguments=dict(ids=["done","held"],mode="all",block=True)))
+        _,future=c.begin("tools/call",dict(name="fleetq_wait_many",arguments=dict(ids=["done","held"],mode="all",block=True)))
         time.sleep(.3)
-        assert not c.call("jobq_queues")["maintenance"]["dispatch_open"]
+        assert not c.call("fleetq_queues")["maintenance"]["dispatch_open"]
         states["held"]="succeeded"
         assert c.decode(future.result(3)["result"])["condition_met"]
         assert calls["done"]==1,calls
         states["held"]="queued"
-        id,future=c.begin("tools/call",dict(name="jobq_wait_many",arguments=dict(ids=["held"],mode="all",block=True)))
+        id,future=c.begin("tools/call",dict(name="fleetq_wait_many",arguments=dict(ids=["held"],mode="all",block=True)))
         time.sleep(.05)
         c.notify("notifications/cancelled",dict(requestId=id,reason="test"))
         try: future.result(.5)
         except TimeoutError: pass  # MCP may suppress responses to cancelled requests.
-        assert c.call("jobq_status",id="held")["state"]=="queued"
+        assert c.call("fleetq_status",id="held")["state"]=="queued"
         assert cli(f.path,"--any","done","held").returncode==0
         assert cli(f.path,"--all","done","bad").returncode==1
         bounded=cli(f.path,"--all","--wait-ms","100","held")
@@ -151,7 +151,7 @@ def mock_tests():
         f=Fixture(stalled)
         try:
             start=time.monotonic()
-            v=f.client.call("jobq_wait_many",error=initial_block,ids=["x","y"],mode="all",wait_ms=350)
+            v=f.client.call("fleetq_wait_many",error=initial_block,ids=["x","y"],mode="all",wait_ms=350)
             assert time.monotonic()-start<.65
             if initial_block:assert v["error"]["code"]=="daemon_timeout"
             else:assert v["wait_expired"] and v["pending_ids"]==["x","y"]
@@ -161,34 +161,34 @@ def mock_tests():
 
 def live_tests():
     # Never drain, restart or cancel any job outside this test's owned IDs.
-    socket_path=os.environ.get('JOBQ_TEST_SOCKET','/tmp/jobq-'+str(os.getuid())+'/socket')
+    socket_path=os.environ.get('FLEETQ_TEST_SOCKET','/tmp/fleetq-'+str(os.getuid())+'/socket')
     c=McpClient(socket_path);owned=[]
     try:
-        q=c.call('jobq_queues')
+        q=c.call('fleetq_queues')
         assert q.get('maintenance',{}).get('admission_open',True),'maintenance: do not bypass'
         for argv in [['/bin/sleep','.2'],['/bin/sleep','2'],['/bin/sh','-c','exit 7']]:
             j=c.submit('/tmp',argv,timeout='5s',max_memory='32MiB',submission_token='wait-many-live-'+str(uuid.uuid4()));owned.append(j['id'])
-        v=c.decode(c.request('tools/call',dict(name='jobq_wait_many',arguments=dict(ids=owned,mode='any',block=True)),timeout=60))
+        v=c.decode(c.request('tools/call',dict(name='fleetq_wait_many',arguments=dict(ids=owned,mode='any',block=True)),timeout=60))
         assert v['completed_ids'] and v['condition_met']
-        v=c.decode(c.request('tools/call',dict(name='jobq_wait_many',arguments=dict(ids=owned,mode='all',block=True)),timeout=60))
+        v=c.decode(c.request('tools/call',dict(name='fleetq_wait_many',arguments=dict(ids=owned,mode='all',block=True)),timeout=60))
         assert v['completed_ids']==owned and v['pending_ids']==[]
         assert [j['state'] for j in v['jobs']]==['succeeded','succeeded','failed']
         assert cli(c.process.args[2],'--all',*owned).returncode==1
         # Adapter death drops only the waiter. Reattach through a fresh adapter.
         j=c.submit('/tmp',['/bin/sleep','1'],timeout='5s',max_memory='32MiB');owned.append(j['id'])
-        c.begin('tools/call',dict(name='jobq_wait_many',arguments=dict(ids=[j['id']],mode='all',block=True)))
+        c.begin('tools/call',dict(name='fleetq_wait_many',arguments=dict(ids=[j['id']],mode='all',block=True)))
         c.close(kill=True);c=McpClient(socket_path)
-        v=c.decode(c.request('tools/call',dict(name='jobq_wait_many',arguments=dict(ids=[j['id']],mode='all',block=True)),timeout=60))
+        v=c.decode(c.request('tools/call',dict(name='fleetq_wait_many',arguments=dict(ids=[j['id']],mode='all',block=True)),timeout=60))
         assert v['jobs'][0]['state']=='succeeded' and not v['jobs'][0]['cancellation_requested']
         if '--long' in sys.argv:
             j=c.submit('/tmp',['/bin/sleep','35'],timeout='60s',max_memory='32MiB');owned.append(j['id'])
-            _,future=c.begin('tools/call',dict(name='jobq_wait_many',arguments=dict(ids=[j['id']],mode='all',block=True)))
+            _,future=c.begin('tools/call',dict(name='fleetq_wait_many',arguments=dict(ids=[j['id']],mode='all',block=True)))
             process=subprocess.Popen([str(BIN),'--socket',socket_path,'--json','wait','--all',j['id']],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
             try:
                 time.sleep(31)
                 assert not future.done() and process.poll() is None
                 process.send_signal(signal.SIGINT);process.communicate(timeout=3)
-                assert c.call('jobq_status',id=j['id'])['state'] in ['queued','starting','running']
+                assert c.call('fleetq_status',id=j['id'])['state'] in ['queued','starting','running']
                 value=c.decode(future.result(60)['result'])
                 assert value['condition_met'] and value['jobs'][0]['state']=='succeeded'
             finally:
@@ -197,10 +197,10 @@ def live_tests():
     finally:
         for id in owned:
             try:
-                state=c.call('jobq_status',id=id)['state']
+                state=c.call('fleetq_status',id=id)['state']
                 if state in ['queued','starting','running','cancelling']:
-                    c.call('jobq_cancel',id=id)
-                    c.request('tools/call',dict(name='jobq_wait',arguments=dict(id=id,block=True)),timeout=60)
+                    c.call('fleetq_cancel',id=id)
+                    c.request('tools/call',dict(name='fleetq_wait',arguments=dict(id=id,block=True)),timeout=60)
             except Exception:pass
         c.close()
 

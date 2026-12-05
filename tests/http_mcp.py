@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Authenticated MCP HTTP integration. Exclusive test-owned daemon, no host exposure.
-python3 tests/http_mcp.py target/release/jobq
+python3 tests/http_mcp.py target/release/fleetq
 """
 import concurrent.futures
 import http.client
@@ -28,7 +28,7 @@ class HttpAdapter:
         self.process = subprocess.Popen([str(BIN), '--socket', str(fixture.sock), 'mcp', '--http',
             '--listen', '127.0.0.1:0', '--token-file', str(self.token_file),
             '--allowed-origin', 'https://trusted.example:443'], stdout=subprocess.PIPE, stderr=self.log,
-            env=dict(os.environ, JOBQ_HTTP_HOST='execution-host'))
+            env=dict(os.environ, FLEETQ_HTTP_HOST='execution-host'))
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             match = re.search(r'http://127\.0\.0\.1:(\d+)/mcp', self.log_path.read_text())
@@ -77,7 +77,7 @@ class HttpAdapter:
 
 def initialize(h):
     result = h.rpc('initialize', dict(protocolVersion='2025-11-25', capabilities={}, clientInfo=dict(name='http-test', version='1')))
-    assert result['serverInfo']['name'] == 'jobq'
+    assert result['serverInfo']['name'] == 'fleetq'
     code, _ = h.request(message=dict(jsonrpc='2.0',method='notifications/initialized'),key=h.key)
     assert code == 202
 
@@ -99,25 +99,25 @@ def test(f, h):
     assert h.request(key=h.key, headers={'Origin':'https://trusted.example'}, message=dict(jsonrpc='2.0',id=1,method='tools/list'))[0] == 200
     assert h.request('GET',key=h.key)[0] == 405
     assert h.request(key=h.key, raw=b'x'*(1024*1024+1))[0] == 413
-    assert h.call('jobq_queues')['active_runners'] == 0
+    assert h.call('fleetq_queues')['active_runners'] == 0
     token = secrets.token_hex(16)
     args = dict(cwd=str(f.root), submission_token=token, timeout='10s', max_memory='64MiB',
-        argv=[sys.executable,'-c','import json,os,sys;print(json.dumps([os.getcwd(),os.environ["JOBQ_HTTP_HOST"],sys.argv[1]]))','arg with spaces;$HOME'])
-    job = h.call('jobq_submit', **args)
-    assert h.call('jobq_submit', **args)['id'] == job['id']
-    assert h.call('jobq_wait', id=job['id'], block=True)['state'] == 'succeeded'
-    assert h.call('jobq_status', id=job['id'])['state'] == 'succeeded'
-    assert json.loads(h.call('jobq_logs', id=job['id'])['text']) == [str(f.root),'execution-host','arg with spaces;$HOME']
-    assert h.call('jobq_jobs', all=True)['jobs']
-    assert h.call('jobq_wait_many', ids=[job['id']], mode='all', block=True)['condition_met']
+        argv=[sys.executable,'-c','import json,os,sys;print(json.dumps([os.getcwd(),os.environ["FLEETQ_HTTP_HOST"],sys.argv[1]]))','arg with spaces;$HOME'])
+    job = h.call('fleetq_submit', **args)
+    assert h.call('fleetq_submit', **args)['id'] == job['id']
+    assert h.call('fleetq_wait', id=job['id'], block=True)['state'] == 'succeeded'
+    assert h.call('fleetq_status', id=job['id'])['state'] == 'succeeded'
+    assert json.loads(h.call('fleetq_logs', id=job['id'])['text']) == [str(f.root),'execution-host','arg with spaces;$HOME']
+    assert h.call('fleetq_jobs', all=True)['jobs']
+    assert h.call('fleetq_wait_many', ids=[job['id']], mode='all', block=True)['condition_met']
     print('PASS: HTTP authentication, discovery, Origin/Host, bounded body, execution context, idempotency and tools', flush=True)
 
     args.update(submission_token=secrets.token_hex(16), argv=['/bin/sleep','5'])
-    job = h.call('jobq_submit', **args)
+    job = h.call('fleetq_submit', **args)
     with concurrent.futures.ThreadPoolExecutor() as pool:
-        waiting = pool.submit(h.call, 'jobq_wait', id=job['id'], block=True)
-        assert h.call('jobq_status',id=job['id'])['state'] in {'queued','starting','running'}
-        h.call('jobq_cancel',id=job['id'])
+        waiting = pool.submit(h.call, 'fleetq_wait', id=job['id'], block=True)
+        assert h.call('fleetq_status',id=job['id'])['state'] in {'queued','starting','running'}
+        h.call('fleetq_cancel',id=job['id'])
         assert waiting.result(10)['state'] == 'cancelled'
     print('PASS: concurrent HTTP blocking wait, status and cancellation', flush=True)
 
@@ -127,7 +127,7 @@ def test(f, h):
     while h.request(key=old)[0] != 401:
         assert time.monotonic()<deadline;time.sleep(.02)
     h.key = new
-    assert h.call('jobq_queues')
+    assert h.call('fleetq_queues')
     h.token_file.write_text('invalid\n');h.process.send_signal(signal.SIGHUP)
     deadline = time.monotonic()+3
     while h.request(key=new)[0] != 401:
@@ -136,15 +136,15 @@ def test(f, h):
     deadline = time.monotonic()+3
     while h.request(key=new)[0] == 401:
         assert time.monotonic()<deadline;time.sleep(.02)
-    assert h.call('jobq_queues')
+    assert h.call('fleetq_queues')
     print('PASS: live token rotation/revocation and fail-closed reload', flush=True)
 
     f.stop()
     assert len(h.rpc('tools/list')['tools']) == 11
-    assert h.call('jobq_queues', error=True)['error']['code'] == 'daemon_unavailable'
+    assert h.call('fleetq_queues', error=True)['error']['code'] == 'daemon_unavailable'
     f.start()
     args.update(submission_token=secrets.token_hex(16), argv=['/bin/sleep','1'])
-    job = h.call('jobq_submit', **args)
+    job = h.call('fleetq_submit', **args)
     h.close()
     assert f.wait(job)['state'] == 'succeeded'
     print('PASS: offline/restarted daemon and adapter shutdown without job loss', flush=True)

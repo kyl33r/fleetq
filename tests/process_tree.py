@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Native detached-session cleanup/recovery regressions. Exclusive daemon use.
-Run: python3 tests/process_tree.py /absolute/jobq
+Run: python3 tests/process_tree.py /absolute/fleetq
 """
 import json
 import os

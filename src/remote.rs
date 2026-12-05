@@ -1,7 +1,7 @@
 //! Running a job on a remote host over plain ssh.
 //!
 //! The daemon runs a remote job under an ordinary local supervisor whose command is
-//! `jobq __remote`. This helper uploads the job's spec, starts `jobq __supervise` on the
+//! `fleetq __remote`. This helper uploads the job's spec, starts `fleetq __supervise` on the
 //! host through `ssh -T` (the remote supervisor enforces the job's timeout, memory cap and
 //! stall watchdog there), relays cancellation, then fetches the remote result and logs.
 //! The logs are replayed on the helper's own stdout/stderr, so the local job directory
@@ -97,18 +97,18 @@ pub fn run(host_json: &str, local_dir: &Path) -> Result<i32> {
         env.insert("LOGNAME".into(), user.into());
     }
     env.extend(host.env.clone());
-    if let Some(source) = env.remove("JOBQ_SOURCE") {
+    if let Some(source) = env.remove("FLEETQ_SOURCE") {
         // A check: send the commit into a bare cache on the host, then fetch from there.
         let reference = env
-            .get("JOBQ_REF")
+            .get("FLEETQ_REF")
             .cloned()
-            .context("check without JOBQ_REF")?;
+            .context("check without FLEETQ_REF")?;
         let commit = env
-            .get("JOBQ_COMMIT")
+            .get("FLEETQ_COMMIT")
             .cloned()
-            .context("check without JOBQ_COMMIT")?;
+            .context("check without FLEETQ_COMMIT")?;
         let cache = env
-            .get("JOBQ_REPO_CACHE")
+            .get("FLEETQ_REPO_CACHE")
             .cloned()
             .context("check without a cache")?;
         let name = Path::new(&cache)
@@ -118,7 +118,7 @@ pub fn run(host_json: &str, local_dir: &Path) -> Result<i32> {
             .into_owned();
         let remote_cache = format!("{}/repos/{name}", host.root);
         let abs_cache = sync_commit(&host, &source, &reference, &commit, &remote_cache)?;
-        env.insert("JOBQ_REPO_CACHE".into(), abs_cache);
+        env.insert("FLEETQ_REPO_CACHE".into(), abs_cache);
     }
     ssh_output(
         &host,
@@ -174,7 +174,7 @@ fn sync_commit(
         )?;
         return Ok(abs);
     }
-    let bundle = tempfile_path("jobq-bundle")?;
+    let bundle = tempfile_path("fleetq-bundle")?;
     let mut args = vec!["bundle", "create", "-q", bundle.as_str(), reference];
     args.extend(have.iter().map(String::as_str));
     git(source, &args)?;
@@ -225,7 +225,7 @@ fn supervise(host: &HostConfig, rdir: &str) -> Result<()> {
         if let Some(status) = child.try_wait()? {
             if !status.success() && cancelled_at.is_none() {
                 eprintln!(
-                    "jobq: remote supervisor on {} exited with {status}",
+                    "fleetq: remote supervisor on {} exited with {status}",
                     host.name
                 );
             }

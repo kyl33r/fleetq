@@ -2,7 +2,7 @@
 //! executor decides what that supervisor runs and whose outcome counts.
 //!
 //! - `Local`: the supervisor runs the job itself.
-//! - `Ssh`: the supervisor runs `jobq __remote`, which starts the job under a supervisor
+//! - `Ssh`: the supervisor runs `fleetq __remote`, which starts the job under a supervisor
 //!   on the host over plain ssh and fetches the outcome the host reported.
 
 use crate::{

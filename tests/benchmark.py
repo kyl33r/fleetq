@@ -14,7 +14,7 @@ from smoke import BIN, Fixture
 from resource_usage import usage, MEMORY_METRIC
 
 
-SAMPLE_SECONDS = float(os.environ.get("JOBQ_BENCHMARK_SECONDS", "3"))
+SAMPLE_SECONDS = float(os.environ.get("FLEETQ_BENCHMARK_SECONDS", "3"))
 assert 1 <= SAMPLE_SECONDS <= 60
 
 

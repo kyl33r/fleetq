@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Short, reproducible native MCP measurements. Requires no other jobq daemon.
-Run: python3 tests/mcp_benchmark.py [target/release/jobq] > mcp-benchmark-results.json
+"""Short, reproducible native MCP measurements. Requires no other fleetq daemon.
+Run: python3 tests/mcp_benchmark.py [target/release/fleetq] > mcp-benchmark-results.json
 """
 import concurrent.futures
 import datetime
@@ -61,7 +61,7 @@ def run(f):
         def read(n, mcp=True):
             start = time.perf_counter()
             if mcp:
-                clients[n % 8].call("jobq_queues")
+                clients[n % 8].call("fleetq_queues")
             else:
                 f.rpc("queues")
             return (time.perf_counter()-start)*1000

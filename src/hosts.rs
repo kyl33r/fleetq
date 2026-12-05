@@ -1,6 +1,6 @@
 //! Execution hosts: where jobs may run, and live facts about each (load, memory, disk,
 //! cgroup headroom). The local machine is a host; remote hosts are reached with plain
-//! `ssh` and need only the `jobq` binary installed (no remote daemon, no inbound ports).
+//! `ssh` and need only the `fleetq` binary installed (no remote daemon, no inbound ports).
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -22,7 +22,7 @@ pub struct HostConfig {
     /// Extra ssh arguments, for example `["-o", "ControlMaster=auto"]`.
     #[serde(default)]
     pub ssh_options: Vec<String>,
-    /// Path of the jobq binary on the remote host.
+    /// Path of the fleetq binary on the remote host.
     #[serde(default = "default_bin")]
     pub bin: String,
     /// Remote working directory for job files, relative to the remote home unless absolute.
@@ -53,10 +53,10 @@ pub struct HostConfig {
     pub env: std::collections::BTreeMap<String, String>,
 }
 fn default_bin() -> String {
-    "jobq".into()
+    "fleetq".into()
 }
 fn default_root() -> String {
-    ".local/state/jobq-remote".into()
+    ".local/state/fleetq-remote".into()
 }
 fn default_runners() -> usize {
     2
@@ -130,7 +130,7 @@ impl HostConfig {
     }
 }
 
-/// Live facts about a host, from `jobq __probe` on that host.
+/// Live facts about a host, from `fleetq __probe` on that host.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Facts {
     pub os: String,
@@ -325,8 +325,8 @@ mod tests {
 
     #[test]
     fn shell_words_are_quoted_for_the_remote_shell() {
-        assert_eq!(shell_word("jobq"), "jobq");
-        assert_eq!(shell_word("~/.local/bin/jobq"), "\"$HOME\"/.local/bin/jobq");
+        assert_eq!(shell_word("fleetq"), "fleetq");
+        assert_eq!(shell_word("~/.local/bin/fleetq"), "\"$HOME\"/.local/bin/fleetq");
         assert_eq!(shell_word("a b"), "'a b'");
         assert_eq!(shell_word("it's"), "'it'\\''s'");
     }
