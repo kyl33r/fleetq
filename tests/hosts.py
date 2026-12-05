@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Multi-host placement over ssh, with an ssh-shaped fake: a `ssh` on PATH that runs the
 remote command locally in a separate home directory. Covers remote execution and log
-return, the remote probe, rule pins and refusal at admit, spill to a second host,
-remote watchdog states with retry, and explain.
+return (streamed while the job runs), the remote probe, rule pins and refusal at admit,
+spill to a second host, remote watchdog states with retry, and explain.
 Run: python3 tests/hosts.py [target/release/fleetq]"""
 import os, stat, sys, tempfile, time, uuid
 from pathlib import Path
@@ -73,6 +73,21 @@ def test(f, remote):
     assert "hello from " + str(remote / "far-host") in out, out
     assert "/jobs/" + job["id"] + "/work" in out, out
     print("PASS: pinned remote execution, remote env and scratch cwd, logs returned", flush=True)
+
+    # A remote job's output streams into the local logs while it runs, and nothing is
+    # duplicated or lost when the helper catches up at the end.
+    live = submit(f, ["/bin/sh", "-c", "echo first line; sleep 4; echo second line"], ["far"])
+    deadline = time.monotonic() + 20
+    while b"first line" not in f.logs(live):
+        assert f.status(live)["state"] in ("queued", "starting", "running"), f.status(live)
+        assert time.monotonic() < deadline, f.status(live)
+        time.sleep(.1)
+    assert f.status(live)["state"] == "running", f.status(live)
+    assert b"second line" not in f.logs(live)
+    result = f.wait(live, timeout=30)
+    assert result["state"] == "succeeded", result
+    assert f.logs(result) == b"first line\nsecond line\n", f.logs(result)
+    print("PASS: remote logs stream while the job runs; full log has each line once", flush=True)
 
     why = f.rpc("explain", id=job["id"])
     verdicts = {h["host"]: h["filter"] for h in why["hosts"]}

@@ -14,10 +14,10 @@ use anyhow::{bail, ensure, Context, Result};
 use std::{
     io::{Read, Write},
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -128,8 +128,10 @@ pub fn run(host_json: &str, local_dir: &Path) -> Result<i32> {
 
     // From here on use the absolute directory: the supervisor starts the job in its own cwd.
     let rdir = abs_dir.to_string();
+    let tails = [Stream::Stdout, Stream::Stderr].map(|s| Tail::start(&host, &rdir, s));
     let outcome = supervise(&host, &rdir);
-    let fetched = fetch(&host, &rdir, local_dir);
+    let offsets = tails.map(|t| t.map_or(0, Tail::stop));
+    let fetched = fetch(&host, &rdir, local_dir, offsets);
     if fetched.is_err() {
         // No result: the remote supervisor may have been lost before its end hooks ran.
         run_end_hooks(&host, &spec);
@@ -262,21 +264,123 @@ fn supervise(host: &HostConfig, rdir: &str) -> Result<()> {
     }
 }
 
-/// Copy the remote result and logs back; replay the logs on our stdout/stderr.
+#[derive(Clone, Copy)]
+enum Stream {
+    Stdout,
+    Stderr,
+}
+impl Stream {
+    fn name(self) -> &'static str {
+        match self {
+            Stream::Stdout => "stdout",
+            Stream::Stderr => "stderr",
+        }
+    }
+    /// Write to our own stream of the same name, flushing so the local supervisor sees it now.
+    fn write(self, bytes: &[u8]) -> std::io::Result<()> {
+        match self {
+            Stream::Stdout => {
+                let mut out = std::io::stdout().lock();
+                out.write_all(bytes)?;
+                out.flush()
+            }
+            Stream::Stderr => {
+                let mut err = std::io::stderr().lock();
+                err.write_all(bytes)?;
+                err.flush()
+            }
+        }
+    }
+}
+
+/// Bytes of one remote log file delivered so far. `stopped` is set under the lock, so once
+/// `Tail::stop` returns no more bytes are written and `delivered` is final.
+#[derive(Default)]
+struct Delivered {
+    delivered: u64,
+    stopped: bool,
+}
+
+/// Follows one remote log file over its own ssh while the remote supervisor runs.
+struct Tail {
+    child: Child,
+    state: Arc<Mutex<Delivered>>,
+}
+impl Tail {
+    /// Follow `rdir/<stream>` from its first byte (waiting for the supervisor to create
+    /// it). The remote follower ends when our side of its stdin closes, so it does not
+    /// outlive the connection even if the file never grows again.
+    fn start(host: &HostConfig, rdir: &str, stream: Stream) -> Option<Tail> {
+        let file = shell_word(&format!("{rdir}/{}", stream.name()));
+        let script = format!(
+            "(while [ ! -e {file} ]; do sleep 0.2; done; exec tail -c +1 -f {file}) 2>/dev/null & t=$!; cat >/dev/null; kill $t 2>/dev/null"
+        );
+        let mut child = ssh(host, &script)
+            .ok()?
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let mut pipe = child.stdout.take()?;
+        let state = Arc::new(Mutex::new(Delivered::default()));
+        let shared = state.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 16384];
+            loop {
+                let n = match pipe.read(&mut buf) {
+                    Ok(0) => return,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return,
+                };
+                let mut d = shared.lock().unwrap();
+                if d.stopped || stream.write(&buf[..n]).is_err() {
+                    return;
+                }
+                d.delivered += n as u64;
+            }
+        });
+        Some(Tail { child, state })
+    }
+
+    /// Stop following and return how many bytes were delivered. Never waits on the remote
+    /// side: closing stdin asks the follower to end, killing ssh drops it regardless.
+    fn stop(mut self) -> u64 {
+        drop(self.child.stdin.take());
+        let delivered = {
+            let mut d = self.state.lock().unwrap();
+            d.stopped = true;
+            d.delivered
+        };
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        delivered
+    }
+}
+
+/// Copy the remote result back, and the part of each log the followers did not deliver
+/// (`offsets`: bytes already written per stream) onto our stdout/stderr.
 /// Returns the exit code to report locally.
-fn fetch(host: &HostConfig, rdir: &str, local_dir: &Path) -> Result<i32> {
-    let read = |name: &str| {
-        ssh_output(
+fn fetch(host: &HostConfig, rdir: &str, local_dir: &Path, offsets: [u64; 2]) -> Result<i32> {
+    for (stream, offset) in [Stream::Stdout, Stream::Stderr].into_iter().zip(offsets) {
+        let rest = ssh_output(
             host,
-            &format!("cat {}/{name} 2>/dev/null || true", shell_word(rdir)),
+            &format!(
+                "tail -c +{} {}/{} 2>/dev/null || true",
+                offset + 1,
+                shell_word(rdir),
+                stream.name()
+            ),
             None,
-        )
-    };
-    let stdout = read("stdout")?;
-    let stderr = read("stderr")?;
-    std::io::stdout().write_all(&stdout)?;
-    std::io::stderr().write_all(&stderr)?;
-    let result = read("result.json")?;
+        )?;
+        stream.write(&rest)?;
+    }
+    let result = ssh_output(
+        host,
+        &format!("cat {}/result.json 2>/dev/null || true", shell_word(rdir)),
+        None,
+    )?;
     if result.is_empty() {
         bail!("no result from {} (connection lost?)", host.name);
     }
