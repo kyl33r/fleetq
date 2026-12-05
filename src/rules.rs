@@ -21,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct WhenConfig {
     /// Matches when any label matches.
