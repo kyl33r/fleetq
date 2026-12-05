@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.1.2 (unreleased)
+## v0.1.2 (2026-12-05)
 
 - Remote jobs' output streams live: `fleetq logs --follow` shows it while the job runs,
   not only after it ends.
