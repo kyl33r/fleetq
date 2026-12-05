@@ -1,8 +1,15 @@
 # Changelog
 
-## v0.1.0 (unreleased)
+## v0.1.0 (2026-12-05)
 
-First release of the fork: an agent-first offloader across several hosts.
+First release of fleetq, a fork of chrihop/jobq: an agent-first work queue across
+several hosts.
+
+- Install: `npx fleetq setup` (binary, login daemon via launchd or systemd, MCP for
+  Claude Code and Codex), `--agents <repo>` for the AGENTS.md convention, and
+  `npx skills add kyl33r/fleetq` for the agent skill.
+- `check --fresh`, and per-call `--heavy/--light`, `--timeout`, `--mem`; `memory_heavy` in
+  check configs.
 
 - Composition-first core: the server is split by concern (handlers, placement,
   lifecycle, checks, recovery). The job store sits behind a `JobStore` trait, execution
