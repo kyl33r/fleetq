@@ -104,6 +104,18 @@ enum Commands {
         /// Run again even if this commit's result is cached (an in-flight run is still joined).
         #[arg(long)]
         fresh: bool,
+        /// Run as heavy (heavy budget, heavy slots) regardless of the check's class.
+        #[arg(long, conflicts_with = "light")]
+        heavy: bool,
+        /// Run as light regardless of the check's class.
+        #[arg(long)]
+        light: bool,
+        /// Override the check's time limit, e.g. 45m.
+        #[arg(long)]
+        timeout: Option<String>,
+        /// Override the check's memory budget, e.g. 14GiB.
+        #[arg(long)]
+        mem: Option<String>,
         #[arg(long)]
         wait: bool,
     },
@@ -479,6 +491,10 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
             keep,
             no_baseline,
             fresh,
+            heavy,
+            light,
+            timeout,
+            mem,
             wait,
         } => {
             let repo_path = std::fs::canonicalize(&repo)?
@@ -497,6 +513,9 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
                     keep,
                     baseline: Some(!no_baseline),
                     fresh,
+                    heavy: (heavy || light).then_some(heavy),
+                    timeout_ms: timeout.as_deref().map(config::duration).transpose()?,
+                    max_memory_bytes: mem.as_deref().map(config::bytes).transpose()?,
                 },
             )?;
             if !wait {

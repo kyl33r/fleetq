@@ -480,6 +480,13 @@ pub enum Request {
         /// Run again even when a finished result for this check is cached.
         #[serde(default)]
         fresh: bool,
+        /// Override the check's class: true heavy, false light.
+        #[serde(default)]
+        heavy: Option<bool>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+        #[serde(default)]
+        max_memory_bytes: Option<u64>,
     },
     /// A job's shaped result: suites, failures, baseline comparison, flaky tests.
     Result {

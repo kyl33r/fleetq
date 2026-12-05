@@ -48,17 +48,22 @@ impl Server {
         };
         let mut labels = plan.labels.clone();
         labels.extend(opts.labels);
-        if plan.heavy {
+        let heavy = opts.heavy.unwrap_or(plan.heavy);
+        if heavy {
             labels.push(crate::model::HEAVY_LABEL.into());
+        } else {
+            labels.retain(|l| l != crate::model::HEAVY_LABEL);
         }
         labels.sort();
         labels.dedup();
-        let timeout = plan
+        let timeout = opts
             .timeout_ms
+            .or(plan.timeout_ms)
             .unwrap_or(self.cfg.default_timeout_ms)
             .min(*self.cfg.queues_ms.last().unwrap());
-        let memory = plan
-            .memory_bytes
+        let memory = opts
+            .max_memory_bytes
+            .or(plan.memory_bytes)
             .unwrap_or(self.cfg.default_memory_bytes)
             .min(self.largest_memory_cap());
         let mut j = Job {
@@ -153,6 +158,9 @@ impl Server {
             keep: self.jobs[i].keep,
             want_baseline: false,
             for_job: Some(id.clone()),
+            heavy: None,
+            timeout_ms: None,
+            max_memory_bytes: None,
         };
         let mut meta_out = meta.clone();
         // Generic output has no stable failure keys, so a baseline could not be compared.
@@ -286,4 +294,7 @@ pub(super) struct CheckOptions {
     pub(super) keep: bool,
     pub(super) want_baseline: bool,
     pub(super) for_job: Option<String>,
+    pub(super) heavy: Option<bool>,
+    pub(super) timeout_ms: Option<u64>,
+    pub(super) max_memory_bytes: Option<u64>,
 }

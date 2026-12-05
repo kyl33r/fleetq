@@ -215,6 +215,9 @@ impl Server {
                 keep,
                 baseline,
                 fresh,
+                heavy,
+                timeout_ms,
+                max_memory_bytes,
             } => {
                 validate_tags(&labels, session.as_deref())?;
                 if let Some(s) = &session {
@@ -245,6 +248,9 @@ impl Server {
                         keep,
                         want_baseline: baseline.unwrap_or(true),
                         for_job: None,
+                        heavy,
+                        timeout_ms,
+                        max_memory_bytes,
                     },
                 )?;
                 let mut v = self.snapshot(&id)?;

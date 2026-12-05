@@ -511,6 +511,9 @@ impl Adapter {
                 keep: p.keep,
                 baseline: p.baseline,
                 fresh: p.fresh,
+                heavy: None,
+                timeout_ms: None,
+                max_memory_bytes: None,
             })
             .await,
         )

@@ -26,6 +26,9 @@ pub struct CheckConfig {
     pub timeout: Option<String>,
     #[serde(default)]
     pub memory: Option<String>,
+    /// Memory when the check runs as heavy (for example a test list over `heavy_over`).
+    #[serde(default)]
+    pub memory_heavy: Option<String>,
 }
 /// How a check's output is read into failures.
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -85,7 +88,11 @@ impl RepoConfig {
     pub fn validate(&self) -> Result<()> {
         Regex::new(&self.matches).with_context(|| format!("repos {}: match", self.name))?;
         for (name, c) in &self.checks {
-            for (field, v) in [("timeout", &c.timeout), ("memory", &c.memory)] {
+            for (field, v) in [
+                ("timeout", &c.timeout),
+                ("memory", &c.memory),
+                ("memory_heavy", &c.memory_heavy),
+            ] {
                 if let Some(v) = v {
                     let ok = if field == "timeout" {
                         crate::config::duration(v).map(|_| ())
@@ -294,6 +301,7 @@ pub fn plan(repo: RepoAt, cfg: &RepoConfig, what: &What) -> Result<Plan> {
                 heavy_over: None,
                 timeout: None,
                 memory: None,
+                memory_heavy: None,
             };
             &run_check
         }
@@ -338,7 +346,10 @@ pub fn plan(repo: RepoAt, cfg: &RepoConfig, what: &What) -> Result<Plan> {
             .as_deref()
             .map(crate::config::duration)
             .transpose()?,
-        memory_bytes: c.memory.as_deref().map(crate::config::bytes).transpose()?,
+        memory_bytes: match (heavy, &c.memory_heavy) {
+            (true, Some(m)) => Some(crate::config::bytes(m)?),
+            _ => c.memory.as_deref().map(crate::config::bytes).transpose()?,
+        },
         labels: cfg.labels.clone(),
         script,
         key,
@@ -393,6 +404,8 @@ mod tests {
             run = "bun test {files}"
             parser = "bun"
             heavy_over = 1
+            memory = "4GiB"
+            memory_heavy = "14GiB"
             "#,
         )
         .unwrap()
@@ -466,6 +479,11 @@ mod tests {
         )
         .unwrap();
         assert!(t.heavy, "more files than heavy_over");
+        assert_eq!(
+            t.memory_bytes,
+            Some(14 << 30),
+            "a heavy test list gets memory_heavy"
+        );
         assert!(t.script.contains("bun test 'a b.test.ts' 'c.test.ts'"));
         // A hostile file name is quoted in the command and never expanded in progress output.
         let evil = plan(
