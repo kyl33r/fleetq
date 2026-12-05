@@ -5,7 +5,17 @@ on:
 permissions:
   contents: write
 jobs:
+  version:
+    # The tag names the release; the binary reports Cargo.toml's version. They must agree.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Tag matches Cargo.toml
+        run: |
+          crate=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          test "v$crate" = "$GITHUB_REF_NAME" || { echo "::error::tag $GITHUB_REF_NAME but Cargo.toml says $crate"; exit 1; }
   build:
+    needs: version
     strategy:
       fail-fast: false
       matrix:

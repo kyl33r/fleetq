@@ -1,6 +1,6 @@
 {
   "name": "fleetq",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "description": "One work queue for a fleet of coding agents across machines. `npx fleetq setup` installs it.",
   "bin": { "fleetq": "bin/fleetq.js" },
   "files": ["bin/", "README.md"],

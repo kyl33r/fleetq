@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.2 (unreleased)
+
+- Remote jobs' output streams live: `fleetq logs --follow` shows it while the job runs,
+  not only after it ends.
+- `fleetq --version` reports the release version (v0.1.1 binaries reported 0.1.0); the
+  release workflow now refuses a tag that disagrees with Cargo.toml.
+
 ## v0.1.1 (2026-12-05)
 
 - Host hooks (`[[hosts.hooks]]`): `on_start` and `on_end` shell commands a host runs
