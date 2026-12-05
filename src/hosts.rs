@@ -326,7 +326,10 @@ mod tests {
     #[test]
     fn shell_words_are_quoted_for_the_remote_shell() {
         assert_eq!(shell_word("fleetq"), "fleetq");
-        assert_eq!(shell_word("~/.local/bin/fleetq"), "\"$HOME\"/.local/bin/fleetq");
+        assert_eq!(
+            shell_word("~/.local/bin/fleetq"),
+            "\"$HOME\"/.local/bin/fleetq"
+        );
         assert_eq!(shell_word("a b"), "'a b'");
         assert_eq!(shell_word("it's"), "'it'\\''s'");
     }
