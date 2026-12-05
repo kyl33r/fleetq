@@ -263,17 +263,29 @@ pub fn compile(rules: &[RuleConfig], host_names: &[String]) -> Result<Vec<Rule>>
         .collect()
 }
 
+fn compile_when(w: &WhenConfig) -> Result<When> {
+    let opt = |field: &str, v: &Option<String>| -> Result<Option<Regex>> {
+        v.as_deref().map(|p| anchored(field, p)).transpose()
+    };
+    Ok(When {
+        labels: opt("when.labels", &w.labels)?,
+        priority: w.priority,
+        session: opt("when.session", &w.session)?,
+        kind: opt("when.kind", &w.kind)?,
+        repo: opt("when.repo", &w.repo)?,
+    })
+}
+
+/// Whether a job matches a `when` matcher (validated: errors name the field).
+pub fn when_matches(w: &WhenConfig, job: &Job) -> Result<bool> {
+    Ok(compile_when(w)?.matches(job))
+}
+
 fn compile_one(r: &RuleConfig, name: &str, host_names: &[String]) -> Result<Rule> {
     let opt = |field: &str, v: &Option<String>| -> Result<Option<Regex>> {
         v.as_deref().map(|p| anchored(field, p)).transpose()
     };
-    let when = When {
-        labels: opt("when.labels", &r.when.labels)?,
-        priority: r.when.priority,
-        session: opt("when.session", &r.when.session)?,
-        kind: opt("when.kind", &r.when.kind)?,
-        repo: opt("when.repo", &r.when.repo)?,
-    };
+    let when = compile_when(&r.when)?;
     let host_match = |field: &str, m: &HostMatchConfig| -> Result<HostMatch> {
         let host = opt(&format!("{field}.host"), &m.host)?;
         if let Some(re) = &host {

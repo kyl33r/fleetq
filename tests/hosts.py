@@ -4,7 +4,7 @@ remote command locally in a separate home directory. Covers remote execution and
 return, the remote probe, rule pins and refusal at admit, spill to a second host,
 remote watchdog states with retry, and explain.
 Run: python3 tests/hosts.py [target/release/fleetq]"""
-import os, stat, sys, tempfile, uuid
+import os, stat, sys, tempfile, time, uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -33,6 +33,11 @@ ssh = "far-host"
 bin = "{BIN}"
 tags = ["linux-box"]
 runners = 2
+[[hosts.hooks]]
+name = "lock"
+when = {{ labels = "hooked" }}
+on_start = 'printf "%s %s %s" "$FLEETQ_LABEL_PANE" "$FLEETQ_PID" "$FLEETQ_WHAT" > "$HOME/hook.lock"'
+on_end = 'rm -f "$HOME/hook.lock"'
 [[rules]]
 name = "far-only"
 when = {{ labels = "far" }}
@@ -135,6 +140,18 @@ def test(f, remote):
     except AssertionError as e:
         assert "far-only" in str(e) and "when.labels" in str(e), e
     print("PASS: simulate replays recent jobs under candidate rules; validation names the rule", flush=True)
+    # Host hooks: a matching job writes a lock on its host while it runs, removed when it ends.
+    lock = remote / "far-host" / "hook.lock"
+    hooked = submit(f, ["/bin/sleep", "3"], ["far", "hooked", "pane=tui"])
+    deadline = time.monotonic() + 20
+    while not lock.exists():
+        assert time.monotonic() < deadline, f.status(hooked)
+        time.sleep(.1)
+    pane, pid, what = lock.read_text().split()
+    assert pane == "tui" and int(pid) > 0 and what == "run", lock.read_text()
+    assert f.wait(hooked, timeout=30)["state"] == "succeeded"
+    assert not lock.exists(), "on_end did not remove the lock"
+    print("PASS: host hooks run on the job's host at start and end, with job facts", flush=True)
     print("PASS: hosts, rules, remote execution, spill, admit refusal, explain, remote retry, simulate", flush=True)
 
 

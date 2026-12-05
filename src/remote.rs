@@ -130,6 +130,10 @@ pub fn run(host_json: &str, local_dir: &Path) -> Result<i32> {
     let rdir = abs_dir.to_string();
     let outcome = supervise(&host, &rdir);
     let fetched = fetch(&host, &rdir, local_dir);
+    if fetched.is_err() {
+        // No result: the remote supervisor may have been lost before its end hooks ran.
+        run_end_hooks(&host, &spec);
+    }
     if fetched.is_ok() {
         // Keep the remote directory when the fetch failed, so its logs are not lost.
         let _ = ssh_output(&host, &format!("rm -rf {}", shell_word(&rdir)), None);
@@ -194,6 +198,22 @@ fn sync_commit(
 fn tempfile_path(prefix: &str) -> Result<String> {
     let p = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
     Ok(p.to_string_lossy().into_owned())
+}
+
+/// Run the job's `on_end` hooks on the host (idempotent by contract).
+fn run_end_hooks(host: &HostConfig, spec: &RunSpec) {
+    for h in &spec.hooks {
+        let Some(cmd) = &h.on_end else { continue };
+        let mut script = String::new();
+        for (k, v) in &spec.hook_env {
+            script.push_str(&format!("export {k}={}; ", shell_word(v)));
+        }
+        script.push_str("export FLEETQ_STATE=interrupted; ");
+        script.push_str(&format!("/bin/sh -c {}", shell_word(cmd)));
+        if let Err(e) = ssh_output(host, &script, None) {
+            eprintln!("fleetq: hook {} on_end on {}: {e:#}", h.name, host.name);
+        }
+    }
 }
 
 /// Start the remote supervisor and keep its control channel until it exits. A local

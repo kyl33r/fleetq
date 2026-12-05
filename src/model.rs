@@ -389,6 +389,11 @@ pub struct RunSpec {
     /// Require host memory pressure before calling a flat job stalled.
     #[serde(default)]
     pub stall_requires_pressure: bool,
+    /// Host hooks to run when the job starts and ends, and the job facts they see.
+    #[serde(default)]
+    pub hooks: Vec<crate::hooks::HookSpec>,
+    #[serde(default)]
+    pub hook_env: BTreeMap<String, String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]

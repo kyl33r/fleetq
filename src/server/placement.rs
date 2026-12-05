@@ -134,7 +134,22 @@ impl Server {
             stall_after_ms: self.cfg.stall_after_ms,
             stall_min_cpu_ms: self.cfg.stall_min_cpu_ms,
             stall_requires_pressure: self.cfg.stall_requires_pressure,
+            hooks: Vec::new(),
+            hook_env: Default::default(),
         };
+        // Host hooks matching this job run on the host, inside its supervisor.
+        let mut spec = spec;
+        if let Some(h) = self
+            .cfg
+            .hosts
+            .iter()
+            .find(|h| Some(&h.name) == j.host.as_ref())
+        {
+            spec.hooks = crate::hooks::for_job(h, j);
+            if !spec.hooks.is_empty() {
+                spec.hook_env = crate::hooks::job_env(j, &h.name);
+            }
+        }
         let spec = self.executor(j).supervised_spec(&dir, spec)?;
         native::atomic_json(&dir.join("spec.json"), &spec)?;
         let mut child = Command::new(std::env::current_exe()?)

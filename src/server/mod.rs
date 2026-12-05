@@ -835,6 +835,8 @@ mod maintenance_tests {
                 stall_after_ms: None,
                 stall_min_cpu_ms: 0,
                 stall_requires_pressure: true,
+                hooks: Vec::new(),
+                hook_env: Default::default(),
             };
             native::atomic_json(&dir.join("spec.json"), &spec).unwrap();
             ids.push(id);

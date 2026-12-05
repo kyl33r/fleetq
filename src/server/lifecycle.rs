@@ -49,6 +49,13 @@ impl Server {
                         .executor(&self.jobs[i])
                         .outcome(&self.dir(&id), outcome),
                     missing => {
+                        // The supervisor never ran its job's end hooks: run them here.
+                        if let Some(spec) = std::fs::read(self.dir(&id).join("spec.json"))
+                            .ok()
+                            .and_then(|b| serde_json::from_slice::<RunSpec>(&b).ok())
+                        {
+                            crate::hooks::end(&spec.hooks, &spec.hook_env, "monitoring_failed");
+                        }
                         // An unexpected supervisor failure is not a license to release live
                         // work. An unconfirmed cleanup holds the reservation, not the daemon.
                         let mut message = match missing {

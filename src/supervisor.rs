@@ -73,6 +73,7 @@ pub fn run(dir: &Path) -> Result<()> {
             o
         }
     };
+    crate::hooks::end(&spec.hooks, &spec.hook_env, outcome.state.as_str());
     native::atomic_json(&dir.join("result.json"), &outcome)?;
     Ok(())
 }
@@ -430,6 +431,7 @@ fn monitor(
         pid,
         token,
     })?]);
+    crate::hooks::start(&spec.hooks, &spec.hook_env, pid, started);
     let mut reason: Option<(JobState, String)> = None;
     let mut monitors = watchdog_for(spec);
     let mut root_exited = false;

@@ -51,6 +51,9 @@ pub struct HostConfig {
     /// (for example a PATH that includes ~/.cargo/bin).
     #[serde(default)]
     pub env: std::collections::BTreeMap<String, String>,
+    /// Commands this host runs when a matching job starts and ends (see `hooks`).
+    #[serde(default)]
+    pub hooks: Vec<crate::hooks::HookConfig>,
 }
 fn default_bin() -> String {
     "fleetq".into()
@@ -77,6 +80,7 @@ impl HostConfig {
             max_load: None,
             min_free_disk: None,
             env: Default::default(),
+            hooks: Vec::new(),
         }
     }
     pub fn is_local(&self) -> bool {
@@ -111,6 +115,16 @@ impl HostConfig {
             if let Some(v) = value {
                 crate::config::bytes(v).with_context(|| format!("host {}: {field}", self.name))?;
             }
+        }
+        for h in &self.hooks {
+            ensure!(
+                !h.name.is_empty() && (h.on_start.is_some() || h.on_end.is_some()),
+                "host {}: hook {:?} needs a name and on_start or on_end",
+                self.name,
+                h.name
+            );
+            crate::rules::when_matches(&h.when, &crate::hooks::probe_job())
+                .with_context(|| format!("host {}: hook {}", self.name, h.name))?;
         }
         Ok(())
     }

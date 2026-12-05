@@ -5,6 +5,7 @@ pub mod client;
 pub mod config;
 pub mod env;
 pub mod executor;
+pub mod hooks;
 pub mod hosts;
 pub mod mcp;
 pub mod mcp_http;

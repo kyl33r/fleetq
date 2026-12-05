@@ -77,6 +77,8 @@ impl Executor for Ssh {
             stall_after_ms: None,
             stall_min_cpu_ms: 0,
             stall_requires_pressure: true,
+            hooks: Vec::new(),
+            hook_env: Default::default(),
         })
     }
     /// The outcome the host reported, when the helper fetched one.
