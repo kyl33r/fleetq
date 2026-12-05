@@ -215,6 +215,30 @@ A dropped connection interrupts the remote job, and the remote supervisor cleans
 own process tree. Use `ssh_options` (for example `ControlMaster=auto`, `ControlPersist=10m`)
 to reuse connections.
 
+### Host hooks
+
+A host can run shell commands when a matching job starts and ends. `when` is the same
+matcher as in rules. For example, a lock file while high-priority work runs, so other
+tools on that host can yield to it:
+
+```toml
+[[hosts.hooks]]
+name = "priority-lock"
+when = { priority = "high" }
+on_start = 'mkdir -p ~/.fleetq-locks && echo "$FLEETQ_PID $FLEETQ_STARTED" > ~/.fleetq-locks/"$FLEETQ_JOB_ID".lock'
+on_end = 'rm -f ~/.fleetq-locks/"$FLEETQ_JOB_ID".lock'
+```
+
+- Hooks run on the job's host, inside its supervisor: `on_start` once the job has
+  started, `on_end` after it ended. Each is bounded to 10 s and never fails the job.
+- Environment: `FLEETQ_JOB_ID`, `FLEETQ_HOST`, `FLEETQ_PRIORITY`, `FLEETQ_KIND`,
+  `FLEETQ_WHAT`, `FLEETQ_LABELS`, `FLEETQ_SESSION`, `FLEETQ_REPO`, `FLEETQ_ATTEMPT`.
+  `on_start` also gets `FLEETQ_PID` and `FLEETQ_STARTED` (ISO UTC); `on_end` gets
+  `FLEETQ_STATE`. Each `key=value` label becomes `FLEETQ_LABEL_<KEY>`, so
+  `--label pane=build` gives `FLEETQ_LABEL_PANE=build`.
+- If a supervisor is lost, `on_end` still runs: the daemon runs it for local jobs, and
+  over ssh for remote ones. Make it idempotent.
+
 ## Safety
 
 - **Environment allowlist.** A job inherits only `PATH, HOME, USER, LOGNAME, SHELL,
@@ -257,7 +281,8 @@ Top level:
 The tables:
 
 - `[[hosts]]`: `name`, `ssh`, `ssh_options`, `bin`, `root`, `tags`, `runners`,
-  `heavy_runners`, `memory_cap`, `max_load`, `min_free_disk`, `[hosts.env]`.
+  `heavy_runners`, `memory_cap`, `max_load`, `min_free_disk`, `[hosts.env]`, and
+  `[[hosts.hooks]]` with `name`, `when`, `on_start`, `on_end`.
 - `[[rules]]`: `name`, `when`, and one of `require`, `prefer`, `refuse`, `external`.
 - `[[repos]]`: `name`, `match`, `base`, `setup`, `labels`, `touched`, `tests_check`, and
   `[repos.checks.<name>]` with `run`, `parser` (`tsc`, `bun`, `cargo`, `generic`),

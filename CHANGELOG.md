@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.1 (unreleased)
+
+- Host hooks (`[[hosts.hooks]]`): `on_start` and `on_end` shell commands a host runs
+  for matching jobs, with the job's facts as `FLEETQ_*` environment. Bounded to 10 s,
+  they never fail the job, and `on_end` also runs when a supervisor is lost.
+- Wrappers that submit through fleetq (an `om-offload`-style script, say) can pass
+  `--label key=value`; hooks read it as `FLEETQ_LABEL_<KEY>`.
+
 ## v0.1.0 (2026-12-05)
 
 First release of fleetq, a fork of chrihop/jobq: an agent-first work queue across

@@ -51,6 +51,8 @@ fleetq --json result <id>    # the shaped result
   exploration. Default `normal`.
 - Labels steer placement: work that pushes, needs credentials or is billed carries its
   label (`--label push`), and the rules send it only to the host allowed to do it.
+- Labels like `pane=<name>` are visible to host hooks (as `FLEETQ_LABEL_PANE`), so tools
+  on the host can tell whose work is running.
 - `fleetq --json explain <id>`: why a job is waiting, or where it would run, rule by rule.
 - `fleetq --json queues`: every host's room and slots, and what is waiting.
 
