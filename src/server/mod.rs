@@ -223,7 +223,9 @@ pub fn reconcile(jobs: &mut [Job], cfg: &Config) -> Result<()> {
             .map(|h| match &h.memory_cap {
                 Some(c) => crate::config::bytes(c).unwrap_or(0),
                 None if h.is_local() => cfg.memory_cap_bytes,
-                None => u64::MAX,
+                // Probed later: placement decides. Not probed: placement gives it nothing.
+                None if cfg.probe_hosts => u64::MAX,
+                None => 0,
             })
             .max()
             .unwrap_or(cfg.memory_cap_bytes)
@@ -494,6 +496,10 @@ pub fn run(
                 if p.sent == p.output.len() {
                     closed = true;
                 }
+            }
+            // An answered peer that never reads its response does not keep a slot forever.
+            if p.handled && p.born.elapsed() > Duration::from_secs(60) {
+                closed = true;
             }
             if !closed {
                 keep.push(p);

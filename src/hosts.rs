@@ -119,6 +119,18 @@ impl HostConfig {
                 self.name
             );
         }
+        for name in self.setup_env_from.keys() {
+            ensure!(
+                crate::checks::setup_env_name_ok(name),
+                "host {}: setup_env_from {name:?} is not a usable variable name",
+                self.name
+            );
+        }
+        ensure!(
+            self.setup_env_from.is_empty() || !self.is_local(),
+            "host {}: setup_env_from applies to ssh hosts only",
+            self.name
+        );
         for (field, value) in [
             ("memory_cap", &self.memory_cap),
             ("min_free_disk", &self.min_free_disk),

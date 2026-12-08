@@ -116,12 +116,14 @@ fn transient(e: &anyhow::Error) -> bool {
 }
 
 pub fn wait(socket: &Path, id: &str) -> Result<serde_json::Value> {
+    // The first call fails at once (a wrong socket, no daemon); later ones ride out restarts.
+    let mut value = rpc(socket, Request::Status { id: id.into() })?;
     loop {
-        let value = rpc_read(socket, || Request::Status { id: id.into() })?;
         if crate::wait_set::terminal(&value).unwrap_or(true) {
             return Ok(value);
         }
         std::thread::sleep(Duration::from_millis(250));
+        value = rpc_read(socket, || Request::Status { id: id.into() })?;
     }
 }
 pub fn outcome_exit(value: &serde_json::Value) -> i32 {

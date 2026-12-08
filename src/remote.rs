@@ -149,11 +149,18 @@ fn run_job(host: &HostConfig, mut spec: RunSpec, local_dir: &Path) -> Result<i32
         env.insert("LOGNAME".into(), user.into());
     }
     env.extend(host.env.clone());
-    for (name, command) in &host.setup_env_from {
-        env.insert(
-            format!("{}{name}", crate::checks::ENV_FROM_PREFIX),
-            command.clone(),
-        );
+    // Only a check whose repo asks for a name (setup_env) gets this host's command for it.
+    let wanted: Vec<String> = env
+        .remove(crate::checks::SETUP_ENV_NAMES)
+        .map(|names| names.split_whitespace().map(String::from).collect())
+        .unwrap_or_default();
+    for name in wanted {
+        if let Some(command) = host.setup_env_from.get(&name) {
+            env.insert(
+                format!("{}{name}", crate::checks::ENV_FROM_PREFIX),
+                command.clone(),
+            );
+        }
     }
     if let Some(source) = env.remove("FLEETQ_SOURCE") {
         // A check: send the commit into a bare cache on the host, then fetch from there.

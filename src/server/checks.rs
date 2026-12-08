@@ -47,6 +47,12 @@ impl Server {
         ] {
             env.insert(k.into(), v);
         }
+        if !cfg.setup_env.is_empty() {
+            env.insert(
+                crate::checks::SETUP_ENV_NAMES.into(),
+                cfg.setup_env.join(" "),
+            );
+        }
         let context = Context {
             command: CommandSpec::Shell {
                 command: plan.script.clone(),

@@ -9,15 +9,18 @@
 - `setup_env_from` per ssh host and `setup_env` per repo: a repo's setup steps get
   variables whose values come from commands run on that host just before setup (a
   token from the host's keychain, say). Only the command travels; the value is never
-  logged and is unset before the check runs. Hosts without one leave the variable
-  unset, so setup can fall back.
+  logged, never traced, and is unset before the check runs. Only checks whose repo
+  lists the name receive the host's command. Hosts without one leave the variable unset
+  (setup can fall back); a command that yields nothing logs `== setup_env: NAME
+  unavailable on this host`. Core shell names (PATH, HOME, IFS, ...) are refused.
 - Each checkout prunes stale worktree registrations in the host's repo cache first.
 - Fix: `fleetq wait` and `logs --follow` (and wrappers that use them) gave up with
   `incomplete server response` or `Resource temporarily unavailable` when the daemon was
   busy or restarting, before the job ended. Read-only calls now retry transport failures
   for up to 5 minutes, so waits also ride out daemon upgrades.
 - The daemon answers every request that arrived whole, even after a slow loop (it used to
-  drop connections older than 10 s unread), and logs requests that take over 2 s.
+  drop connections older than 10 s unread), drops answered connections their client
+  never reads after 60 s, and logs requests that take over 2 s.
 - Fix: with `[[hosts]]`, the daemon refused to start when a queued job's memory exceeded
   the coordinator's own budget (its RAM × 3/4), though the job runs on a bigger host. Queued
   jobs now need to fit one configured host.

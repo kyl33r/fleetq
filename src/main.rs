@@ -531,7 +531,7 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
             } else {
                 let id = job["id"].as_str().context("missing job id")?.to_string();
                 let done = client::wait(&socket, &id)?;
-                let result = client::rpc(&socket, Request::Result { id })?;
+                let result = client::rpc_read(&socket, || Request::Result { id: id.clone() })?;
                 println!("{}", serde_json::to_string(&result)?);
                 return Ok(client::outcome_exit(&done));
             }
@@ -604,16 +604,23 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
         }
         Commands::Logs { id, follow } => {
             let mut offsets = [0u64; 2];
+            let mut first = true;
             loop {
                 let mut all_terminal = true;
                 let mut read_any = false;
                 for (i, stream) in ["stdout", "stderr"].iter().enumerate() {
-                    let v = client::rpc_read(&socket, || Request::Logs {
+                    let logs = || Request::Logs {
                         id: id.clone(),
                         stream: (*stream).into(),
                         offset: offsets[i],
                         max_bytes: None,
-                    })?;
+                    };
+                    // The first read fails at once (a wrong socket, no daemon).
+                    let v = if first {
+                        client::rpc(&socket, logs())
+                    } else {
+                        client::rpc_read(&socket, logs)
+                    }?;
                     let bytes = base64::engine::general_purpose::STANDARD
                         .decode(v["data_base64"].as_str().context("missing log data")?)?;
                     offsets[i] = v["next_offset"].as_u64().context("missing log offset")?;
@@ -627,6 +634,7 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
                         std::io::stderr().write_all(&bytes)?;
                     }
                 }
+                first = false;
                 if !read_any && (!follow || all_terminal) {
                     break;
                 }

@@ -93,6 +93,35 @@ pub struct RepoConfig {
 
 /// Job variables carrying a host's `setup_env_from` commands (`<prefix><NAME>`).
 pub const ENV_FROM_PREFIX: &str = "FLEETQ_ENV_FROM_";
+/// The `setup_env` names a check asks the host for, space-separated.
+pub const SETUP_ENV_NAMES: &str = "FLEETQ_SETUP_ENV";
+
+/// A shell variable name that setup_env may set and later unset: not one the shell or the
+/// job's own environment depends on.
+pub fn setup_env_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !name.starts_with("FLEETQ_")
+        && ![
+            "PATH",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "SHELL",
+            "IFS",
+            "PWD",
+            "OLDPWD",
+            "TMPDIR",
+            "LANG",
+            "PS4",
+            "ENV",
+            "BASH_ENV",
+            "SHELLOPTS",
+            "CDPATH",
+        ]
+        .contains(&name)
+}
 
 /// One pinned tool: the first line of `version_file` (in the checkout) must equal the
 /// output of `command`. A checkout without the file is not checked.
@@ -136,10 +165,8 @@ impl RepoConfig {
         Regex::new(&self.matches).with_context(|| format!("repos {}: match", self.name))?;
         for name in &self.setup_env {
             ensure!(
-                !name.is_empty()
-                    && !name.starts_with(|c: char| c.is_ascii_digit())
-                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
-                "repos {}: setup_env {name:?} is not a variable name",
+                setup_env_name_ok(name),
+                "repos {}: setup_env {name:?} is not a usable variable name",
                 self.name
             );
         }
@@ -501,7 +528,7 @@ const CACHE_PREAMBLE: &str = r#"set -eu
 cache="$FLEETQ_REPO_CACHE"
 [ -d "$cache" ] || git init -q --bare "$cache"
 if [ -n "${FLEETQ_SOURCE:-}" ]; then git -C "$cache" fetch -q "$FLEETQ_SOURCE" "+$FLEETQ_REF:$FLEETQ_REF"; fi
-git -C "$cache" worktree prune
+git -C "$cache" worktree prune || true
 "#;
 
 /// The job command for a lane: a persistent clone under the lane root, moved to the
@@ -572,9 +599,19 @@ fi
             command = t.command,
         ));
     }
+    if !cfg.setup_env.is_empty() {
+        // Never traced: the values must not reach the log.
+        s.push_str("set +x\n");
+    }
     for name in &cfg.setup_env {
         s.push_str(&format!(
-            "if [ -n \"${{{ENV_FROM_PREFIX}{name}:-}}\" ]; then {name}=$(/bin/sh -c \"${ENV_FROM_PREFIX}{name}\" 2>/dev/null) || {name}=; export {name}; fi\n"
+            r#"unset {name}
+if [ -n "${{{p}{name}:-}}" ]; then
+  {name}=$(/bin/sh -c "${p}{name}" 2>/dev/null) || {name}=
+  if [ -n "${name}" ]; then export {name}; else unset {name}; printf '== setup_env: {name} unavailable on this host\n' >&2; fi
+fi
+"#,
+            p = ENV_FROM_PREFIX
         ));
     }
     for step in &cfg.setup {
