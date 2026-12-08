@@ -2,6 +2,10 @@
 
 ## v0.1.5 (2026-12-08)
 
+- Fix: a retried check (for example after a memory kill) failed at once with `is a
+  missing but already registered worktree`: the killed attempt left its worktree
+  registered in the host's repo cache. A check now clears its own worktree path and
+  forces the add, so a retry starts clean.
 - `fleetq explain <id>` without `--json` says why a job waits, host by host (pinned
   elsewhere, a busy heavy slot, no memory or disk), instead of `queue=? memory=null`.
 - Fix: only the oldest job of each timeout bucket could start, so a head that could not

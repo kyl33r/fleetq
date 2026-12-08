@@ -509,14 +509,18 @@ pub fn failed_in(stderr: impl std::io::BufRead, exit_code: Option<i32>) -> crate
     }
 }
 
-/// The job command. Expects `FLEETQ_REPO_CACHE` (a bare repository on the running host),
+/// The job command. A retry runs in its killed attempt's directory, so the worktree that
+/// attempt left there (on disk, or only registered and locked) is cleared first.
+/// Expects `FLEETQ_REPO_CACHE` (a bare repository on the running host),
 /// `FLEETQ_COMMIT`, and optionally `FLEETQ_SOURCE` + `FLEETQ_REF` to fetch the commit from.
 pub fn checkout_script(cfg: &RepoConfig, command: &str) -> String {
     let mut s = String::from(CACHE_PREAMBLE);
     s.push_str(
         r#"wt="$PWD/wt"
-git -C "$cache" worktree add -q --detach "$wt" "$FLEETQ_COMMIT"
-trap 'cd /; git -C "$cache" worktree remove --force "$wt" >/dev/null 2>&1 || rm -rf "$wt"' EXIT
+rm -rf "$wt"
+git -C "$cache" worktree prune || true
+git -C "$cache" worktree add -q -f -f --detach "$wt" "$FLEETQ_COMMIT"
+trap 'cd /; git -C "$cache" worktree remove --force "$wt" >/dev/null 2>&1 || { rm -rf "$wt"; git -C "$cache" worktree prune; }' EXIT
 cd "$wt"
 "#,
     );
@@ -781,6 +785,91 @@ mod tests {
             }
         )
         .is_err());
+    }
+
+    #[test]
+    fn a_retry_checks_out_over_the_worktree_its_killed_attempt_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git").args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let src = dir.path().join("src");
+        let cache = dir.path().join("cache.git");
+        let work = dir.path().join("job/work");
+        let (src_s, cache_s) = (src.to_str().unwrap(), cache.to_str().unwrap());
+        git(&["init", "-q", src_s]);
+        git(&[
+            "-C",
+            src_s,
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "x",
+        ]);
+        git(&["clone", "-q", "--bare", src_s, cache_s]);
+        std::fs::create_dir_all(&work).unwrap();
+        let wt = work.join("wt");
+        let script = checkout_script(
+            &toml::from_str("name = \"web\"\nmatch = \"x\"").unwrap(),
+            "test -f .git",
+        );
+        let attempt = || {
+            Command::new("sh")
+                .arg("-c")
+                .arg(&script)
+                .current_dir(&work)
+                .env("FLEETQ_REPO_CACHE", &cache)
+                .env("FLEETQ_COMMIT", "HEAD")
+                .output()
+                .unwrap()
+        };
+        // Killed mid-run: the worktree is still on disk and registered.
+        git(&[
+            "-C",
+            cache_s,
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            wt.to_str().unwrap(),
+            "HEAD",
+        ]);
+        let out = attempt();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // Killed during cleanup: the directory is gone but still registered (and locked).
+        git(&[
+            "-C",
+            cache_s,
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            wt.to_str().unwrap(),
+            "HEAD",
+        ]);
+        git(&["-C", cache_s, "worktree", "lock", wt.to_str().unwrap()]);
+        std::fs::remove_dir_all(&wt).unwrap();
+        let out = attempt();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!wt.exists(), "the worktree is removed after the check");
     }
 
     #[test]
