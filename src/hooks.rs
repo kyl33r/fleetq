@@ -15,11 +15,19 @@
 //! They are bounded (10 s) and can never fail the job; their output goes to the job's
 //! supervisor log. `on_end` should be idempotent: if a supervisor is lost, the daemon runs
 //! it again on the host.
+//!
+//! `at = "dispatch"` runs `on_start` as soon as a remote job is placed, before its commit
+//! is synced and its setup runs, in a holder process on the host (`fleetq __hold`) that
+//! lives until the job ends: FLEETQ_PID is that holder, so "a live pid" means "this job is
+//! dispatched and not finished". The holder runs `on_end` when the job ends, or when its
+//! ssh connection drops (FLEETQ_STATE=interrupted). On the local host, dispatch is start.
 
 use crate::{model::Job, rules::WhenConfig};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
+    io::BufRead,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -31,15 +39,33 @@ pub struct HookConfig {
     #[serde(default)]
     pub when: WhenConfig,
     #[serde(default)]
+    pub at: HookAt,
+    #[serde(default)]
     pub on_start: Option<String>,
     #[serde(default)]
     pub on_end: Option<String>,
+}
+
+/// When `on_start` runs: once the job's process started, or as soon as it is dispatched.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HookAt {
+    #[default]
+    Start,
+    Dispatch,
+}
+impl HookAt {
+    fn is_start(&self) -> bool {
+        *self == Self::Start
+    }
 }
 
 /// A hook chosen for one job, carried in its run spec to the host.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct HookSpec {
     pub name: String,
+    #[serde(default, skip_serializing_if = "HookAt::is_start")]
+    pub at: HookAt,
     #[serde(default)]
     pub on_start: Option<String>,
     #[serde(default)]
@@ -105,6 +131,7 @@ pub fn for_job(host: &crate::hosts::HostConfig, job: &Job) -> Vec<HookSpec> {
         .filter(|h| crate::rules::when_matches(&h.when, job).unwrap_or(false))
         .map(|h| HookSpec {
             name: h.name.clone(),
+            at: h.at,
             on_start: h.on_start.clone(),
             on_end: h.on_end.clone(),
         })
@@ -207,6 +234,51 @@ pub fn end(hooks: &[HookSpec], env: &BTreeMap<String, String>, state: &str) {
     }
 }
 
+/// What a dispatch holder needs: the hooks it runs and the job facts they see.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct HoldSpec {
+    pub hooks: Vec<HookSpec>,
+    pub env: BTreeMap<String, String>,
+}
+
+/// `fleetq __hold`: read a [`HoldSpec`] line from stdin, run `on_start` with this process
+/// as FLEETQ_PID, then wait for the job's final state as the next line. End of input
+/// without one (the caller or its connection is gone) means `interrupted`.
+pub fn hold() -> Result<i32> {
+    // The connection closing must not stop the holder before it runs `on_end`.
+    unsafe {
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
+    }
+    let mut lines = std::io::stdin().lock().lines();
+    let spec: HoldSpec =
+        serde_json::from_str(&lines.next().context("no hold spec")??).context("hold spec")?;
+    start(&spec.hooks, &spec.env, std::process::id() as i32, now_ms());
+    let state = match lines.next() {
+        Some(Ok(s)) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => {
+            // Nobody reads our output any more: keep writes from failing the holder or
+            // its hooks.
+            if let Ok(null) = std::fs::OpenOptions::new().write(true).open("/dev/null") {
+                use std::os::fd::AsRawFd;
+                for fd in [1, 2] {
+                    unsafe {
+                        libc::dup2(null.as_raw_fd(), fd);
+                    }
+                }
+            }
+            "interrupted".into()
+        }
+    };
+    end(&spec.hooks, &spec.env, &state);
+    Ok(0)
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,6 +300,7 @@ mod tests {
         ]);
         let hooks = [HookSpec {
             name: "lock".into(),
+            at: HookAt::Start,
             on_start: Some(format!(
                 "printf '%s %s %s' \"$FLEETQ_LABEL_PANE\" \"$FLEETQ_PID\" \"$FLEETQ_STARTED\" > {}",
                 out.display()

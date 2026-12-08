@@ -38,6 +38,17 @@ name = "lock"
 when = {{ labels = "hooked" }}
 on_start = 'printf "%s %s %s" "$FLEETQ_LABEL_PANE" "$FLEETQ_PID" "$FLEETQ_WHAT" > "$HOME/hook.lock"'
 on_end = 'rm -f "$HOME/hook.lock"'
+[[hosts.hooks]]
+name = "order-dispatch"
+when = {{ labels = "ordered" }}
+at = "dispatch"
+on_start = 'echo "dispatch $FLEETQ_PID" >> "$HOME/order.log"'
+on_end = 'echo "end-dispatch $FLEETQ_STATE" >> "$HOME/order.log"'
+[[hosts.hooks]]
+name = "order-start"
+when = {{ labels = "ordered" }}
+on_start = 'echo "start" >> "$HOME/order.log"'
+on_end = 'echo "end-start $FLEETQ_STATE" >> "$HOME/order.log"'
 [[rules]]
 name = "far-only"
 when = {{ labels = "far" }}
@@ -167,6 +178,33 @@ def test(f, remote):
     assert f.wait(hooked, timeout=30)["state"] == "succeeded"
     assert not lock.exists(), "on_end did not remove the lock"
     print("PASS: host hooks run on the job's host at start and end, with job facts", flush=True)
+
+    # Dispatch hooks: on_start before the job's own start hooks, from a holder process that
+    # stays alive until the job ends; on_end after the start hooks' on_end.
+    order = remote / "far-host" / "order.log"
+    ordered = submit(f, ["/bin/sleep", "3"], ["far", "ordered"])
+    deadline = time.monotonic() + 20
+    while not (order.exists() and "start" in order.read_text().split()):
+        assert time.monotonic() < deadline, f.status(ordered)
+        time.sleep(.1)
+    holder = int(order.read_text().split()[1])
+    os.kill(holder, 0)
+    assert f.wait(ordered, timeout=30)["state"] == "succeeded"
+    deadline = time.monotonic() + 10
+    while len(order.read_text().splitlines()) < 4:
+        assert time.monotonic() < deadline, order.read_text()
+        time.sleep(.1)
+    assert order.read_text().splitlines() == [
+        f"dispatch {holder}", "start", "end-start succeeded", "end-dispatch succeeded"], order.read_text()
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            os.kill(holder, 0)
+        except ProcessLookupError:
+            break
+        assert time.monotonic() < deadline, "dispatch holder outlived its job"
+        time.sleep(.1)
+    print("PASS: dispatch hooks run from a holder alive from dispatch to the job's end", flush=True)
     print("PASS: hosts, rules, remote execution, spill, admit refusal, explain, remote retry, simulate", flush=True)
 
 

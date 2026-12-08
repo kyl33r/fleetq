@@ -17,10 +17,12 @@ runners = 3
 heavy_runners = 1
 min_free_disk = "15GiB"
 
-# A lock file while high-priority work runs, so other tools on the Mac can yield to it.
+# A lock file from the moment high-priority work is placed until it ends, so other tools
+# on the Mac can yield to it.
 [[hosts.hooks]]
 name = "priority-lock"
 when = { priority = "high" }
+at = "dispatch"
 on_start = 'mkdir -p ~/.fleetq-locks && echo "$FLEETQ_PID $FLEETQ_STARTED $FLEETQ_WHAT" > ~/.fleetq-locks/"$FLEETQ_JOB_ID".lock'
 on_end = 'rm -f ~/.fleetq-locks/"$FLEETQ_JOB_ID".lock'
 

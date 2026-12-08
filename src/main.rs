@@ -220,6 +220,8 @@ enum Commands {
     Probe {
         root: PathBuf,
     },
+    #[command(name = "__hold", hide = true)]
+    Hold,
     #[command(name = "__supervise", hide = true)]
     Supervise {
         dir: PathBuf,
@@ -337,6 +339,7 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
             return Ok(0);
         }
         Commands::Remote { host, dir } => return fleetq::remote::run(&host, &dir),
+        Commands::Hold => return fleetq::hooks::hold(),
         Commands::Setup {
             config,
             no_daemon,

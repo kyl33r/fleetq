@@ -9,7 +9,13 @@
 //! daemon. Killing the local tree drops the ssh connection, and the remote supervisor
 //! then interrupts and cleans up its own tree: no remote daemon, no inbound ports.
 
-use crate::{checks::git, hosts::shell_word, hosts::HostConfig, model::RunSpec};
+use crate::{
+    checks::git,
+    hooks::{HoldSpec, HookAt, HookSpec},
+    hosts::shell_word,
+    hosts::HostConfig,
+    model::RunSpec,
+};
 use anyhow::{bail, ensure, Context, Result};
 use std::{
     io::{Read, Write},
@@ -65,10 +71,46 @@ pub fn run(host_json: &str, local_dir: &Path) -> Result<i32> {
     let host: HostConfig = serde_json::from_str(host_json).context("host configuration")?;
     let mut spec: RunSpec = serde_json::from_slice(&std::fs::read(local_dir.join(REMOTE_SPEC))?)
         .context("remote spec")?;
+    // Dispatch hooks start now, before the sync; the rest run in the remote supervisor.
+    let (dispatch, start): (Vec<HookSpec>, Vec<HookSpec>) = std::mem::take(&mut spec.hooks)
+        .into_iter()
+        .partition(|h| h.at == HookAt::Dispatch);
+    spec.hooks = start;
+    let hold = if dispatch.is_empty() {
+        None
+    } else {
+        let hold_spec = HoldSpec {
+            hooks: dispatch,
+            env: spec.hook_env.clone(),
+        };
+        Hold::start(&host, &hold_spec)
+            .map_err(|e| eprintln!("fleetq: dispatch hooks on {}: {e:#}", host.name))
+            .ok()
+    };
+    let result = run_job(&host, spec, local_dir);
+    if let Some(hold) = hold {
+        let state = std::fs::read(local_dir.join(REMOTE_RESULT))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| v["state"].as_str().map(String::from))
+            .unwrap_or_else(|| {
+                if result.is_err() {
+                    "failed"
+                } else {
+                    "interrupted"
+                }
+                .into()
+            });
+        hold.end(&state);
+    }
+    result
+}
+
+fn run_job(host: &HostConfig, mut spec: RunSpec, local_dir: &Path) -> Result<i32> {
     let rdir = format!("{}/jobs/{}", host.root, spec.id);
     // One round trip: create the job directory and learn the remote's own basics.
     let probe = String::from_utf8(ssh_output(
-        &host,
+        host,
         &format!(
             "umask 077 && mkdir -p {d}/work && cd {d} && pwd && printf '%s\\n' \"$HOME\" \"$PATH\" \"${{USER:-}}\" \"${{SHELL:-/bin/sh}}\"",
             d = shell_word(&rdir)
@@ -117,28 +159,28 @@ pub fn run(host_json: &str, local_dir: &Path) -> Result<i32> {
             .to_string_lossy()
             .into_owned();
         let remote_cache = format!("{}/repos/{name}", host.root);
-        let abs_cache = sync_commit(&host, &source, &reference, &commit, &remote_cache)?;
+        let abs_cache = sync_commit(host, &source, &reference, &commit, &remote_cache)?;
         env.insert("FLEETQ_REPO_CACHE".into(), abs_cache);
     }
     ssh_output(
-        &host,
+        host,
         &format!("cat > {}/spec.json", shell_word(&rdir)),
         Some(&serde_json::to_vec(&spec)?),
     )?;
 
     // From here on use the absolute directory: the supervisor starts the job in its own cwd.
     let rdir = abs_dir.to_string();
-    let tails = [Stream::Stdout, Stream::Stderr].map(|s| Tail::start(&host, &rdir, s));
-    let outcome = supervise(&host, &rdir);
+    let tails = [Stream::Stdout, Stream::Stderr].map(|s| Tail::start(host, &rdir, s));
+    let outcome = supervise(host, &rdir);
     let offsets = tails.map(|t| t.map_or(0, Tail::stop));
-    let fetched = fetch(&host, &rdir, local_dir, offsets);
+    let fetched = fetch(host, &rdir, local_dir, offsets);
     if fetched.is_err() {
         // No result: the remote supervisor may have been lost before its end hooks ran.
-        run_end_hooks(&host, &spec);
+        run_end_hooks(host, &spec);
     }
     if fetched.is_ok() {
         // Keep the remote directory when the fetch failed, so its logs are not lost.
-        let _ = ssh_output(&host, &format!("rm -rf {}", shell_word(&rdir)), None);
+        let _ = ssh_output(host, &format!("rm -rf {}", shell_word(&rdir)), None);
     }
     outcome?;
     fetched
@@ -200,6 +242,46 @@ fn sync_commit(
 fn tempfile_path(prefix: &str) -> Result<String> {
     let p = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
     Ok(p.to_string_lossy().into_owned())
+}
+
+/// A dispatch holder on the host (`fleetq __hold`): its process stands for the job from
+/// dispatch to end. Ending it sends the final state; if this side dies first, the dropped
+/// connection ends it as `interrupted`.
+struct Hold {
+    child: Child,
+    input: Option<std::process::ChildStdin>,
+}
+impl Hold {
+    fn start(host: &HostConfig, spec: &HoldSpec) -> Result<Self> {
+        let mut child = ssh(host, &format!("{} __hold", shell_word(&host.bin)))?
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .context("start dispatch holder")?;
+        let mut input = child.stdin.take().context("holder input")?;
+        writeln!(input, "{}", serde_json::to_string(spec)?)?;
+        Ok(Self {
+            child,
+            input: Some(input),
+        })
+    }
+    fn end(mut self, state: &str) {
+        if let Some(mut input) = self.input.take() {
+            let _ = writeln!(input, "{state}");
+        }
+        // Each hook is bounded at 10 s; allow a few, then give up on the holder.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        eprintln!("fleetq: dispatch holder did not finish; leaving it");
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 /// Run the job's `on_end` hooks on the host (idempotent by contract).
