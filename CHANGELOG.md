@@ -11,6 +11,10 @@
 - Host hooks take `at = "dispatch"`: `on_start` runs as soon as a remote job is placed,
   before the commit sync and setup, from a holder process that lives until the job
   ends. A lock file written this way appears immediately and its pid stays live.
+- Lanes: `[repos.lanes]` and `check --lane <name>` (CLI, MCP, RPC) run a check in a
+  named, persistent checkout on the host. Each job moves the lane to its commit, stashes
+  run stores, keeps `node_modules`, and cleans the rest; one job per lane at a time, never
+  cached. Existing clones at the lane path are reused.
 
 ## v0.1.2 (2026-12-05)
 

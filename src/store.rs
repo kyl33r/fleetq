@@ -343,6 +343,7 @@ mod tests {
             for_job: None,
             rerun: None,
             failed_in: None,
+            lane: None,
         });
         let ctx = Context {
             command: CommandSpec::Exec {

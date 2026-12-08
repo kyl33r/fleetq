@@ -104,6 +104,9 @@ enum Commands {
         /// Run again even if this commit's result is cached (an in-flight run is still joined).
         #[arg(long)]
         fresh: bool,
+        /// Run in this named, persistent checkout of the repo (`[repos.lanes]`).
+        #[arg(long)]
+        lane: Option<String>,
         /// Run as heavy (heavy budget, heavy slots) regardless of the check's class.
         #[arg(long, conflicts_with = "light")]
         heavy: bool,
@@ -494,6 +497,7 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
             keep,
             no_baseline,
             fresh,
+            lane,
             heavy,
             light,
             timeout,
@@ -516,6 +520,7 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
                     keep,
                     baseline: Some(!no_baseline),
                     fresh,
+                    lane,
                     heavy: (heavy || light).then_some(heavy),
                     timeout_ms: timeout.as_deref().map(config::duration).transpose()?,
                     max_memory_bytes: mem.as_deref().map(config::bytes).transpose()?,

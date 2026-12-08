@@ -215,6 +215,7 @@ impl Server {
                 keep,
                 baseline,
                 fresh,
+                lane,
                 heavy,
                 timeout_ms,
                 max_memory_bytes,
@@ -227,10 +228,15 @@ impl Server {
                 let cfg = crate::checks::RepoConfig::find(&self.cfg.repos, &repo.url)
                     .with_context(|| format!("no [[repos]] entry matches {}", repo.url))?
                     .clone();
-                let plan = crate::checks::plan(repo, &cfg, &crate::checks::What::parse(&what)?)?;
+                let mut plan =
+                    crate::checks::plan(repo, &cfg, &crate::checks::What::parse(&what)?)?;
+                if let Some(name) = &lane {
+                    plan = plan.in_lane(&cfg, name)?;
+                }
+                // A lane job acts on shared state: it always runs, after any job before it.
                 let existing = self
                     .existing_check(&plan.key)
-                    .filter(|(_, in_flight)| *in_flight || !fresh);
+                    .filter(|(_, in_flight)| lane.is_none() && (*in_flight || !fresh));
                 if let Some((id, joined)) = existing {
                     let mut v = self.snapshot(&id)?;
                     v["joined"] = json!(joined);
@@ -246,7 +252,7 @@ impl Server {
                         labels,
                         session,
                         keep,
-                        want_baseline: baseline.unwrap_or(true),
+                        want_baseline: baseline.unwrap_or(true) && lane.is_none(),
                         for_job: None,
                         heavy,
                         timeout_ms,

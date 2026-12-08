@@ -3,7 +3,8 @@
 a tsc-style typecheck whose base commit already has one of its two errors, a test
 runner that fails once and then passes (flaky), a passing lint, dedupe and joining,
 a check sent to a remote host (ssh-shaped fake) through the bundle sync, and a setup
-failure that is classified and never reused.
+failure that is classified and never reused; and named lanes (persistent checkouts),
+local and remote.
 Run: python3 tests/checks.py [target/release/fleetq]"""
 import json, os, subprocess, sys, tempfile, time, uuid
 from pathlib import Path
@@ -55,7 +56,7 @@ def make_broken_repo(root):
     return repo
 
 
-def config(remote_bin):
+def config(remote_bin, lanes):
     return f"""
 [[hosts]]
 name = "here"
@@ -73,11 +74,16 @@ runners = 2
 name = "far-only"
 when = {{ labels = "far" }}
 require = {{ host = "far" }}
+[[rules]]
+name = "here-only"
+when = {{ labels = "here" }}
+require = {{ host = "here" }}
 
 [[repos]]
 name = "demo"
 match = "example.com/acme/demo"
 base = "main"
+lanes = {{ root = "{lanes}", stash = [".eval-artifacts", "deep/run.db"] }}
 [repos.checks.typecheck]
 run = "sh typecheck.sh"
 parser = "tsc"
@@ -169,6 +175,52 @@ def test(f, repo):
     print("PASS: checks, baseline, dedupe, join, flaky, shaped results, remote checks", flush=True)
 
 
+def lane_run(f, repo, lane, command, labels=()):
+    job = check(f, repo, "run:" + command, lane=lane, labels=list(labels), baseline=False)
+    return job, result_when(f, job, lambda r: r["kind"] == "result")
+
+
+def test_lanes(f, repo, lanes):
+    first, r = lane_run(f, repo, "l1", "mkdir -p node_modules .eval-artifacts deep && echo 1 > node_modules/keep"
+                        " && echo out > .eval-artifacts/out && echo db > deep/run.db && touch junk && pwd")
+    assert r["data"]["status"] == "passed", r
+    assert str(lanes / "l1") in f.logs(r["data"]).decode(), f.logs(r["data"])
+    again, r = lane_run(f, repo, "l1", "test -f node_modules/keep && test ! -e junk && test ! -e .eval-artifacts"
+                        " && test ! -e deep/run.db && git rev-parse HEAD")
+    assert again["id"] != first["id"] and again["cached"] is False, again
+    assert r["data"]["status"] == "passed", f.logs(r["data"], "stderr")
+    stashed = sorted((lanes.parent / "stash").glob("l1-*"))
+    assert len(stashed) == 1 and (stashed[0] / ".eval-artifacts" / "out").read_text() == "out\n", stashed
+    assert (stashed[0] / "deep" / "run.db").exists(), stashed
+    print("PASS: a lane is a persistent checkout: kept paths stay, run stores are stashed, the rest is cleaned", flush=True)
+
+    # One job per lane on a host: two submitted together run one after the other.
+    order = lanes.parent / "order.log"
+    a = check(f, repo, f"run:echo a-start >> {order}; sleep 2; echo a-end >> {order}", lane="l1", labels=["here"], baseline=False)
+    b = check(f, repo, f"run:echo b-start >> {order}; sleep 1; echo b-end >> {order}", lane="l1", labels=["here"], baseline=False)
+    for job in (a, b):
+        assert result_when(f, job, lambda r: r["kind"] == "result")["data"]["status"] == "passed"
+    lines = order.read_text().split()
+    assert lines in (["a-start", "a-end", "b-start", "b-end"], ["b-start", "b-end", "a-start", "a-end"]), lines
+    print("PASS: jobs in the same lane never overlap", flush=True)
+
+    # A clone that predates fleetq (another tool's lane) is reused in place.
+    subprocess.run(["git", "clone", "-q", "--no-checkout", str(repo), str(lanes / "legacy")], check=True)
+    _, r = lane_run(f, repo, "legacy", "git rev-parse HEAD")
+    assert r["data"]["status"] == "passed", f.logs(r["data"], "stderr")
+    print("PASS: an existing clone becomes a lane without being recreated", flush=True)
+
+    _, r = lane_run(f, repo, "far-lane", "pwd", labels=["far"])
+    assert r["data"]["status"] == "passed" and r["data"]["host"] == "far", r
+    assert str(lanes / "far-lane") in f.logs(r["data"]).decode(), f.logs(r["data"])
+    try:
+        check(f, repo, "run:true", lane="../escape")
+        raise RuntimeError("a lane name with a path was accepted")
+    except AssertionError as e:
+        assert "lane name" in str(e), e
+    print("PASS: lanes run on remote hosts; lane names cannot be paths", flush=True)
+
+
 def test_setup_failure(f, broken):
     for labels in ([], ["far"]):
         first = check(f, broken, "typecheck", labels=labels, fresh=True)
@@ -194,10 +246,11 @@ if __name__ == "__main__":
     fixture = Fixture()
     try:
         fixture.stop()
-        fixture.configure(extra=config(BIN), queues='["10s", "30s"]', cap="1GiB", runners=3)
+        fixture.configure(extra=config(BIN, tmp / "lanes"), queues='["10s", "30s"]', cap="1GiB", runners=3)
         fixture.start()
         test(fixture, repo)
         test_setup_failure(fixture, broken)
+        test_lanes(fixture, repo, tmp / "lanes")
     except BaseException:
         print((fixture.root / "server.log").read_text(), file=sys.stderr)
         raise

@@ -49,6 +49,7 @@ impl Server {
                     facts,
                     max_load: h.max_load,
                     max_load_high: h.max_load_high,
+                    active_lanes: active.iter().filter_map(|j| j.lane()).collect(),
                     min_free_disk: h
                         .min_free_disk
                         .as_deref()

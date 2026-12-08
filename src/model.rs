@@ -313,6 +313,9 @@ pub struct CheckMeta {
     /// setup) or in the command itself. Only a check's own verdict is reused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_in: Option<FailedIn>,
+    /// The named, persistent checkout the check runs in (see `[repos.lanes]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,6 +369,11 @@ impl Job {
     }
     pub fn kind(&self) -> &str {
         self.kind.as_deref().unwrap_or("run")
+    }
+    /// `repo/lane` for a check that runs in a lane: one job per lane at a time.
+    pub fn lane(&self) -> Option<String> {
+        let c = self.check.as_ref()?;
+        Some(format!("{}/{}", c.repo_name, c.lane.as_deref()?))
     }
     /// Heavy jobs count against a host's `heavy_runners`.
     pub fn heavy(&self) -> bool {
@@ -496,6 +504,9 @@ pub enum Request {
         /// Run again even when a finished result for this check is cached.
         #[serde(default)]
         fresh: bool,
+        /// Run in this named, persistent checkout of the repo (never cached or joined).
+        #[serde(default)]
+        lane: Option<String>,
         /// Override the check's class: true heavy, false light.
         #[serde(default)]
         heavy: Option<bool>,

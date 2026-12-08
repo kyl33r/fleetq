@@ -76,6 +76,31 @@ pub struct RepoConfig {
     /// Which check `tests:[files]` and `tests:touched` use.
     #[serde(default = "default_tests")]
     pub tests_check: String,
+    /// Named, persistent checkouts (`check --lane <name>`) for work that keeps state
+    /// between jobs or that other jobs point at by path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lanes: Option<LaneConfig>,
+}
+
+/// Where a repo's lanes live on a host and what a lane keeps between jobs.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LaneConfig {
+    /// Directory holding the lanes, relative to the host's home (or absolute).
+    pub root: String,
+    /// Untracked paths moved out of a lane before it is cleaned, into
+    /// `stash_dir/<lane>-<time>/`: each job starts clean and no run's output is lost.
+    #[serde(default)]
+    pub stash: Vec<String>,
+    /// Where stashed paths go. Default: `stash` next to `root`.
+    #[serde(default)]
+    pub stash_dir: Option<String>,
+    /// Untracked paths the clean keeps in place (default: `node_modules`).
+    #[serde(default = "default_keep")]
+    pub keep: Vec<String>,
+}
+fn default_keep() -> Vec<String> {
+    vec!["node_modules".into()]
 }
 fn default_base() -> String {
     "origin/main".into()
@@ -275,8 +300,34 @@ pub struct Plan {
     pub memory_bytes: Option<u64>,
     pub labels: Vec<String>,
     pub script: String,
+    /// The check's own command (inside `script`).
+    pub command: String,
     /// Dedupe key: same repo, tree, check, files and configuration ⇒ same result.
     pub key: String,
+    /// The named lane the check runs in, if any.
+    pub lane: Option<String>,
+}
+
+impl Plan {
+    /// Run in the repo's lane `name` instead of a fresh worktree.
+    pub fn in_lane(mut self, cfg: &RepoConfig, name: &str) -> Result<Self> {
+        let lanes = cfg
+            .lanes
+            .as_ref()
+            .with_context(|| format!("repo {} has no [repos.lanes]", cfg.name))?;
+        ensure!(
+            !name.is_empty()
+                && !name.starts_with('.')
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)),
+            "lane name {name:?}: use letters, digits, '.', '_' and '-'"
+        );
+        self.script = lane_script(lanes, name, &cfg.setup, &self.command);
+        self.key = format!("{}-lane-{name}", &self.key[..16]);
+        self.lane = Some(name.into());
+        Ok(self)
+    }
 }
 
 fn quote(s: &str) -> String {
@@ -352,7 +403,9 @@ pub fn plan(repo: RepoAt, cfg: &RepoConfig, what: &What) -> Result<Plan> {
         },
         labels: cfg.labels.clone(),
         script,
+        command,
         key,
+        lane: None,
         repo,
     })
 }
@@ -373,17 +426,73 @@ pub fn failed_in(output: &str) -> crate::model::FailedIn {
 /// The job command. Expects `FLEETQ_REPO_CACHE` (a bare repository on the running host),
 /// `FLEETQ_COMMIT`, and optionally `FLEETQ_SOURCE` + `FLEETQ_REF` to fetch the commit from.
 pub fn checkout_script(setup: &[String], command: &str) -> String {
-    let mut s = String::from(
-        r#"set -eu
-cache="$FLEETQ_REPO_CACHE"
-[ -d "$cache" ] || git init -q --bare "$cache"
-if [ -n "${FLEETQ_SOURCE:-}" ]; then git -C "$cache" fetch -q "$FLEETQ_SOURCE" "+$FLEETQ_REF:$FLEETQ_REF"; fi
-wt="$PWD/wt"
+    let mut s = String::from(CACHE_PREAMBLE);
+    s.push_str(
+        r#"wt="$PWD/wt"
 git -C "$cache" worktree add -q --detach "$wt" "$FLEETQ_COMMIT"
 trap 'cd /; git -C "$cache" worktree remove --force "$wt" >/dev/null 2>&1 || rm -rf "$wt"' EXIT
 cd "$wt"
 "#,
     );
+    push_steps(&mut s, setup, command);
+    s
+}
+
+const CACHE_PREAMBLE: &str = r#"set -eu
+cache="$FLEETQ_REPO_CACHE"
+[ -d "$cache" ] || git init -q --bare "$cache"
+if [ -n "${FLEETQ_SOURCE:-}" ]; then git -C "$cache" fetch -q "$FLEETQ_SOURCE" "+$FLEETQ_REF:$FLEETQ_REF"; fi
+"#;
+
+/// The job command for a lane: a persistent clone under the lane root, moved to the
+/// commit, its stash paths moved aside and everything else untracked (but `keep`)
+/// cleaned. An existing clone from elsewhere is reused: the commit is fetched from the
+/// cache by path.
+pub fn lane_script(lanes: &LaneConfig, name: &str, setup: &[String], command: &str) -> String {
+    let under_home = |p: &str| {
+        if p.starts_with('/') {
+            quote(p)
+        } else {
+            format!("\"$HOME\"/{}", quote(p))
+        }
+    };
+    let root = under_home(&lanes.root);
+    let stash_dir = match &lanes.stash_dir {
+        Some(d) => under_home(d),
+        None => format!("\"$(dirname {root})\"/stash"),
+    };
+    let mut s = String::from(CACHE_PREAMBLE);
+    s.push_str(&format!(
+        r#"lane={root}/{name}
+mkdir -p {root}
+[ -d "$lane/.git" ] || git clone -q --no-checkout "$cache" "$lane"
+git -C "$lane" fetch -q "$cache" "$FLEETQ_REF"
+git -C "$lane" checkout -qf --detach "$FLEETQ_COMMIT"
+stash={stash_dir}/{name}-$(date +%Y%m%dT%H%M%S)
+for s in {stash}; do
+  if [ -n "$s" ] && [ -e "$lane/$s" ]; then mkdir -p "$stash/$(dirname "$s")"; mv "$lane/$s" "$stash/$s"; fi
+done
+if [ -d "$stash" ]; then printf '== run stores moved to %s\n' "$stash" >&2; fi
+git -C "$lane" clean -fdxq{keep}
+cd "$lane"
+"#,
+        name = quote(name),
+        // An empty word keeps the loop valid when nothing is stashed.
+        stash = std::iter::once("''".to_string())
+            .chain(lanes.stash.iter().map(|p| quote(p)))
+            .collect::<Vec<_>>()
+            .join(" "),
+        keep = lanes
+            .keep
+            .iter()
+            .map(|k| format!(" -e {}", quote(k)))
+            .collect::<String>(),
+    ));
+    push_steps(&mut s, setup, command);
+    s
+}
+
+fn push_steps(s: &mut String, setup: &[String], command: &str) {
     for step in setup {
         s.push_str(&format!(
             "printf '%s\\n' {} >&2\n{step}\n",
@@ -394,7 +503,6 @@ cd "$wt"
         "printf '%s\\n' {} >&2\n{command}\n",
         quote(&format!("{CHECK_MARKER}{command}"))
     ));
-    s
 }
 
 #[cfg(test)]

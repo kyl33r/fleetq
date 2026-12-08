@@ -88,6 +88,9 @@ struct CheckParams {
     /// Run again even if this commit's result is cached.
     #[serde(default)]
     fresh: bool,
+    /// Run in this named, persistent checkout of the repository (configured lanes only).
+    #[serde(default)]
+    lane: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -511,6 +514,7 @@ impl Adapter {
                 keep: p.keep,
                 baseline: p.baseline,
                 fresh: p.fresh,
+                lane: p.lane,
                 heavy: None,
                 timeout_ms: None,
                 max_memory_bytes: None,

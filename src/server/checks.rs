@@ -117,6 +117,7 @@ impl Server {
                 for_job: opts.for_job,
                 rerun: None,
                 failed_in: None,
+                lane: plan.lane.clone(),
             }),
         };
         if let crate::pipeline::Verdict::Reject { rule, reason } =
@@ -160,7 +161,8 @@ impl Server {
                 return Ok(());
             }
         }
-        if self.jobs[i].state != JobState::Failed || meta.for_job.is_some() {
+        // A lane's next job may already have moved it: no baseline or re-run there.
+        if self.jobs[i].state != JobState::Failed || meta.for_job.is_some() || meta.lane.is_some() {
             return Ok(());
         }
         let Some(cfg) = self

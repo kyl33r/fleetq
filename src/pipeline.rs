@@ -55,6 +55,8 @@ pub struct HostView {
     /// The load limit for high-priority and emergency jobs; None: `max_load`.
     pub max_load_high: Option<f64>,
     pub min_free_disk: Option<u64>,
+    /// Lanes (`repo/lane`) of the jobs running on this host.
+    pub active_lanes: Vec<String>,
 }
 impl HostView {
     /// The single local host of a daemon without `[[hosts]]`.
@@ -72,6 +74,7 @@ impl HostView {
             max_load: None,
             max_load_high: None,
             min_free_disk: None,
+            active_lanes: Vec::new(),
         }
     }
 }
@@ -136,6 +139,7 @@ impl Pipeline {
             limit: vec![
                 Box::new(RunnerSlots),
                 Box::new(HeavySlots),
+                Box::new(LaneBusy),
                 Box::new(MemoryReservation),
                 Box::new(Room),
             ],
@@ -413,6 +417,19 @@ impl Limit for HeavySlots {
                 "heavy_slots",
                 format!("{} of {cap} heavy runners busy", host.active_heavy),
             ),
+            _ => Verdict::Pass,
+        }
+    }
+}
+
+/// One job per lane: a lane is a single checkout on its host.
+pub struct LaneBusy;
+impl Limit for LaneBusy {
+    fn allow(&self, job: &Job, host: &HostView) -> Verdict {
+        match job.lane() {
+            Some(lane) if host.active_lanes.contains(&lane) => {
+                Verdict::reject("lane", format!("lane {lane} is running another job"))
+            }
             _ => Verdict::Pass,
         }
     }

@@ -249,6 +249,32 @@ on_end = 'rm -f ~/.fleetq-locks/"$FLEETQ_JOB_ID".lock'
 - If a supervisor is lost, `on_end` still runs: the daemon runs it for local jobs, and
   over ssh for remote ones. Make it idempotent.
 
+### Lanes
+
+A check normally runs in a fresh worktree that is removed afterwards. A lane is a named,
+persistent checkout instead, for work that keeps state between jobs or that other jobs
+point at by path (an eval harness that reads a second repository from its lane):
+
+```toml
+[[repos]]
+name = "web"
+match = "github.com/acme/web"
+lanes = { root = "lanes/web", stash = [".eval-artifacts"], keep = ["node_modules"] }
+```
+
+```sh
+fleetq check 'run:bun run eval' --lane nightly --label mac
+```
+
+- The lane is `<root>/<name>` on the job's host (`root` is relative to the host's home,
+  or absolute). It is cloned once; each job moves it to the commit, moves the `stash`
+  paths to `stash_dir/<name>-<time>/` (default: `stash` next to `root`), and cleans every
+  other untracked path except `keep` (default `node_modules`). An existing clone at that
+  path is reused.
+- One job per lane on a host at a time. A lane job always runs: it is never cached or
+  joined, and starts no baseline or re-run.
+- Lanes are per host: pin lane work to one host with a label and a `require` rule.
+
 ## Safety
 
 - **Environment allowlist.** A job inherits only `PATH, HOME, USER, LOGNAME, SHELL,
@@ -297,7 +323,8 @@ The tables:
   above it; `max_load_high` is the limit for high-priority and emergency jobs, so urgent
   work is not held behind background load.
 - `[[rules]]`: `name`, `when`, and one of `require`, `prefer`, `refuse`, `external`.
-- `[[repos]]`: `name`, `match`, `base`, `setup`, `labels`, `touched`, `tests_check`, and
+- `[[repos]]`: `name`, `match`, `base`, `setup`, `labels`, `touched`, `tests_check`,
+  `lanes` (`root`, `stash`, `stash_dir`, `keep`), and
   `[repos.checks.<name>]` with `run`, `parser` (`tsc`, `bun`, `cargo`, `generic`),
   `heavy`, `heavy_over`, `timeout`, `memory`.
 
