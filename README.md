@@ -144,8 +144,12 @@ Every CLI reply is one JSON line; MCP returns the same object. A result:
  "guidance": "fix the failures marked new; also_on_base ones predate this change"}
 ```
 
-- **status**: `passed`, `failed`, `passed_flaky`, or the watchdog state (`timed_out`,
-  `memory_exceeded`, `stalled`, `oom_killed`), or `cancelled`.
+- **status**: `passed`, `failed`, `passed_flaky`, `setup_failed`, or the watchdog state
+  (`timed_out`, `memory_exceeded`, `stalled`, `oom_killed`), or `cancelled`.
+- **failed_in**: on a failure, `check` (the check's own command failed) or `setup` (the
+  sync, checkout or repo `setup` failed, so the check never ran). Only a check's own
+  verdict is cached; a setup failure runs again on the next request and starts no
+  baseline or re-run.
 - **Failure keys** are stable across line shifts:
   - tsc: code + file + message;
   - tests: file + test name.
@@ -176,7 +180,7 @@ composed from configuration:
 | Filter | `require` rules, external filters | `when = {...}`, `require = { host, tags, os }` |
 | Score | `prefer` rules, external scores | `prefer = { host, tags, weight }` |
 | Order | priority tiers (high, normal, low), FIFO, aging | `priority_aging`, `aging_after` |
-| Limit | runner and heavy slots, memory reservation, live room | `runners`, `heavy_runners`, `memory_cap`, `max_load`, `min_free_disk` |
+| Limit | runner and heavy slots, memory reservation, live room | `runners`, `heavy_runners`, `memory_cap`, `max_load`, `max_load_high`, `min_free_disk` |
 
 `when` matches anchored regexes on `labels`, `session`, `kind` (`run`, `check:<name>`)
 and `repo`, and `priority` exactly. Prefer labels (`labels=["personal"]`) over name
@@ -225,12 +229,18 @@ tools on that host can yield to it:
 [[hosts.hooks]]
 name = "priority-lock"
 when = { priority = "high" }
+at = "dispatch"
 on_start = 'mkdir -p ~/.fleetq-locks && echo "$FLEETQ_PID $FLEETQ_STARTED" > ~/.fleetq-locks/"$FLEETQ_JOB_ID".lock'
 on_end = 'rm -f ~/.fleetq-locks/"$FLEETQ_JOB_ID".lock'
 ```
 
 - Hooks run on the job's host, inside its supervisor: `on_start` once the job has
   started, `on_end` after it ended. Each is bounded to 10 s and never fails the job.
+- `at = "dispatch"` runs `on_start` as soon as a remote job is placed, before its commit
+  is synced and its setup runs. A holder process (`fleetq __hold`) on the host runs the
+  hook and lives until the job ends, so `FLEETQ_PID` is alive for the job's whole
+  stay on the host. The holder runs `on_end` when the job ends, or with
+  `FLEETQ_STATE=interrupted` if its connection drops. On a local host, dispatch is start.
 - Environment: `FLEETQ_JOB_ID`, `FLEETQ_HOST`, `FLEETQ_PRIORITY`, `FLEETQ_KIND`,
   `FLEETQ_WHAT`, `FLEETQ_LABELS`, `FLEETQ_SESSION`, `FLEETQ_REPO`, `FLEETQ_ATTEMPT`.
   `on_start` also gets `FLEETQ_PID` and `FLEETQ_STARTED` (ISO UTC); `on_end` gets
@@ -281,8 +291,11 @@ Top level:
 The tables:
 
 - `[[hosts]]`: `name`, `ssh`, `ssh_options`, `bin`, `root`, `tags`, `runners`,
-  `heavy_runners`, `memory_cap`, `max_load`, `min_free_disk`, `[hosts.env]`, and
-  `[[hosts.hooks]]` with `name`, `when`, `on_start`, `on_end`.
+  `heavy_runners`, `memory_cap`, `max_load`, `max_load_high`, `min_free_disk`,
+  `[hosts.env]`, and `[[hosts.hooks]]` with `name`, `when`, `at`, `on_start`, `on_end`.
+  `max_load` (default: the core count) holds new jobs while the 1-minute load is at or
+  above it; `max_load_high` is the limit for high-priority and emergency jobs, so urgent
+  work is not held behind background load.
 - `[[rules]]`: `name`, `when`, and one of `require`, `prefer`, `refuse`, `external`.
 - `[[repos]]`: `name`, `match`, `base`, `setup`, `labels`, `touched`, `tests_check`, and
   `[repos.checks.<name>]` with `run`, `parser` (`tsc`, `bun`, `cargo`, `generic`),

@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.1.3 (2026-12-08)
+
+- A check that fails before its command runs (sync, checkout or repo `setup`, such as
+  `bun: command not found`) is `setup_failed`, with `failed_in: "setup"`. It is never
+  reused from the cache and starts no baseline or re-run. Failures in the check itself
+  report `failed_in: "check"` and are cached as before.
+- `max_load_high` per host: the load limit for high-priority and emergency jobs, so
+  urgent work is not held behind background load such as indexing.
+- Host hooks take `at = "dispatch"`: `on_start` runs as soon as a remote job is placed,
+  before the commit sync and setup, from a holder process that lives until the job
+  ends. A lock file written this way appears immediately and its pid stays live.
+
 ## v0.1.2 (2026-12-05)
 
 - Remote jobs' output streams live: `fleetq logs --follow` shows it while the job runs,
