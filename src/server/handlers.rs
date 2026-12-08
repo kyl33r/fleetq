@@ -205,64 +205,10 @@ impl Server {
                 }
                 Ok(json!({"session":session,"cancelled":ids}))
             }
-            Request::Check {
-                repo_path,
-                commit,
-                what,
-                priority,
-                labels,
-                session,
-                keep,
-                baseline,
-                fresh,
-                lane,
-                heavy,
-                timeout_ms,
-                max_memory_bytes,
-            } => {
-                validate_tags(&labels, session.as_deref())?;
-                if let Some(s) = &session {
-                    self.touch_session(s);
-                }
-                let repo = crate::checks::resolve_repo(&repo_path, commit.as_deref())?;
-                let cfg = crate::checks::RepoConfig::find(&self.cfg.repos, &repo.url)
-                    .with_context(|| format!("no [[repos]] entry matches {}", repo.url))?
-                    .clone();
-                let mut plan =
-                    crate::checks::plan(repo, &cfg, &crate::checks::What::parse(&what)?)?;
-                if let Some(name) = &lane {
-                    plan = plan.in_lane(&cfg, name)?;
-                }
-                // A lane job acts on shared state: it always runs, after any job before it.
-                let existing = self
-                    .existing_check(&plan.key)
-                    .filter(|(_, in_flight)| lane.is_none() && (*in_flight || !fresh));
-                if let Some((id, joined)) = existing {
-                    let mut v = self.snapshot(&id)?;
-                    v["joined"] = json!(joined);
-                    v["cached"] = json!(!joined);
-                    return Ok(v);
-                }
-                let id = self.enqueue_check(
-                    plan,
-                    &cfg,
-                    CheckOptions {
-                        pin_host: None,
-                        priority,
-                        labels,
-                        session,
-                        keep,
-                        want_baseline: baseline.unwrap_or(true) && lane.is_none(),
-                        for_job: None,
-                        heavy,
-                        timeout_ms,
-                        max_memory_bytes,
-                    },
-                )?;
-                let mut v = self.snapshot(&id)?;
-                v["joined"] = json!(false);
-                v["cached"] = json!(false);
-                Ok(v)
+            request @ Request::Check { .. } => {
+                let call = self.begin_check(request)?;
+                let prepared = super::checks::prepare_check(&self.cfg.repos, call)?;
+                self.finish_check(prepared)
             }
             Request::Result { id } => self.shaped_result(&id),
             Request::Simulate { config, limit } => {

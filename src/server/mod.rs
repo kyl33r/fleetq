@@ -34,7 +34,6 @@ mod handlers;
 mod lifecycle;
 mod placement;
 mod recovery;
-use checks::CheckOptions;
 use recovery::*;
 
 const REQUEST_LIMIT: usize = 4 * 1024 * 1024;
@@ -52,6 +51,8 @@ struct Peer {
     sent: usize,
     handled: bool,
     born: Instant,
+    /// A check request whose git work runs on a worker thread.
+    pending: Option<std::sync::mpsc::Receiver<Result<checks::PreparedCheck>>>,
 }
 pub struct Server {
     cfg: Config,
@@ -193,6 +194,22 @@ fn queue_estimate(
         "next_start_historical_at_ms":queued_head.and_then(|j|estimates.get(&j.id).map(|e|e.historical.start_at_ms)),
         "last_finish_historical_at_ms":last_historical,"last_finish_budget_at_ms":last_budget,
         "assumptions":"No future submissions, cancellations, configuration changes, or cleanup delays; not a guarantee."})
+}
+
+/// The response for a handled request. A database error stops the daemon instead.
+fn respond(result: Result<Value>) -> Result<Response> {
+    match result {
+        Ok(v) => Ok(Response::success(v)),
+        Err(e) if e.chain().any(|e| e.is::<rusqlite::Error>()) => Err(e),
+        Err(e) => {
+            let code = if e.is::<MaintenanceError>() {
+                "maintenance"
+            } else {
+                "request_failed"
+            };
+            Ok(Response::error(code, format!("{e:#}")))
+        }
+    }
 }
 
 /// Handle one request, reporting any that holds the daemon's loop for more than 2 s.
@@ -416,6 +433,7 @@ pub fn run(
                             sent: 0,
                             handled: false,
                             born: Instant::now(),
+                            pending: None,
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -426,7 +444,7 @@ pub fn run(
         let mut keep = Vec::new();
         for mut p in peers.drain(..) {
             let mut closed = false;
-            if !p.handled {
+            if !p.handled && p.pending.is_none() {
                 let mut buf = [0u8; 16384];
                 for _ in 0..16 {
                     match p.socket.read(&mut buf) {
@@ -460,20 +478,24 @@ pub fn run(
                         Ok(e) if e.version != 1 => {
                             Response::error("version_mismatch", "supported version is 1")
                         }
-                        Ok(e) => match timed(&mut s, e.request, &p.input[..end]) {
-                            Ok(v) => Response::success(v),
-                            Err(e) => {
-                                if e.chain().any(|e| e.is::<rusqlite::Error>()) {
-                                    return Err(e);
+                        // A check's git work goes to a worker; the peer is answered when done.
+                        Ok(e) if matches!(e.request, Request::Check { .. }) => {
+                            match s.begin_check(e.request) {
+                                Ok(call) => {
+                                    let repos = s.cfg.repos.clone();
+                                    let (tx, rx) = std::sync::mpsc::channel();
+                                    std::thread::spawn(move || {
+                                        let _ = tx.send(checks::prepare_check(&repos, call));
+                                    });
+                                    p.pending = Some(rx);
+                                    p.input.clear();
+                                    keep.push(p);
+                                    continue;
                                 }
-                                let code = if e.is::<MaintenanceError>() {
-                                    "maintenance"
-                                } else {
-                                    "request_failed"
-                                };
-                                Response::error(code, format!("{e:#}"))
+                                Err(e) => respond(Err(e))?,
                             }
-                        },
+                        }
+                        Ok(e) => respond(timed(&mut s, e.request, &p.input[..end]))?,
                         Err(e) => Response::error("invalid_request", e.to_string()),
                     })
                 } else {
@@ -484,6 +506,21 @@ pub fn run(
                     p.output.push(b'\n');
                     p.input.clear();
                     p.handled = true;
+                }
+            }
+            if let Some(rx) = &p.pending {
+                let done = match rx.try_recv() {
+                    Ok(prepared) => Some(prepared.and_then(|c| s.finish_check(c))),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        Some(Err(anyhow::anyhow!("check preparation stopped")))
+                    }
+                };
+                if let Some(result) = done {
+                    p.output = serde_json::to_vec(&respond(result)?)?;
+                    p.output.push(b'\n');
+                    p.handled = true;
+                    p.pending = None;
                 }
             }
             if p.handled {

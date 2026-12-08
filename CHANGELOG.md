@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.5 (unreleased)
+
+- Fix: a `check` request ran its git work (resolving the repository, planning, creating
+  the source ref) on the daemon's single loop, so every other client waited for it; under
+  memory pressure on the coordinator each git spawn took seconds (stalls of 3-6 s
+  sampled live). The git work now runs on a worker thread per request; the loop only
+  queues the prepared check. Removing a finished job's source ref also left the loop.
+
 ## v0.1.4 (2026-12-08)
 
 - Fix: a check whose script hit an expansion error (for example an unset variable under

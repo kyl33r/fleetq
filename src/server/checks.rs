@@ -22,6 +22,76 @@ impl Server {
             })
             .map(|j| (j.id.clone(), !j.terminal()))
     }
+    /// The cheap, in-loop half of a check request: validate and build its options.
+    pub(super) fn begin_check(&mut self, request: Request) -> Result<CheckCall> {
+        let Request::Check {
+            repo_path,
+            commit,
+            what,
+            priority,
+            labels,
+            session,
+            keep,
+            baseline,
+            fresh,
+            lane,
+            heavy,
+            timeout_ms,
+            max_memory_bytes,
+        } = request
+        else {
+            anyhow::bail!("not a check request");
+        };
+        validate_tags(&labels, session.as_deref())?;
+        if let Some(s) = &session {
+            self.touch_session(s);
+        }
+        Ok(CheckCall {
+            repo_path,
+            commit,
+            what,
+            fresh,
+            opts: CheckOptions {
+                pin_host: None,
+                priority,
+                labels,
+                session,
+                keep,
+                want_baseline: baseline.unwrap_or(true) && lane.is_none(),
+                for_job: None,
+                heavy,
+                timeout_ms,
+                max_memory_bytes,
+            },
+            lane,
+        })
+    }
+    /// Queue a prepared check, or answer with the existing run of the same check.
+    pub(super) fn finish_check(&mut self, p: PreparedCheck) -> Result<Value> {
+        // A lane job acts on shared state: it always runs, after any job before it.
+        let existing = self
+            .existing_check(&p.plan.key)
+            .filter(|(_, in_flight)| p.plan.lane.is_none() && (*in_flight || !p.fresh));
+        let (path, ref_id) = (p.plan.repo.path.clone(), p.id.clone());
+        let (id, joined, cached) = match existing {
+            Some((id, joined)) => {
+                drop_ref(path, ref_id);
+                (id, joined, !joined)
+            }
+            None => match self.insert_check(p.id, p.plan, &p.cfg, p.opts) {
+                Ok(id) => (id, false, false),
+                Err(e) => {
+                    drop_ref(path, ref_id);
+                    return Err(e);
+                }
+            },
+        };
+        let mut v = self.snapshot(&id)?;
+        v["joined"] = json!(joined);
+        v["cached"] = json!(cached);
+        Ok(v)
+    }
+    /// Queue a follow-up check (baseline, re-run) from inside the loop.
     pub(super) fn enqueue_check(
         &mut self,
         plan: crate::checks::Plan,
@@ -29,11 +99,23 @@ impl Server {
         opts: CheckOptions,
     ) -> Result<String> {
         let id = uuid::Uuid::new_v4().to_string();
+        create_ref(&plan, &id)?;
+        let path = plan.repo.path.clone();
+        self.insert_check(id.clone(), plan, cfg, opts)
+            .inspect_err(|_| drop_ref(path, id))
+    }
+    /// Store a check whose source ref exists.
+    fn insert_check(
+        &mut self,
+        id: String,
+        plan: crate::checks::Plan,
+        cfg: &crate::checks::RepoConfig,
+        opts: CheckOptions,
+    ) -> Result<String> {
         let dir = self.dir(&id);
         native::private_dir(&dir)?;
         native::private_dir(&dir.join("work"))?;
         let reference = crate::checks::job_ref(&id);
-        let git = |args: &[&str]| crate::checks::git(&plan.repo.path, args).map(|_| ());
         let cache = self
             .state
             .join("repos")
@@ -134,16 +216,8 @@ impl Server {
         {
             anyhow::bail!("refused by {rule}: {reason}");
         }
-        // A ref the job (or the remote helper) fetches the commit through; removed when it ends.
-        git(&[
-            "update-ref",
-            &crate::checks::job_ref(&id),
-            &plan.repo.commit,
-        ])?;
-        if let Err(e) = self.store.insert(&mut j, &format!("check-{id}"), &context) {
-            let _ = git(&["update-ref", "-d", &crate::checks::job_ref(&id)]);
-            return Err(e);
-        }
+        self.store
+            .insert(&mut j, &format!("check-{id}"), &context)?;
         self.jobs.push(j);
         Ok(id)
     }
@@ -154,10 +228,7 @@ impl Server {
             return Ok(());
         };
         let id = self.jobs[i].id.clone();
-        let _ = crate::checks::git(
-            &meta.repo_path,
-            &["update-ref", "-d", &crate::checks::job_ref(&id)],
-        );
+        drop_ref(meta.repo_path.clone(), id.clone());
         if self.jobs[i].state != JobState::Failed {
             return Ok(());
         }
@@ -334,4 +405,67 @@ pub(super) struct CheckOptions {
     pub(super) heavy: Option<bool>,
     pub(super) timeout_ms: Option<u64>,
     pub(super) max_memory_bytes: Option<u64>,
+}
+
+/// A check request after validation, before the git work.
+pub(super) struct CheckCall {
+    repo_path: String,
+    commit: Option<String>,
+    what: String,
+    lane: Option<String>,
+    fresh: bool,
+    opts: CheckOptions,
+}
+
+/// A check whose repository work is done: planned, with its source ref created.
+pub(super) struct PreparedCheck {
+    id: String,
+    plan: crate::checks::Plan,
+    cfg: crate::checks::RepoConfig,
+    fresh: bool,
+    opts: CheckOptions,
+}
+
+/// The slow half of a check request: git in the caller's repository. It runs off the
+/// daemon's loop (a worker thread per request), so a slow repository delays only its caller.
+pub(super) fn prepare_check(
+    repos: &[crate::checks::RepoConfig],
+    c: CheckCall,
+) -> Result<PreparedCheck> {
+    let repo = crate::checks::resolve_repo(&c.repo_path, c.commit.as_deref())?;
+    let cfg = crate::checks::RepoConfig::find(repos, &repo.url)
+        .with_context(|| format!("no [[repos]] entry matches {}", repo.url))?
+        .clone();
+    let mut plan = crate::checks::plan(repo, &cfg, &crate::checks::What::parse(&c.what)?)?;
+    if let Some(name) = &c.lane {
+        plan = plan.in_lane(&cfg, name)?;
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    create_ref(&plan, &id)?;
+    Ok(PreparedCheck {
+        id,
+        plan,
+        cfg,
+        fresh: c.fresh,
+        opts: c.opts,
+    })
+}
+
+/// The ref the job (or the remote helper) fetches the commit through; removed when it ends.
+fn create_ref(plan: &crate::checks::Plan, id: &str) -> Result<()> {
+    crate::checks::git(
+        &plan.repo.path,
+        &["update-ref", &crate::checks::job_ref(id), &plan.repo.commit],
+    )
+    .map(|_| ())
+}
+
+/// Remove a job's source ref without holding up the loop.
+fn drop_ref(repo_path: String, id: String) {
+    std::thread::spawn(move || {
+        let _ = crate::checks::git(
+            &repo_path,
+            &["update-ref", "-d", &crate::checks::job_ref(&id)],
+        );
+    });
 }
