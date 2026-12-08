@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.1.5 (unreleased)
+## v0.1.5 (2026-12-08)
 
 - Fix: a `check` request ran its git work (resolving the repository, planning, creating
   the source ref) on the daemon's single loop, so every other client waited for it; under
