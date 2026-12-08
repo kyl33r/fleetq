@@ -73,10 +73,35 @@ pub fn inherited_env() -> Result<std::collections::BTreeMap<String, String>> {
         .collect()
 }
 
+/// Connect, waiting while the daemon's listen queue is full: macOS refuses `connect` at once
+/// then (ECONNREFUSED or EAGAIN; Linux blocks). Nothing was sent, so any request may retry.
+/// A missing socket fails at once; a refused one is retried for up to 60 s.
+pub fn connect(socket: &Path) -> Result<UnixStream> {
+    let since = std::time::Instant::now();
+    let mut pause = Duration::from_millis(20);
+    loop {
+        match UnixStream::connect(socket) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::ConnectionRefused
+                ) && since.elapsed() < Duration::from_secs(60) =>
+            {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_secs(1));
+            }
+            other => {
+                return other.with_context(|| {
+                    format!("connect {}; start fleetq server first", socket.display())
+                })
+            }
+        }
+    }
+}
+
 pub fn rpc(socket: &Path, request: Request) -> Result<serde_json::Value> {
     let data = encode_request(request)?;
-    let mut stream = UnixStream::connect(socket)
-        .with_context(|| format!("connect {}; start fleetq server first", socket.display()))?;
+    let mut stream = connect(socket)?;
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     stream.write_all(&data)?;
@@ -134,5 +159,45 @@ pub fn outcome_exit(value: &serde_json::Value) -> i32 {
             .unwrap_or(1),
         Some(state) => state.exit_code().unwrap_or(126),
         None => 126,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn connect_waits_out_a_full_listen_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        // Fill the listen queue (macOS then refuses; Linux makes connect wait).
+        let mut held = Vec::new();
+        for _ in 0..512 {
+            match UnixStream::connect(&path) {
+                Ok(s) => held.push(s),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    break
+                }
+                Err(e) => panic!("{e}"),
+            }
+            if held.len() > 300 {
+                break;
+            }
+        }
+        let drain = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            for _ in 0..held.len() + 1 {
+                let _ = listener.accept();
+            }
+        });
+        assert!(connect(&path).is_ok());
+        drain.join().unwrap();
     }
 }

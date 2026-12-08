@@ -18,6 +18,10 @@
   `incomplete server response` or `Resource temporarily unavailable` when the daemon was
   busy or restarting, before the job ended. Read-only calls now retry transport failures
   for up to 5 minutes, so waits also ride out daemon upgrades.
+- Fix: any call failed at once when the daemon's listen queue was full (macOS refuses
+  `connect` then, with ECONNREFUSED or EAGAIN, which callers saw as `Resource temporarily
+  unavailable`). Connect now waits that out for up to 60 s; a missing socket still fails
+  at once.
 - The daemon answers every request that arrived whole, even after a slow loop (it used to
   drop connections older than 10 s unread), drops answered connections their client
   never reads after 60 s, and logs requests that take over 2 s.
