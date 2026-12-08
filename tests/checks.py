@@ -51,6 +51,7 @@ def make_broken_repo(root):
     git(repo, "config", "user.name", "t")
     git(repo, "remote", "add", "origin", "https://example.com/acme/broken.git")
     (repo / "README").write_text("x\n")
+    (repo / ".fake-version").write_text("1.0\n")
     git(repo, "add", "-A")
     git(repo, "commit", "-qm", "base")
     return repo
@@ -98,6 +99,7 @@ name = "broken"
 match = "example.com/acme/broken"
 base = "main"
 setup = ["fleetq-test-missing-tool install"]
+toolchain = [{{ name = "fake", version_file = ".fake-version", command = "echo 2.0" }}]
 [repos.checks.typecheck]
 run = "true"
 parser = "tsc"
@@ -228,6 +230,8 @@ def test_setup_failure(f, broken):
         d = r["data"]
         assert d["status"] == "setup_failed" and d["failed_in"] == "setup", r
         assert "setup failed" in r["summary"] and d["baseline"] is None, r
+        err = f.logs(d, "stderr").decode()
+        assert "== toolchain: fake is 2.0 here, but .fake-version pins 1.0" in err, err
         again = check(f, broken, "typecheck", labels=labels)
         assert again["id"] != first["id"] and again["cached"] is False, again
         result_when(f, again, lambda r: r["kind"] == "result")

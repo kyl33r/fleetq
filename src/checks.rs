@@ -80,6 +80,20 @@ pub struct RepoConfig {
     /// between jobs or that other jobs point at by path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lanes: Option<LaneConfig>,
+    /// Tool versions the checkout pins, verified before setup: a host whose tool differs
+    /// fails the check as a setup failure, with both versions in the log.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub toolchain: Vec<ToolchainCheck>,
+}
+
+/// One pinned tool: the first line of `version_file` (in the checkout) must equal the
+/// output of `command`. A checkout without the file is not checked.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ToolchainCheck {
+    pub name: String,
+    pub version_file: String,
+    pub command: String,
 }
 
 /// Where a repo's lanes live on a host and what a lane keeps between jobs.
@@ -112,6 +126,13 @@ fn default_tests() -> String {
 impl RepoConfig {
     pub fn validate(&self) -> Result<()> {
         Regex::new(&self.matches).with_context(|| format!("repos {}: match", self.name))?;
+        for t in &self.toolchain {
+            ensure!(
+                !t.name.is_empty() && !t.command.is_empty() && !t.version_file.is_empty(),
+                "repos {}: toolchain entries need name, version_file and command",
+                self.name
+            );
+        }
         if let Some(l) = &self.lanes {
             ensure!(
                 !l.root.is_empty(),
@@ -337,7 +358,7 @@ impl Plan {
                     .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)),
             "lane name {name:?}: use letters, digits, '.', '_' and '-'"
         );
-        self.script = lane_script(lanes, name, &cfg.setup, &self.command);
+        self.script = lane_script(lanes, name, cfg, &self.command);
         self.key = format!("{}-lane-{name}", &self.key[..16]);
         self.lane = Some(name.into());
         Ok(self)
@@ -387,7 +408,7 @@ pub fn plan(repo: RepoAt, cfg: &RepoConfig, what: &What) -> Result<Plan> {
     };
     let command = c.run.replace("{files}", &file_args);
     let heavy = c.heavy || c.heavy_over.is_some_and(|n| files.len() > n);
-    let script = checkout_script(&cfg.setup, &command);
+    let script = checkout_script(cfg, &command);
     let mut hasher = Sha256::new();
     for part in [
         &repo.url,
@@ -446,7 +467,7 @@ pub fn failed_in(stderr: impl std::io::BufRead, exit_code: Option<i32>) -> crate
 
 /// The job command. Expects `FLEETQ_REPO_CACHE` (a bare repository on the running host),
 /// `FLEETQ_COMMIT`, and optionally `FLEETQ_SOURCE` + `FLEETQ_REF` to fetch the commit from.
-pub fn checkout_script(setup: &[String], command: &str) -> String {
+pub fn checkout_script(cfg: &RepoConfig, command: &str) -> String {
     let mut s = String::from(CACHE_PREAMBLE);
     s.push_str(
         r#"wt="$PWD/wt"
@@ -455,7 +476,7 @@ trap 'cd /; git -C "$cache" worktree remove --force "$wt" >/dev/null 2>&1 || rm 
 cd "$wt"
 "#,
     );
-    push_steps(&mut s, setup, command);
+    push_steps(&mut s, cfg, command);
     s
 }
 
@@ -469,7 +490,7 @@ if [ -n "${FLEETQ_SOURCE:-}" ]; then git -C "$cache" fetch -q "$FLEETQ_SOURCE" "
 /// commit, its stash paths moved aside and everything else untracked (but `keep`)
 /// cleaned. An existing clone from elsewhere is reused: the commit is fetched from the
 /// cache by path.
-pub fn lane_script(lanes: &LaneConfig, name: &str, setup: &[String], command: &str) -> String {
+pub fn lane_script(lanes: &LaneConfig, name: &str, cfg: &RepoConfig, command: &str) -> String {
     let under_home = |p: &str| {
         if p.starts_with('/') || p.starts_with("~/") {
             crate::hosts::shell_word(p)
@@ -509,12 +530,28 @@ cd "$lane"
             .map(|k| format!(" -e {}", quote(k)))
             .collect::<String>(),
     ));
-    push_steps(&mut s, setup, command);
+    push_steps(&mut s, cfg, command);
     s
 }
 
-fn push_steps(s: &mut String, setup: &[String], command: &str) {
-    for step in setup {
+fn push_steps(s: &mut String, cfg: &RepoConfig, command: &str) {
+    for t in &cfg.toolchain {
+        s.push_str(&format!(
+            r#"if [ -f {file} ]; then
+  want=$(head -n 1 {file} | tr -d ' \r')
+  have=$({command} 2>/dev/null | head -n 1 | tr -d ' \r' || true)
+  if [ "$want" != "$have" ]; then
+    printf '== toolchain: %s is %s here, but %s pins %s\n' {name} "${{have:-missing}}" {file} "$want" >&2
+    exit 1
+  fi
+fi
+"#,
+            file = quote(&t.version_file),
+            name = quote(&t.name),
+            command = t.command,
+        ));
+    }
+    for step in &cfg.setup {
         s.push_str(&format!(
             "printf '%s\\n' {} >&2\n{step}\n",
             quote(&format!("== setup: {step}"))

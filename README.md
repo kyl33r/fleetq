@@ -325,7 +325,9 @@ The tables:
   work is not held behind background load.
 - `[[rules]]`: `name`, `when`, and one of `require`, `prefer`, `refuse`, `external`.
 - `[[repos]]`: `name`, `match`, `base`, `setup`, `labels`, `touched`, `tests_check`,
-  `lanes` (`root`, `stash`, `stash_dir`, `keep`), and
+  `lanes` (`root`, `stash`, `stash_dir`, `keep`), `toolchain` (each `name`,
+  `version_file`, `command`: the checkout's pinned version must equal the command's
+  output, or the check fails as `setup_failed` with both versions), and
   `[repos.checks.<name>]` with `run`, `parser` (`tsc`, `bun`, `cargo`, `generic`),
   `heavy`, `heavy_over`, `timeout`, `memory`.
 

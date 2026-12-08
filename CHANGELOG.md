@@ -10,6 +10,10 @@
 - A blocking queue head (aged past `aging_ms`, or an emergency) that cannot start now
   holds only the hosts it could run on. Before, it held every host: a job waiting for a
   busy Mac also stopped jobs pinned to an idle Linux box.
+- `[[repos.toolchain]]`: pinned tool versions (for example `.bun-version` against
+  `bun --version`) are checked after checkout, before setup. A host with another
+  version fails the check as `setup_failed`, naming both versions, instead of running
+  the check under the wrong tool.
 - `max_load_high` per host: the load limit for high-priority and emergency jobs, so
   urgent work is not held behind background load such as indexing.
 - Host hooks take `at = "dispatch"`: `on_start` runs as soon as a remote job is placed,
