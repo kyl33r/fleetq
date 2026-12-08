@@ -320,6 +320,9 @@ The tables:
 - `[[hosts]]`: `name`, `ssh`, `ssh_options`, `bin`, `root`, `tags`, `runners`,
   `heavy_runners`, `memory_cap`, `max_load`, `max_load_high`, `min_free_disk`,
   `[hosts.env]`, and `[[hosts.hooks]]` with `name`, `when`, `at`, `on_start`, `on_end`.
+  `setup_env_from` (ssh hosts) maps a variable name to a command run on that host just
+  before a repo's setup; its output is the variable's value for the setup steps of repos
+  that list it in `setup_env`, never logged, and unset before the check.
   `max_load` (default: the core count) holds new jobs while the 1-minute load is at or
   above it; `max_load_high` is the limit for high-priority and emergency jobs, so urgent
   work is not held behind background load.
@@ -327,7 +330,8 @@ The tables:
 - `[[repos]]`: `name`, `match`, `base`, `setup`, `labels`, `touched`, `tests_check`,
   `lanes` (`root`, `stash`, `stash_dir`, `keep`), `toolchain` (each `name`,
   `version_file`, `command`: the checkout's pinned version must equal the command's
-  output, or the check fails as `setup_failed` with both versions), and
+  output, or the check fails as `setup_failed` with both versions), `setup_env`
+  (variables the setup steps get from the host's `setup_env_from`), and
   `[repos.checks.<name>]` with `run`, `parser` (`tsc`, `bun`, `cargo`, `generic`),
   `heavy`, `heavy_over`, `timeout`, `memory`.
 

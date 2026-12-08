@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.1.4 (unreleased)
+
+- Fix: a check whose script hit an expansion error (for example an unset variable under
+  `set -u`) could report `passed` on macOS, whose /bin/sh exits 0 after such an error
+  when an EXIT trap runs. Setup and the check now run in a subshell whose status is the
+  job's.
+- `setup_env_from` per ssh host and `setup_env` per repo: a repo's setup steps get
+  variables whose values come from commands run on that host just before setup (a
+  token from the host's keychain, say). Only the command travels; the value is never
+  logged and is unset before the check runs. Hosts without one leave the variable
+  unset, so setup can fall back.
+- Each checkout prunes stale worktree registrations in the host's repo cache first.
+
 ## v0.1.3 (2026-12-08)
 
 - A check that fails before its command runs (sync, checkout or repo `setup`), or whose

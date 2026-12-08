@@ -149,6 +149,12 @@ fn run_job(host: &HostConfig, mut spec: RunSpec, local_dir: &Path) -> Result<i32
         env.insert("LOGNAME".into(), user.into());
     }
     env.extend(host.env.clone());
+    for (name, command) in &host.setup_env_from {
+        env.insert(
+            format!("{}{name}", crate::checks::ENV_FROM_PREFIX),
+            command.clone(),
+        );
+    }
     if let Some(source) = env.remove("FLEETQ_SOURCE") {
         // A check: send the commit into a bare cache on the host, then fetch from there.
         let reference = env

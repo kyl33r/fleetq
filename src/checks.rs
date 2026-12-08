@@ -84,7 +84,15 @@ pub struct RepoConfig {
     /// fails the check as a setup failure, with both versions in the log.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub toolchain: Vec<ToolchainCheck>,
+    /// Variables the setup steps get from the running host's `setup_env_from`, and only
+    /// they: the values are unset before the check runs. A host without one leaves it
+    /// unset, so setup can fall back (`if [ -n "${NPM_TOKEN:-}" ]; then …; else …; fi`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setup_env: Vec<String>,
 }
+
+/// Job variables carrying a host's `setup_env_from` commands (`<prefix><NAME>`).
+pub const ENV_FROM_PREFIX: &str = "FLEETQ_ENV_FROM_";
 
 /// One pinned tool: the first line of `version_file` (in the checkout) must equal the
 /// output of `command`. A checkout without the file is not checked.
@@ -126,6 +134,15 @@ fn default_tests() -> String {
 impl RepoConfig {
     pub fn validate(&self) -> Result<()> {
         Regex::new(&self.matches).with_context(|| format!("repos {}: match", self.name))?;
+        for name in &self.setup_env {
+            ensure!(
+                !name.is_empty()
+                    && !name.starts_with(|c: char| c.is_ascii_digit())
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                "repos {}: setup_env {name:?} is not a variable name",
+                self.name
+            );
+        }
         for t in &self.toolchain {
             ensure!(
                 !t.name.is_empty() && !t.command.is_empty() && !t.version_file.is_empty(),
@@ -484,6 +501,7 @@ const CACHE_PREAMBLE: &str = r#"set -eu
 cache="$FLEETQ_REPO_CACHE"
 [ -d "$cache" ] || git init -q --bare "$cache"
 if [ -n "${FLEETQ_SOURCE:-}" ]; then git -C "$cache" fetch -q "$FLEETQ_SOURCE" "+$FLEETQ_REF:$FLEETQ_REF"; fi
+git -C "$cache" worktree prune
 "#;
 
 /// The job command for a lane: a persistent clone under the lane root, moved to the
@@ -534,7 +552,10 @@ cd "$lane"
     s
 }
 
+/// The toolchain checks, setup and the check, in a subshell whose status is the job's:
+/// some shells (macOS /bin/sh) exit 0 after an expansion error when an EXIT trap runs.
 fn push_steps(s: &mut String, cfg: &RepoConfig, command: &str) {
+    s.push_str("set +e\n(\nset -eu\n");
     for t in &cfg.toolchain {
         s.push_str(&format!(
             r#"if [ -f {file} ]; then
@@ -551,16 +572,25 @@ fi
             command = t.command,
         ));
     }
+    for name in &cfg.setup_env {
+        s.push_str(&format!(
+            "if [ -n \"${{{ENV_FROM_PREFIX}{name}:-}}\" ]; then {name}=$(/bin/sh -c \"${ENV_FROM_PREFIX}{name}\" 2>/dev/null) || {name}=; export {name}; fi\n"
+        ));
+    }
     for step in &cfg.setup {
         s.push_str(&format!(
             "printf '%s\\n' {} >&2\n{step}\n",
             quote(&format!("== setup: {step}"))
         ));
     }
+    for name in &cfg.setup_env {
+        s.push_str(&format!("unset {name} {ENV_FROM_PREFIX}{name}\n"));
+    }
     s.push_str(&format!(
         "printf '%s\\n' {} >&2\n{command}\n",
         quote(&format!("{CHECK_MARKER}{command}"))
     ));
+    s.push_str(")\nexit $?\n");
 }
 
 #[cfg(test)]

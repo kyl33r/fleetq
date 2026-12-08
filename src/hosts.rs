@@ -55,6 +55,11 @@ pub struct HostConfig {
     /// (for example a PATH that includes ~/.cargo/bin).
     #[serde(default)]
     pub env: std::collections::BTreeMap<String, String>,
+    /// Values a repo's setup may ask for (`setup_env`), each from a command run on this
+    /// host just before setup: `{ NPM_TOKEN = "security find-generic-password -s npm -w" }`.
+    /// Only the command travels; the value exists only in the setup steps' environment.
+    #[serde(default)]
+    pub setup_env_from: std::collections::BTreeMap<String, String>,
     /// Commands this host runs when a matching job starts and ends (see `hooks`).
     #[serde(default)]
     pub hooks: Vec<crate::hooks::HookConfig>,
@@ -83,6 +88,7 @@ impl HostConfig {
             memory_cap: None,
             max_load: None,
             max_load_high: None,
+            setup_env_from: Default::default(),
             min_free_disk: None,
             env: Default::default(),
             hooks: Vec::new(),

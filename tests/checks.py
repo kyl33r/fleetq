@@ -71,6 +71,7 @@ max_load = 1000
 ssh = "far-host"
 bin = "{remote_bin}"
 runners = 2
+setup_env_from = {{ DEMO_SECRET = "echo s3cret-value" }}
 [[rules]]
 name = "far-only"
 when = {{ labels = "far" }}
@@ -85,6 +86,8 @@ name = "demo"
 match = "example.com/acme/demo"
 base = "main"
 lanes = {{ root = "{lanes}", stash = [".eval-artifacts", "deep/run.db"] }}
+setup_env = ["DEMO_SECRET"]
+setup = ['if [ "$(printf %s "${{DEMO_SECRET:-}}" | wc -c | tr -d " ")" = 12 ]; then echo "setup has the host value" >&2; else echo "setup has no host value" >&2; fi']
 [repos.checks.typecheck]
 run = "sh typecheck.sh"
 parser = "tsc"
@@ -154,6 +157,9 @@ def test(f, repo):
     ran = check(f, repo, "run:test -f errors.txt && echo ran", baseline=False)
     r = result_when(f, ran, lambda r: r["kind"] == "result")
     assert r["data"]["status"] == "passed" and r["data"]["check"]["check"] == "run", r
+    unset_var = check(f, repo, "run:echo ${FLEETQ_TEST_UNSET_VARIABLE}", baseline=False)
+    r = result_when(f, unset_var, lambda r: r["kind"] == "result")
+    assert r["data"]["status"] == "failed" and r["data"]["exit_code"] != 0, r
     bad = check(f, repo, "run:exit 3")
     r = result_when(f, bad, lambda r: r["kind"] == "result")
     assert r["data"]["status"] == "failed" and r["data"]["baseline"]["state"] == "not_comparable", r
@@ -223,6 +229,19 @@ def test_lanes(f, repo, lanes):
     print("PASS: lanes run on remote hosts; lane names cannot be paths", flush=True)
 
 
+def test_setup_env(f, repo):
+    probe = 'run:if [ -z "${DEMO_SECRET:-}${FLEETQ_ENV_FROM_DEMO_SECRET:-}" ]; then echo check-sees-nothing; fi'
+    far = check(f, repo, probe, labels=["far"], baseline=False)
+    r = result_when(f, far, lambda r: r["kind"] == "result")
+    out, err = f.logs(r["data"]).decode(), f.logs(r["data"], "stderr").decode()
+    assert r["data"]["status"] == "passed" and "setup has the host value" in err, err
+    assert "check-sees-nothing" in out and "s3cret-value" not in out + err, (out, err)
+    here = check(f, repo, probe, labels=["here"], baseline=False)
+    r = result_when(f, here, lambda r: r["kind"] == "result")
+    assert "setup has no host value" in f.logs(r["data"], "stderr").decode(), r
+    print("PASS: setup_env reaches setup only, from the host that defines it, never logged", flush=True)
+
+
 def test_setup_failure(f, broken):
     for labels in ([], ["far"]):
         first = check(f, broken, "typecheck", labels=labels, fresh=True)
@@ -259,6 +278,7 @@ if __name__ == "__main__":
         test(fixture, repo)
         test_setup_failure(fixture, broken)
         test_lanes(fixture, repo, tmp / "lanes")
+        test_setup_env(fixture, repo)
     except BaseException:
         print((fixture.root / "server.log").read_text(), file=sys.stderr)
         raise
