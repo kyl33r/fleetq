@@ -243,25 +243,31 @@ impl Pipeline {
         self.limit.iter().all(|l| l.allow(job, host).passed())
     }
 
-    /// The next job to start and where, or None when nothing may start now. A blocking
-    /// candidate that cannot start holds the hosts it could run on: nothing behind it
-    /// starts there, but work for other hosts still does.
+    /// The next job to start and where, or None when nothing may start now. A job that
+    /// cannot start holds the hosts it could run on against younger jobs of its timeout
+    /// bucket (FIFO per host, so a big job is not starved by small ones); a blocking one
+    /// holds them against everything. Work for other hosts still starts.
     pub fn next(&self, jobs: &[Job], hosts: &[HostView], now_ms: u64) -> Option<Placement> {
         let mut held = vec![false; hosts.len()];
+        let mut held_in_bucket: BTreeMap<(bool, u64), Vec<bool>> = BTreeMap::new();
         for c in self.order.candidates(jobs, now_ms) {
             let job = &jobs[c.index];
+            let bucket = held_in_bucket
+                .entry(lane(job))
+                .or_insert_with(|| vec![false; hosts.len()]);
             let ranked = self.ranked_hosts(job, hosts);
             if let Some(&host) = ranked
                 .iter()
-                .find(|h| !held[**h] && self.fits(job, &hosts[**h]))
+                .find(|h| !held[**h] && !bucket[**h] && self.fits(job, &hosts[**h]))
             {
                 return Some(Placement {
                     index: c.index,
                     host,
                 });
             }
-            if c.blocking {
-                for h in ranked {
+            for &h in &ranked {
+                bucket[h] = true;
+                if c.blocking {
                     held[h] = true;
                 }
             }
@@ -278,9 +284,10 @@ fn lane(j: &Job) -> (bool, u64) {
     }
 }
 
-/// fleetq's ordering. Only FIFO heads of each timeout bucket are eligible. The oldest head past
-/// `aging_ms` goes first and blocks; otherwise an emergency head goes first and blocks. The
-/// other heads follow, shortest bucket first, and never block each other.
+/// fleetq's ordering. The oldest head (per timeout bucket) past `aging_ms` goes first and
+/// blocks; otherwise an emergency head goes first and blocks. Every other queued job follows,
+/// shortest bucket first, oldest first, and never blocks: a job that cannot run on any host
+/// now (a busy heavy slot, a pinned host that is full) does not hold the jobs behind it.
 pub struct BucketOrder {
     pub aging_ms: u64,
 }
@@ -319,7 +326,12 @@ impl BucketOrder {
             .filter(|i| now_ms.saturating_sub(jobs[*i].submitted_at_ms) >= self.aging_ms)
             .min_by_key(|i| jobs[*i].sequence);
         let first = aged.or_else(|| heads.iter().copied().find(|i| jobs[*i].emergency));
-        let mut ordinary: Vec<usize> = heads.into_iter().filter(|i| Some(*i) != first).collect();
+        let mut ordinary: Vec<usize> = jobs
+            .iter()
+            .enumerate()
+            .filter(|(i, j)| j.queued() && include(j) && Some(*i) != first)
+            .map(|(i, _)| i)
+            .collect();
         ordinary.sort_by_key(|i| (jobs[*i].queue_limit_ms, jobs[*i].sequence));
         first
             .map(|index| Candidate {
@@ -648,6 +660,19 @@ mod tests {
                 Verdict::reject("label", "not this host")
             }
         }
+    }
+    #[test]
+    fn a_job_behind_an_unplaceable_one_in_its_bucket_still_starts() {
+        let p = pipeline(vec![Box::new(OnLabelledHost)], Vec::new());
+        // Same bucket: the older job needs host a (full), the younger one host b.
+        let mut jobs = [job(1, 10), job(2, 10)];
+        jobs[0].labels = vec!["a".into()];
+        jobs[1].labels = vec!["b".into()];
+        let hosts = [host("a", 1, 100), host("b", 0, 100)];
+        assert_eq!(
+            p.next(&jobs, &hosts, 0),
+            Some(Placement { index: 1, host: 1 })
+        );
     }
     #[test]
     fn a_blocked_head_holds_only_its_own_hosts() {

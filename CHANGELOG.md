@@ -2,6 +2,11 @@
 
 ## v0.1.5 (2026-12-08)
 
+- Fix: only the oldest job of each timeout bucket could start, so a head that could not
+  run anywhere now (a busy heavy slot on its pinned host) held every job behind it, even
+  jobs for idle hosts: 14 jobs sat queued with a host free. Every queued job is now a
+  candidate. A job that cannot start holds the hosts it could use only against younger
+  jobs of its own bucket (FIFO per host is kept, so big jobs are not starved).
 - Fix: a `check` request ran its git work (resolving the repository, planning, creating
   the source ref) on the daemon's single loop, so every other client waited for it; under
   memory pressure on the coordinator each git spawn took seconds (stalls of 3-6 s
