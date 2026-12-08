@@ -298,4 +298,16 @@ mod tests {
         let mut too_long = vec![job(4, 700000, 1, false)];
         assert!(crate::server::reconcile(&mut too_long, &c).is_err());
     }
+    #[test]
+    fn queued_jobs_are_checked_against_the_hosts_not_the_coordinator() {
+        let mut c = config();
+        let big = c.memory_cap_bytes + 1;
+        assert!(crate::server::reconcile(&mut [job(1, 500, big, false)], &c).is_err());
+        let mut remote = crate::hosts::HostConfig::local("big-box", 1);
+        remote.ssh = Some("big-box".into());
+        remote.memory_cap = Some(format!("{}", big * 2));
+        c.hosts = vec![crate::hosts::HostConfig::local("here", 1), remote];
+        assert!(crate::server::reconcile(&mut [job(1, 500, big, false)], &c).is_ok());
+        assert!(crate::server::reconcile(&mut [job(1, 500, big * 3, false)], &c).is_err());
+    }
 }

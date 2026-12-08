@@ -12,6 +12,9 @@
   logged and is unset before the check runs. Hosts without one leave the variable
   unset, so setup can fall back.
 - Each checkout prunes stale worktree registrations in the host's repo cache first.
+- Fix: with `[[hosts]]`, the daemon refused to start when a queued job's memory exceeded
+  the coordinator's own budget (its RAM × 3/4), though the job runs on a bigger host. Queued
+  jobs now need to fit one configured host.
 
 ## v0.1.3 (2026-12-08)
 

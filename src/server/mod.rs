@@ -196,9 +196,24 @@ fn queue_estimate(
 }
 
 pub fn reconcile(jobs: &mut [Job], cfg: &Config) -> Result<()> {
+    // With hosts, a queued job needs to fit one of them, not this machine: placement checks
+    // each host's budget (a host without memory_cap is probed later, so it never refuses).
+    let budget = if cfg.hosts.is_empty() {
+        cfg.memory_cap_bytes
+    } else {
+        cfg.hosts
+            .iter()
+            .map(|h| match &h.memory_cap {
+                Some(c) => crate::config::bytes(c).unwrap_or(0),
+                None if h.is_local() => cfg.memory_cap_bytes,
+                None => u64::MAX,
+            })
+            .max()
+            .unwrap_or(cfg.memory_cap_bytes)
+    };
     for j in jobs.iter_mut().filter(|j| j.queued()) {
         ensure!(
-            j.max_memory_bytes <= cfg.memory_cap_bytes,
+            j.max_memory_bytes <= budget,
             "queued job {} exceeds new memory budget",
             j.id
         );
