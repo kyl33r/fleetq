@@ -48,6 +48,7 @@ impl Server {
                     free_memory: cap.saturating_sub(reserved),
                     facts,
                     max_load: h.max_load,
+                    max_load_high: h.max_load_high,
                     min_free_disk: h
                         .min_free_disk
                         .as_deref()

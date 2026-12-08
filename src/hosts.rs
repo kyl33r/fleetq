@@ -44,6 +44,10 @@ pub struct HostConfig {
     /// Start no job while the 1-minute load average is at or above this. Default: core count.
     #[serde(default)]
     pub max_load: Option<f64>,
+    /// The load limit for high-priority and emergency jobs, so urgent work is not held
+    /// behind background load (indexing, another tool's scan). Default: `max_load`.
+    #[serde(default)]
+    pub max_load_high: Option<f64>,
     /// Start no job while free disk under `root` is below this (`15GiB`).
     #[serde(default)]
     pub min_free_disk: Option<String>,
@@ -78,6 +82,7 @@ impl HostConfig {
             heavy_runners: None,
             memory_cap: None,
             max_load: None,
+            max_load_high: None,
             min_free_disk: None,
             env: Default::default(),
             hooks: Vec::new(),

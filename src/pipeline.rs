@@ -52,6 +52,8 @@ pub struct HostView {
     /// room limits).
     pub facts: Option<Result<crate::hosts::Facts, String>>,
     pub max_load: Option<f64>,
+    /// The load limit for high-priority and emergency jobs; None: `max_load`.
+    pub max_load_high: Option<f64>,
     pub min_free_disk: Option<u64>,
 }
 impl HostView {
@@ -68,6 +70,7 @@ impl HostView {
             free_memory,
             facts: None,
             max_load: None,
+            max_load_high: None,
             min_free_disk: None,
         }
     }
@@ -425,7 +428,12 @@ impl Limit for Room {
             Some(Err(e)) => return Verdict::reject("room", format!("host unreachable: {e}")),
             Some(Ok(f)) => f,
         };
-        let max_load = host.max_load.unwrap_or(facts.cores as f64);
+        let urgent = job.emergency || job.priority == Priority::High;
+        let max_load = urgent
+            .then_some(host.max_load_high)
+            .flatten()
+            .or(host.max_load)
+            .unwrap_or(facts.cores as f64);
         if facts.load1 >= max_load {
             return Verdict::reject(
                 "room",
@@ -618,5 +626,33 @@ mod tests {
         // An emergency head that does not fit blocks everything behind it.
         jobs[0].emergency = true;
         assert_eq!(p.next(&jobs, &[host("a", 0, 100)], 0), None);
+    }
+    #[test]
+    fn urgent_jobs_use_the_high_load_limit() {
+        let busy = HostView {
+            facts: Some(Ok(crate::hosts::Facts {
+                cores: 10,
+                load1: 16.5,
+                available_memory_bytes: 1 << 40,
+                free_disk_bytes: 1 << 40,
+                ..Default::default()
+            })),
+            max_load: Some(16.0),
+            max_load_high: Some(24.0),
+            ..host("mini", 0, 1 << 40)
+        };
+        let mut normal = job(1, 1);
+        assert!(!Room.allow(&normal, &busy).passed());
+        normal.priority = Priority::High;
+        assert!(Room.allow(&normal, &busy).passed());
+        let mut emergency = job(2, 1);
+        emergency.emergency = true;
+        assert!(Room.allow(&emergency, &busy).passed());
+        // Without max_load_high, urgent jobs keep the ordinary limit.
+        let plain = HostView {
+            max_load_high: None,
+            ..busy
+        };
+        assert!(!Room.allow(&normal, &plain).passed());
     }
 }
