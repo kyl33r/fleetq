@@ -71,11 +71,14 @@ pub fn run(host_json: &str, local_dir: &Path) -> Result<i32> {
     let host: HostConfig = serde_json::from_str(host_json).context("host configuration")?;
     let mut spec: RunSpec = serde_json::from_slice(&std::fs::read(local_dir.join(REMOTE_SPEC))?)
         .context("remote spec")?;
-    // Dispatch hooks start now, before the sync; the rest run in the remote supervisor.
-    let (dispatch, start): (Vec<HookSpec>, Vec<HookSpec>) = std::mem::take(&mut spec.hooks)
-        .into_iter()
-        .partition(|h| h.at == HookAt::Dispatch);
-    spec.hooks = start;
+    // Dispatch hooks start now, before the sync, in a holder; the rest run in the remote
+    // supervisor. Without a holder (an older fleetq on the host, say) they run at start.
+    let dispatch: Vec<HookSpec> = spec
+        .hooks
+        .iter()
+        .filter(|h| h.at == HookAt::Dispatch)
+        .cloned()
+        .collect();
     let hold = if dispatch.is_empty() {
         None
     } else {
@@ -84,24 +87,31 @@ pub fn run(host_json: &str, local_dir: &Path) -> Result<i32> {
             env: spec.hook_env.clone(),
         };
         Hold::start(&host, &hold_spec)
-            .map_err(|e| eprintln!("fleetq: dispatch hooks on {}: {e:#}", host.name))
+            .map_err(|e| {
+                eprintln!(
+                    "fleetq: dispatch hooks on {}: {e:#}; running them at start",
+                    host.name
+                )
+            })
             .ok()
     };
+    if hold.is_some() {
+        spec.hooks.retain(|h| h.at != HookAt::Dispatch);
+    }
     let result = run_job(&host, spec, local_dir);
     if let Some(hold) = hold {
         let state = std::fs::read(local_dir.join(REMOTE_RESULT))
             .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|v| v["state"].as_str().map(String::from))
-            .unwrap_or_else(|| {
+            .and_then(|b| serde_json::from_slice::<crate::model::Outcome>(&b).ok())
+            .map_or(
                 if result.is_err() {
                     "failed"
                 } else {
                     "interrupted"
-                }
-                .into()
-            });
-        hold.end(&state);
+                },
+                |o| o.state.as_str(),
+            );
+        hold.end(state);
     }
     result
 }
@@ -244,43 +254,61 @@ fn tempfile_path(prefix: &str) -> Result<String> {
     Ok(p.to_string_lossy().into_owned())
 }
 
+/// How long the holder may take to run its hooks' `on_start` (each bounded at 10 s).
+const HOLD_ACK_SECS: u64 = 30;
+
 /// A dispatch holder on the host (`fleetq __hold`): its process stands for the job from
 /// dispatch to end. Ending it sends the final state; if this side dies first, the dropped
 /// connection ends it as `interrupted`.
 struct Hold {
     child: Child,
-    input: Option<std::process::ChildStdin>,
+    input: std::process::ChildStdin,
 }
 impl Hold {
     fn start(host: &HostConfig, spec: &HoldSpec) -> Result<Self> {
         let mut child = ssh(host, &format!("{} __hold", shell_word(&host.bin)))?
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
             .context("start dispatch holder")?;
         let mut input = child.stdin.take().context("holder input")?;
+        let output = child.stdout.take().context("holder output")?;
         writeln!(input, "{}", serde_json::to_string(spec)?)?;
-        Ok(Self {
-            child,
-            input: Some(input),
-        })
-    }
-    fn end(mut self, state: &str) {
-        if let Some(mut input) = self.input.take() {
-            let _ = writeln!(input, "{state}");
+        // Wait for on_start, so the hooks ran before the sync starts.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let _ = std::io::BufRead::read_line(&mut std::io::BufReader::new(output), &mut line);
+            let _ = tx.send(line);
+        });
+        match rx.recv_timeout(Duration::from_secs(HOLD_ACK_SECS)) {
+            Ok(line) if line.trim() == crate::hooks::HELD => Ok(Self { child, input }),
+            got => {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("no acknowledgement from the holder: {got:?}")
+            }
         }
+    }
+    fn end(self, state: &str) {
+        let Self {
+            mut child,
+            mut input,
+        } = self;
+        let _ = writeln!(input, "{state}");
+        drop(input);
         // Each hook is bounded at 10 s; allow a few, then give up on the holder.
         let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
-            if !matches!(self.child.try_wait(), Ok(None)) {
+            if !matches!(child.try_wait(), Ok(None)) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
         eprintln!("fleetq: dispatch holder did not finish; leaving it");
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 

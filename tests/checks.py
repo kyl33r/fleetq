@@ -232,6 +232,10 @@ def test_setup_failure(f, broken):
         assert again["id"] != first["id"] and again["cached"] is False, again
         result_when(f, again, lambda r: r["kind"] == "result")
     print("PASS: a failure before the check ran is setup_failed, local and remote, and never reused", flush=True)
+    missing = check(f, broken.parent / "demo", "run:fleetq-test-missing-tool --version", baseline=False)
+    r = result_when(f, missing, lambda r: r["kind"] == "result")
+    assert r["data"]["status"] == "setup_failed" and r["data"]["exit_code"] == 127, r
+    print("PASS: a missing command in the check itself (exit 127) is setup_failed", flush=True)
 
 
 if __name__ == "__main__":

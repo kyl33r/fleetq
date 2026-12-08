@@ -241,9 +241,12 @@ pub struct HoldSpec {
     pub env: BTreeMap<String, String>,
 }
 
+/// The line `fleetq __hold` prints once its hooks' `on_start` ran.
+pub const HELD: &str = "held";
+
 /// `fleetq __hold`: read a [`HoldSpec`] line from stdin, run `on_start` with this process
-/// as FLEETQ_PID, then wait for the job's final state as the next line. End of input
-/// without one (the caller or its connection is gone) means `interrupted`.
+/// as FLEETQ_PID, print [`HELD`], then wait for the job's final state as the next line.
+/// End of input without one (the caller or its connection is gone) means `interrupted`.
 pub fn hold() -> Result<i32> {
     // The connection closing must not stop the holder before it runs `on_end`.
     unsafe {
@@ -252,7 +255,23 @@ pub fn hold() -> Result<i32> {
     let mut lines = std::io::stdin().lock().lines();
     let spec: HoldSpec =
         serde_json::from_str(&lines.next().context("no hold spec")??).context("hold spec")?;
-    start(&spec.hooks, &spec.env, std::process::id() as i32, now_ms());
+    // Stdout carries only the acknowledgement: the hooks' own output goes to stderr.
+    let ack = unsafe { libc::dup(1) };
+    anyhow::ensure!(ack >= 0, "dup stdout: {}", std::io::Error::last_os_error());
+    unsafe {
+        libc::dup2(2, 1);
+    }
+    start(
+        &spec.hooks,
+        &spec.env,
+        std::process::id() as i32,
+        crate::model::wall_ms(),
+    );
+    {
+        use std::{io::Write, os::fd::FromRawFd};
+        let mut ack = unsafe { std::fs::File::from_raw_fd(ack) };
+        let _ = writeln!(ack, "{HELD}");
+    }
     let state = match lines.next() {
         Some(Ok(s)) if !s.trim().is_empty() => s.trim().to_string(),
         _ => {
@@ -271,12 +290,6 @@ pub fn hold() -> Result<i32> {
     };
     end(&spec.hooks, &spec.env, &state);
     Ok(0)
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
 }
 
 #[cfg(test)]

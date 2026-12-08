@@ -2,19 +2,22 @@
 
 ## v0.1.3 (2026-12-08)
 
-- A check that fails before its command runs (sync, checkout or repo `setup`, such as
-  `bun: command not found`) is `setup_failed`, with `failed_in: "setup"`. It is never
-  reused from the cache and starts no baseline or re-run. Failures in the check itself
-  report `failed_in: "check"` and are cached as before.
+- A check that fails before its command runs (sync, checkout or repo `setup`), or whose
+  command is not found (exit 127, such as `bun: command not found`), is `setup_failed`,
+  with `failed_in: "setup"`. It is never reused from the cache and starts no baseline or
+  re-run. Failures in the check itself report `failed_in: "check"` and are cached as
+  before; a failure that was never classified (from an older daemon) runs again.
 - `max_load_high` per host: the load limit for high-priority and emergency jobs, so
   urgent work is not held behind background load such as indexing.
 - Host hooks take `at = "dispatch"`: `on_start` runs as soon as a remote job is placed,
   before the commit sync and setup, from a holder process that lives until the job
-  ends. A lock file written this way appears immediately and its pid stays live.
+  ends. A lock file written this way appears before the sync starts and its pid stays
+  live. A host whose fleetq lacks the holder runs those hooks at start instead.
 - Lanes: `[repos.lanes]` and `check --lane <name>` (CLI, MCP, RPC) run a check in a
   named, persistent checkout on the host. Each job moves the lane to its commit, stashes
   run stores, keeps `node_modules`, and cleans the rest; one job per lane at a time, never
-  cached. Existing clones at the lane path are reused.
+  cached. Existing clones at the lane path are reused. Lane jobs carry the label
+  `lane=<name>` for rules and hooks.
 
 ## v0.1.2 (2026-12-05)
 

@@ -147,7 +147,7 @@ Every CLI reply is one JSON line; MCP returns the same object. A result:
 - **status**: `passed`, `failed`, `passed_flaky`, `setup_failed`, or the watchdog state
   (`timed_out`, `memory_exceeded`, `stalled`, `oom_killed`), or `cancelled`.
 - **failed_in**: on a failure, `check` (the check's own command failed) or `setup` (the
-  sync, checkout or repo `setup` failed, so the check never ran). Only a check's own
+  sync, checkout or repo `setup` failed, or a command was not found: exit 127). Only a check's own
   verdict is cached; a setup failure runs again on the next request and starts no
   baseline or re-run.
 - **Failure keys** are stable across line shifts:
@@ -273,7 +273,8 @@ fleetq check 'run:bun run eval' --lane nightly --label mac
   path is reused.
 - One job per lane on a host at a time. A lane job always runs: it is never cached or
   joined, and starts no baseline or re-run.
-- Lanes are per host: pin lane work to one host with a label and a `require` rule.
+- Lanes are per host. A lane job carries the label `lane=<name>`, so one rule pins all
+  lane work: `when = { labels = "lane=.*" }`, `require = { host = "mac" }`.
 
 ## Safety
 

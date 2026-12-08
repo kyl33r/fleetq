@@ -13,9 +13,10 @@ impl Server {
             .filter(|j| j.check.as_ref().is_some_and(|c| c.key == key))
             .find(|j| match j.state {
                 JobState::Succeeded => true,
-                // A failure before the check ran says nothing about the commit.
+                // Only the check's own verdict says something about the commit; an
+                // unclassified failure (recovered, or from an older daemon) runs again.
                 JobState::Failed => {
-                    j.check.as_ref().and_then(|c| c.failed_in) != Some(FailedIn::Setup)
+                    j.check.as_ref().and_then(|c| c.failed_in) == Some(FailedIn::Check)
                 }
                 _ => !j.terminal(),
             })
@@ -56,6 +57,8 @@ impl Server {
             umask: Some(0o022),
         };
         let mut labels = plan.labels.clone();
+        // Rules and hooks can tell lane work apart (`when = { labels = "lane=.*" }`).
+        labels.extend(plan.lane.as_ref().map(|l| format!("lane={l}")));
         labels.extend(opts.labels);
         let heavy = opts.heavy.unwrap_or(plan.heavy);
         if heavy {
@@ -149,20 +152,24 @@ impl Server {
             &meta.repo_path,
             &["update-ref", "-d", &crate::checks::job_ref(&id)],
         );
-        if self.jobs[i].state == JobState::Failed {
-            let failed_in = crate::checks::failed_in(&self.job_output(&id));
-            meta.failed_in = Some(failed_in);
-            let mut j = self.jobs[i].clone();
-            j.check = Some(meta.clone());
-            self.store.save(&j)?;
-            self.jobs[i] = j;
-            // A baseline or re-run would fail the same way before running anything.
-            if failed_in == FailedIn::Setup {
-                return Ok(());
-            }
+        if self.jobs[i].state != JobState::Failed {
+            return Ok(());
         }
-        // A lane's next job may already have moved it: no baseline or re-run there.
-        if self.jobs[i].state != JobState::Failed || meta.for_job.is_some() || meta.lane.is_some() {
+        // The check marker goes to stderr, before the check's command.
+        let stderr = std::fs::File::open(self.dir(&id).join("stderr"))
+            .map(std::io::BufReader::new)
+            .ok();
+        let exit_code = self.jobs[i].outcome.as_ref().and_then(|o| o.exit_code);
+        let failed_in = match stderr {
+            Some(r) => crate::checks::failed_in(r, exit_code),
+            None => FailedIn::Setup,
+        };
+        meta.failed_in = Some(failed_in);
+        self.jobs[i].check = Some(meta.clone());
+        self.store.save(&self.jobs[i])?;
+        // A setup failure would fail the same way again; a lane's next job may already
+        // have moved it; a follow-up has no follow-ups.
+        if failed_in == FailedIn::Setup || meta.lane.is_some() || meta.for_job.is_some() {
             return Ok(());
         }
         let Some(cfg) = self

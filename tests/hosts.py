@@ -74,7 +74,7 @@ def submit(f, argv, labels, timeout_ms=10000):
                  context=dict(command=dict(kind="exec", argv=argv), cwd=str(f.root), env={}))
 
 
-def test(f, remote):
+def test(f, remote, old_bin):
     # A pinned job runs on the remote host; its output comes back into local logs.
     job = submit(f, ["/bin/sh", "-c", "echo hello from $HOME; pwd"], ["far"])
     result = f.wait(job, timeout=30)
@@ -205,6 +205,21 @@ def test(f, remote):
         assert time.monotonic() < deadline, "dispatch holder outlived its job"
         time.sleep(.1)
     print("PASS: dispatch hooks run from a holder alive from dispatch to the job's end", flush=True)
+
+    # A host whose fleetq has no holder still runs dispatch hooks, at start.
+    f.config.write_text(f.config.read_text().replace(f'bin = "{BIN}"', f'bin = "{old_bin}"'))
+    f.rpc("reload")
+    order.unlink()
+    old = submit(f, ["/bin/sleep", "2"], ["far", "ordered"])
+    assert f.wait(old, timeout=60)["state"] == "succeeded"
+    deadline = time.monotonic() + 10
+    while len(order.read_text().splitlines()) < 4:
+        assert time.monotonic() < deadline, order.read_text()
+        time.sleep(.1)
+    lines = order.read_text().splitlines()
+    assert lines[0].startswith("dispatch ") and sorted(lines[1:]) == [
+        "end-dispatch succeeded", "end-start succeeded", "start"], lines
+    print("PASS: without a holder on the host, dispatch hooks fall back to start", flush=True)
     print("PASS: hosts, rules, remote execution, spill, admit refusal, explain, remote retry, simulate", flush=True)
 
 
@@ -216,12 +231,15 @@ if __name__ == "__main__":
     ssh.write_text(FAKE_SSH.format(remote=remote))
     ssh.chmod(ssh.stat().st_mode | stat.S_IXUSR)
     os.environ["PATH"] = f"{tmp / 'bin'}:{os.environ['PATH']}"
+    old_bin = tmp / "bin" / "fleetq-without-hold"
+    old_bin.write_text(f'#!/bin/sh\n[ "$1" = __hold ] && exit 1\nexec {BIN} "$@"\n')
+    old_bin.chmod(0o755)
     fixture = Fixture()
     try:
         fixture.stop()
         fixture.configure(extra=HOSTS, queues='["2s", "10s", "30s"]', cap="1GiB")
         fixture.start()
-        test(fixture, remote)
+        test(fixture, remote, old_bin)
     except BaseException:
         print((fixture.root / "server.log").read_text(), file=sys.stderr)
         raise

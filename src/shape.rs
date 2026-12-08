@@ -133,16 +133,13 @@ impl Shaper for AgentShaper {
         };
         let first = parsed.failures.first().map(first_failure);
         let n = parsed.failures.len();
+        let host = j.host.as_deref().unwrap_or("local");
         let summary = match status {
-            "passed" => format!(
-                "{what} passed{target} on {}",
-                j.host.as_deref().unwrap_or("local")
-            ),
+            "passed" => format!("{what} passed{target} on {host}"),
             "passed_flaky" => format!("{what} passed on re-run: {n} flaky{target}"),
-            "setup_failed" => format!(
-                "{what} setup failed on {}{target}; the check did not run",
-                j.host.as_deref().unwrap_or("local")
-            ),
+            "setup_failed" => {
+                format!("{what} setup failed on {host}{target}; the check did not run")
+            }
             "failed" => format!(
                 "{what} failed: {n} failure{}{}{}{target}",
                 if n == 1 { "" } else { "s" },

@@ -426,7 +426,7 @@ impl Limit for HeavySlots {
 pub struct LaneBusy;
 impl Limit for LaneBusy {
     fn allow(&self, job: &Job, host: &HostView) -> Verdict {
-        match job.lane() {
+        match job.lane_key() {
             Some(lane) if host.active_lanes.contains(&lane) => {
                 Verdict::reject("lane", format!("lane {lane} is running another job"))
             }
@@ -656,7 +656,7 @@ mod tests {
             })),
             max_load: Some(16.0),
             max_load_high: Some(24.0),
-            ..host("mini", 0, 1 << 40)
+            ..host("busy", 0, 1 << 40)
         };
         let mut normal = job(1, 1);
         assert!(!Room.allow(&normal, &busy).passed());

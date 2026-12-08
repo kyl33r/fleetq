@@ -371,7 +371,7 @@ impl Job {
         self.kind.as_deref().unwrap_or("run")
     }
     /// `repo/lane` for a check that runs in a lane: one job per lane at a time.
-    pub fn lane(&self) -> Option<String> {
+    pub fn lane_key(&self) -> Option<String> {
         let c = self.check.as_ref()?;
         Some(format!("{}/{}", c.repo_name, c.lane.as_deref()?))
     }

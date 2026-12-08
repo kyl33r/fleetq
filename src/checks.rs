@@ -112,6 +112,20 @@ fn default_tests() -> String {
 impl RepoConfig {
     pub fn validate(&self) -> Result<()> {
         Regex::new(&self.matches).with_context(|| format!("repos {}: match", self.name))?;
+        if let Some(l) = &self.lanes {
+            ensure!(
+                !l.root.is_empty(),
+                "repos {}: lanes.root is empty",
+                self.name
+            );
+            for p in l.stash.iter().chain(&l.keep) {
+                ensure!(
+                    !p.is_empty() && !p.starts_with('/') && !p.split('/').any(|c| c == ".."),
+                    "repos {}: lanes path {p:?} must be relative, inside the lane",
+                    self.name
+                );
+            }
+        }
         for (name, c) in &self.checks {
             for (field, v) in [
                 ("timeout", &c.timeout),
@@ -414,9 +428,16 @@ pub fn plan(repo: RepoAt, cfg: &RepoConfig, what: &What) -> Result<Plan> {
 /// failed in sync, checkout or setup.
 pub const CHECK_MARKER: &str = "== check: ";
 
-/// Where a failed check failed, from its output.
-pub fn failed_in(output: &str) -> crate::model::FailedIn {
-    if output.lines().any(|l| l.starts_with(CHECK_MARKER)) {
+/// Where a failed check failed, from its output and exit code. Exit 127 is the shell's
+/// "command not found": a missing tool is the host's problem even inside the check.
+pub fn failed_in(stderr: impl std::io::BufRead, exit_code: Option<i32>) -> crate::model::FailedIn {
+    let reached_check = || {
+        stderr
+            .split(b'\n')
+            .map_while(|l| l.ok())
+            .any(|l| l.starts_with(CHECK_MARKER.as_bytes()))
+    };
+    if exit_code != Some(127) && reached_check() {
         crate::model::FailedIn::Check
     } else {
         crate::model::FailedIn::Setup
@@ -450,10 +471,10 @@ if [ -n "${FLEETQ_SOURCE:-}" ]; then git -C "$cache" fetch -q "$FLEETQ_SOURCE" "
 /// cache by path.
 pub fn lane_script(lanes: &LaneConfig, name: &str, setup: &[String], command: &str) -> String {
     let under_home = |p: &str| {
-        if p.starts_with('/') {
-            quote(p)
+        if p.starts_with('/') || p.starts_with("~/") {
+            crate::hosts::shell_word(p)
         } else {
-            format!("\"$HOME\"/{}", quote(p))
+            format!("\"$HOME\"/{}", crate::hosts::shell_word(p))
         }
     };
     let root = under_home(&lanes.root);
