@@ -309,6 +309,17 @@ pub struct CheckMeta {
     /// The re-run of failing tests (flaky detection), once started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerun: Option<String>,
+    /// For a failed check: whether it failed before its command ran (sync, checkout or
+    /// setup) or in the command itself. Only a check's own verdict is reused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_in: Option<FailedIn>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailedIn {
+    Setup,
+    Check,
 }
 
 /// The label that makes a job count against a host's `heavy_runners`.

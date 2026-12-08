@@ -357,6 +357,19 @@ pub fn plan(repo: RepoAt, cfg: &RepoConfig, what: &What) -> Result<Plan> {
     })
 }
 
+/// Printed (on stderr) just before the check's own command runs: output without it
+/// failed in sync, checkout or setup.
+pub const CHECK_MARKER: &str = "== check: ";
+
+/// Where a failed check failed, from its output.
+pub fn failed_in(output: &str) -> crate::model::FailedIn {
+    if output.lines().any(|l| l.starts_with(CHECK_MARKER)) {
+        crate::model::FailedIn::Check
+    } else {
+        crate::model::FailedIn::Setup
+    }
+}
+
 /// The job command. Expects `FLEETQ_REPO_CACHE` (a bare repository on the running host),
 /// `FLEETQ_COMMIT`, and optionally `FLEETQ_SOURCE` + `FLEETQ_REF` to fetch the commit from.
 pub fn checkout_script(setup: &[String], command: &str) -> String {
@@ -379,7 +392,7 @@ cd "$wt"
     }
     s.push_str(&format!(
         "printf '%s\\n' {} >&2\n{command}\n",
-        quote(&format!("== check: {command}"))
+        quote(&format!("{CHECK_MARKER}{command}"))
     ));
     s
 }

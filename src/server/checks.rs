@@ -1,15 +1,24 @@
 //! Intent-level checks: dedupe, enqueueing, baseline and flaky follow-ups, shaped results.
 
 use super::*;
+use crate::model::FailedIn;
 
 impl Server {
-    /// A finished (passed or failed) or in-flight check with this key: (id, in_flight).
+    /// A passed, failed (in the check itself) or in-flight check with this key:
+    /// (id, in_flight).
     pub(super) fn existing_check(&self, key: &str) -> Option<(String, bool)> {
         self.jobs
             .iter()
             .rev()
             .filter(|j| j.check.as_ref().is_some_and(|c| c.key == key))
-            .find(|j| !j.terminal() || matches!(j.state, JobState::Succeeded | JobState::Failed))
+            .find(|j| match j.state {
+                JobState::Succeeded => true,
+                // A failure before the check ran says nothing about the commit.
+                JobState::Failed => {
+                    j.check.as_ref().and_then(|c| c.failed_in) != Some(FailedIn::Setup)
+                }
+                _ => !j.terminal(),
+            })
             .map(|j| (j.id.clone(), !j.terminal()))
     }
     pub(super) fn enqueue_check(
@@ -107,6 +116,7 @@ impl Server {
                 baseline: None,
                 for_job: opts.for_job,
                 rerun: None,
+                failed_in: None,
             }),
         };
         if let crate::pipeline::Verdict::Reject { rule, reason } =
@@ -130,7 +140,7 @@ impl Server {
     /// When a check ends: drop its source ref; after a failure, start the baseline run on
     /// the merge base and a re-run of the failing test files (flaky detection).
     pub(super) fn after_check(&mut self, i: usize) -> Result<()> {
-        let Some(meta) = self.jobs[i].check.clone() else {
+        let Some(mut meta) = self.jobs[i].check.clone() else {
             return Ok(());
         };
         let id = self.jobs[i].id.clone();
@@ -138,6 +148,18 @@ impl Server {
             &meta.repo_path,
             &["update-ref", "-d", &crate::checks::job_ref(&id)],
         );
+        if self.jobs[i].state == JobState::Failed {
+            let failed_in = crate::checks::failed_in(&self.job_output(&id));
+            meta.failed_in = Some(failed_in);
+            let mut j = self.jobs[i].clone();
+            j.check = Some(meta.clone());
+            self.store.save(&j)?;
+            self.jobs[i] = j;
+            // A baseline or re-run would fail the same way before running anything.
+            if failed_in == FailedIn::Setup {
+                return Ok(());
+            }
+        }
         if self.jobs[i].state != JobState::Failed || meta.for_job.is_some() {
             return Ok(());
         }

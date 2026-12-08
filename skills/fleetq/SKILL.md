@@ -38,8 +38,10 @@ fleetq --json result <id>    # the shaped result
 ## Read the result, not the log
 
 - `summary`: one line you can quote. `guidance`: the suggested next step.
-- `data.status`: `passed`, `failed`, `passed_flaky`, or the watchdog state (`timed_out`,
-  `memory_exceeded`, `stalled`, `oom_killed`).
+- `data.status`: `passed`, `failed`, `passed_flaky`, `setup_failed`, or the watchdog state
+  (`timed_out`, `memory_exceeded`, `stalled`, `oom_killed`). `setup_failed` means the check
+  never ran (sync, checkout or setup broke): fix the host or repo setup, not the code. It is
+  never cached, so checking again runs again.
 - `data.suites[].failures[]`: `key`, `file`, `line` and `first_lines`, each marked `new` or
   `also_on_base` once the base-branch run is done. Fix the `new` ones; `also_on_base` failures
   predate your change.

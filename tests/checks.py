@@ -2,7 +2,8 @@
 """Intent-level checks end to end, against a real git repository with fake tools:
 a tsc-style typecheck whose base commit already has one of its two errors, a test
 runner that fails once and then passes (flaky), a passing lint, dedupe and joining,
-and a check sent to a remote host (ssh-shaped fake) through the bundle sync.
+a check sent to a remote host (ssh-shaped fake) through the bundle sync, and a setup
+failure that is classified and never reused.
 Run: python3 tests/checks.py [target/release/fleetq]"""
 import json, os, subprocess, sys, tempfile, time, uuid
 from pathlib import Path
@@ -41,6 +42,19 @@ echo "(pass) suite > sometimes [1.00ms]"
     return repo
 
 
+def make_broken_repo(root):
+    repo = root / "broken"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "config", "user.email", "t@t")
+    git(repo, "config", "user.name", "t")
+    git(repo, "remote", "add", "origin", "https://example.com/acme/broken.git")
+    (repo / "README").write_text("x\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "base")
+    return repo
+
+
 def config(remote_bin):
     return f"""
 [[hosts]]
@@ -72,6 +86,15 @@ run = "test -f typecheck.sh"
 [repos.checks.tests]
 run = "sh test.sh {{files}}"
 parser = "bun"
+
+[[repos]]
+name = "broken"
+match = "example.com/acme/broken"
+base = "main"
+setup = ["fleetq-test-missing-tool install"]
+[repos.checks.typecheck]
+run = "true"
+parser = "tsc"
 """
 
 
@@ -95,7 +118,7 @@ def test(f, repo):
     assert "position" in tc or tc["state"] != "queued", tc
     r = result_when(f, tc, lambda r: r["kind"] == "result" and r["data"]["baseline"] and r["data"]["baseline"].get("state") == "done")
     d = r["data"]
-    assert d["status"] == "failed", r
+    assert d["status"] == "failed" and d["failed_in"] == "check", r
     keys = {x["key"]: x["on_base"] for x in d["suites"][0]["failures"]}
     assert keys == {"TS1000 src/a.ts: old problem": "also_on_base", "TS2000 src/b.ts: new problem": "new"}, keys
     assert d["baseline"]["new"] == 1 and d["baseline"]["also_on_base"] == 1, d
@@ -146,6 +169,19 @@ def test(f, repo):
     print("PASS: checks, baseline, dedupe, join, flaky, shaped results, remote checks", flush=True)
 
 
+def test_setup_failure(f, broken):
+    for labels in ([], ["far"]):
+        first = check(f, broken, "typecheck", labels=labels, fresh=True)
+        r = result_when(f, first, lambda r: r["kind"] == "result")
+        d = r["data"]
+        assert d["status"] == "setup_failed" and d["failed_in"] == "setup", r
+        assert "setup failed" in r["summary"] and d["baseline"] is None, r
+        again = check(f, broken, "typecheck", labels=labels)
+        assert again["id"] != first["id"] and again["cached"] is False, again
+        result_when(f, again, lambda r: r["kind"] == "result")
+    print("PASS: a failure before the check ran is setup_failed, local and remote, and never reused", flush=True)
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="jq-checks-", dir="/tmp")).resolve()
     (tmp / "bin").mkdir()
@@ -154,12 +190,14 @@ if __name__ == "__main__":
     ssh.chmod(0o755)
     os.environ["PATH"] = f"{tmp / 'bin'}:{os.environ['PATH']}"
     repo = make_repo(tmp, tmp / f"flaky-{uuid.uuid4().hex}")
+    broken = make_broken_repo(tmp)
     fixture = Fixture()
     try:
         fixture.stop()
         fixture.configure(extra=config(BIN), queues='["10s", "30s"]', cap="1GiB", runners=3)
         fixture.start()
         test(fixture, repo)
+        test_setup_failure(fixture, broken)
     except BaseException:
         print((fixture.root / "server.log").read_text(), file=sys.stderr)
         raise

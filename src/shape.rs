@@ -3,7 +3,7 @@
 //! suggested next step. The daemon gathers the facts; a `Shaper` decides the form.
 
 use crate::{
-    model::{Job, JobState},
+    model::{FailedIn, Job, JobState},
     parse::{tag_against_base, Failure, Parsed},
 };
 use serde_json::{json, Value};
@@ -123,8 +123,10 @@ impl Shaper for AgentShaper {
         } else {
             Vec::new()
         };
+        let failed_in = j.check.as_ref().and_then(|c| c.failed_in);
         let status = match j.state {
             JobState::Succeeded => "passed",
+            JobState::Failed if failed_in == Some(FailedIn::Setup) => "setup_failed",
             JobState::Failed if !flaky.is_empty() => "passed_flaky",
             JobState::Failed => "failed",
             other => other.as_str(),
@@ -137,6 +139,10 @@ impl Shaper for AgentShaper {
                 j.host.as_deref().unwrap_or("local")
             ),
             "passed_flaky" => format!("{what} passed on re-run: {n} flaky{target}"),
+            "setup_failed" => format!(
+                "{what} setup failed on {}{target}; the check did not run",
+                j.host.as_deref().unwrap_or("local")
+            ),
             "failed" => format!(
                 "{what} failed: {n} failure{}{}{}{target}",
                 if n == 1 { "" } else { "s" },
@@ -157,6 +163,9 @@ impl Shaper for AgentShaper {
         let guidance = match status {
             "passed" => "nothing to do".to_string(),
             "passed_flaky" => "flaky tests; consider fixing or quarantining them".into(),
+            "setup_failed" => {
+                "fix the host or repo setup (see the log), then check again; this result is not reused".into()
+            }
             "failed" if baseline["state"] == "pending" => format!(
                 "fix the failures; wait {} for the baseline to see which are new",
                 baseline["id"].as_str().unwrap_or("")
@@ -169,7 +178,7 @@ impl Shaper for AgentShaper {
         };
         json!({"v":1,"kind":"result","data":{
             "id": id, "state": j.state, "status": status, "host": j.host,
-            "attempts": j.attempt, "duration_s": j.outcome.as_ref().map(|o| o.elapsed_ms / 1000),
+            "failed_in": failed_in, "attempts": j.attempt, "duration_s": j.outcome.as_ref().map(|o| o.elapsed_ms / 1000),
             "exit_code": j.outcome.as_ref().and_then(|o| o.exit_code),
             "check": j.public_view().ok().and_then(|v| v.get("check").cloned()), "suites": [{"name": what, "status": status, "count": n, "failures": parsed.failures}],
             "baseline": baseline, "flaky": flaky, "log": log},

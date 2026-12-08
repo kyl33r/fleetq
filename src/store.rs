@@ -342,6 +342,7 @@ mod tests {
             baseline: None,
             for_job: None,
             rerun: None,
+            failed_in: None,
         });
         let ctx = Context {
             command: CommandSpec::Exec {
