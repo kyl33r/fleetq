@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.1.4 (unreleased)
+## v0.1.4 (2026-12-08)
 
 - Fix: a check whose script hit an expansion error (for example an unset variable under
   `set -u`) could report `passed` on macOS, whose /bin/sh exits 0 after such an error
