@@ -234,6 +234,42 @@ enum Commands {
         dir: PathBuf,
     },
 }
+/// `explain` for people: the job's state, then each host's verdict and why.
+fn explain_text(v: &serde_json::Value) -> String {
+    let mut out = format!(
+        "{}  {}{}\n",
+        v["id"].as_str().unwrap_or("?"),
+        v["state"].as_str().unwrap_or("?"),
+        v["host"]
+            .as_str()
+            .map_or(String::new(), |h| format!(" on {h}"))
+    );
+    if let Some(reason) = v["admit"]["reason"].as_str() {
+        out.push_str(&format!("  refused at admission: {reason}\n"));
+    }
+    for h in v["hosts"].as_array().into_iter().flatten() {
+        let name = h["host"].as_str().unwrap_or("?");
+        let mut why: Vec<String> = Vec::new();
+        if h["filter"]["ok"] == false {
+            why.push(h["filter"]["reason"].as_str().unwrap_or("filtered").into());
+        }
+        for l in h["limits"].as_array().into_iter().flatten() {
+            if l["ok"] == false {
+                why.push(l["reason"].as_str().unwrap_or("limit").into());
+            }
+        }
+        let verdict = if h["can_start_now"] == true {
+            "can start now".to_string()
+        } else if why.is_empty() {
+            "waits behind other work".to_string()
+        } else {
+            why.join("; ")
+        };
+        out.push_str(&format!("  {name:<8} {verdict}\n"));
+    }
+    out
+}
+
 fn display(value: &serde_json::Value, json: bool) {
     if json {
         println!("{}", value);
@@ -476,7 +512,14 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
             (None, None) => anyhow::bail!("give a job id or --session"),
         },
         Commands::Heartbeat { session } => client::rpc(&socket, Request::Heartbeat { session })?,
-        Commands::Explain { id } => client::rpc(&socket, Request::Explain { id })?,
+        Commands::Explain { id } => {
+            let v = client::rpc(&socket, Request::Explain { id })?;
+            if !cli.json {
+                print!("{}", explain_text(&v));
+                return Ok(0);
+            }
+            v
+        }
         Commands::Result { id } => client::rpc(&socket, Request::Result { id })?,
         Commands::Simulate { rules, limit } => client::rpc(
             &socket,

@@ -2,6 +2,8 @@
 
 ## v0.1.5 (2026-12-08)
 
+- `fleetq explain <id>` without `--json` says why a job waits, host by host (pinned
+  elsewhere, a busy heavy slot, no memory or disk), instead of `queue=? memory=null`.
 - Fix: only the oldest job of each timeout bucket could start, so a head that could not
   run anywhere now (a busy heavy slot on its pinned host) held every job behind it, even
   jobs for idle hosts: 14 jobs sat queued with a host free. Every queued job is now a
