@@ -7,6 +7,9 @@
   with `failed_in: "setup"`. It is never reused from the cache and starts no baseline or
   re-run. Failures in the check itself report `failed_in: "check"` and are cached as
   before; a failure that was never classified (from an older daemon) runs again.
+- A blocking queue head (aged past `aging_ms`, or an emergency) that cannot start now
+  holds only the hosts it could run on. Before, it held every host: a job waiting for a
+  busy Mac also stopped jobs pinned to an idle Linux box.
 - `max_load_high` per host: the load limit for high-priority and emergency jobs, so
   urgent work is not held behind background load such as indexing.
 - Host hooks take `at = "dispatch"`: `on_start` runs as soon as a remote job is placed,

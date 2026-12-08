@@ -243,14 +243,17 @@ impl Pipeline {
         self.limit.iter().all(|l| l.allow(job, host).passed())
     }
 
-    /// The next job to start and where, or None when nothing may start now.
+    /// The next job to start and where, or None when nothing may start now. A blocking
+    /// candidate that cannot start holds the hosts it could run on: nothing behind it
+    /// starts there, but work for other hosts still does.
     pub fn next(&self, jobs: &[Job], hosts: &[HostView], now_ms: u64) -> Option<Placement> {
+        let mut held = vec![false; hosts.len()];
         for c in self.order.candidates(jobs, now_ms) {
             let job = &jobs[c.index];
-            if let Some(host) = self
-                .ranked_hosts(job, hosts)
-                .into_iter()
-                .find(|h| self.fits(job, &hosts[*h]))
+            let ranked = self.ranked_hosts(job, hosts);
+            if let Some(&host) = ranked
+                .iter()
+                .find(|h| !held[**h] && self.fits(job, &hosts[**h]))
             {
                 return Some(Placement {
                     index: c.index,
@@ -258,7 +261,9 @@ impl Pipeline {
                 });
             }
             if c.blocking {
-                return None;
+                for h in ranked {
+                    held[h] = true;
+                }
             }
         }
         None
@@ -274,8 +279,8 @@ fn lane(j: &Job) -> (bool, u64) {
 }
 
 /// fleetq's ordering. Only FIFO heads of each timeout bucket are eligible. The oldest head past
-/// `aging_ms` goes alone and blocks; otherwise an emergency head goes first and blocks; otherwise
-/// ordinary heads go shortest bucket first and never block each other.
+/// `aging_ms` goes first and blocks; otherwise an emergency head goes first and blocks. The
+/// other heads follow, shortest bucket first, and never block each other.
 pub struct BucketOrder {
     pub aging_ms: u64,
 }
@@ -313,33 +318,26 @@ impl BucketOrder {
             .copied()
             .filter(|i| now_ms.saturating_sub(jobs[*i].submitted_at_ms) >= self.aging_ms)
             .min_by_key(|i| jobs[*i].sequence);
-        if let Some(index) = aged {
-            return vec![Candidate {
-                index,
-                blocking: true,
-            }];
-        }
-        if let Some(index) = heads.iter().copied().find(|i| jobs[*i].emergency) {
-            return vec![Candidate {
-                index,
-                blocking: true,
-            }];
-        }
-        let mut ordinary = heads;
+        let first = aged.or_else(|| heads.iter().copied().find(|i| jobs[*i].emergency));
+        let mut ordinary: Vec<usize> = heads.into_iter().filter(|i| Some(*i) != first).collect();
         ordinary.sort_by_key(|i| (jobs[*i].queue_limit_ms, jobs[*i].sequence));
-        ordinary
-            .into_iter()
+        first
             .map(|index| Candidate {
                 index,
-                blocking: false,
+                blocking: true,
             })
+            .into_iter()
+            .chain(ordinary.into_iter().map(|index| Candidate {
+                index,
+                blocking: false,
+            }))
             .collect()
     }
 }
 
 /// Priority tiers, most urgent first, each ordered by the inner bucket policy. A job is
 /// raised one level per `raise_after_ms` of waiting, so low work is never starved.
-/// A blocking candidate in a higher tier stops lower tiers too.
+/// A blocking candidate in a higher tier holds its hosts against lower tiers too.
 pub struct TieredOrder {
     pub inner: BucketOrder,
     pub raise_after_ms: u64,
@@ -360,9 +358,6 @@ impl Order for TieredOrder {
                 .candidates_among(jobs, now_ms, |j| self.effective(j, now_ms) == tier)
             {
                 out.push(c);
-                if c.blocking {
-                    return out;
-                }
             }
         }
         out
@@ -640,9 +635,39 @@ mod tests {
             p.next(&jobs, &[host("a", 0, 100)], 0),
             Some(Placement { index: 1, host: 0 })
         );
-        // An emergency head that does not fit blocks everything behind it.
+        // An emergency head that does not fit blocks everything behind it on its hosts.
         jobs[0].emergency = true;
         assert_eq!(p.next(&jobs, &[host("a", 0, 100)], 0), None);
+    }
+    struct OnLabelledHost;
+    impl Filter for OnLabelledHost {
+        fn keep(&self, job: &Job, h: &HostView) -> Verdict {
+            if job.labels.contains(&h.name) {
+                Verdict::Pass
+            } else {
+                Verdict::reject("label", "not this host")
+            }
+        }
+    }
+    #[test]
+    fn a_blocked_head_holds_only_its_own_hosts() {
+        let p = pipeline(vec![Box::new(OnLabelledHost)], Vec::new());
+        // A blocking head for host a that does not fit; a job for host b behind it.
+        let mut jobs = [job(1, 500), job(2, 10), job(3, 10)];
+        jobs[0].emergency = true;
+        jobs[0].labels = vec!["a".into()];
+        jobs[1].labels = vec!["a".into()];
+        jobs[2].labels = vec!["b".into()];
+        jobs[1].queue_limit_ms = 5000;
+        jobs[2].queue_limit_ms = 9000;
+        let hosts = [host("a", 0, 100), host("b", 0, 100)];
+        assert_eq!(
+            p.next(&jobs, &hosts, 0),
+            Some(Placement { index: 2, host: 1 })
+        );
+        // Work for the held host still waits behind the head.
+        jobs[2].state = JobState::Running;
+        assert_eq!(p.next(&jobs, &hosts, 0), None);
     }
     #[test]
     fn urgent_jobs_use_the_high_load_limit() {
