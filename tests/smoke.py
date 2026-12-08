@@ -322,6 +322,19 @@ def test(f):
     ordinary_done, urgent_done = f.wait(ordinary), f.wait(urgent)
     assert ordinary_done["started_at_ms"] <= urgent_done["started_at_ms"]
 
+    # A CLI wait survives the daemon restarting under it (an upgrade, say).
+    slow = f.submit(["/bin/sleep", "3"], timeout=10000)
+    f.wait(slow, "running")
+    waiter = subprocess.Popen([str(BIN), "--socket", str(f.sock), "--json", "wait", slow["id"]], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    time.sleep(.5)
+    f.stop()
+    time.sleep(1.5)
+    f.start()
+    out, err = waiter.communicate(timeout=60)
+    # A stop interrupts local jobs (drain first to avoid that); the waiter reports the
+    # recorded state instead of a transport error.
+    assert json.loads(out)["state"] == "interrupted" and b"client_error" not in out, (waiter.returncode, out, err)
+    print("PASS: a waiting client rides out a daemon restart", flush=True)
     # Retention runs on startup; queued/running rows are not candidates for pruning.
     f.config.write_text(f.config.read_text().replace('[env]', 'retention = "50ms"\n[env]'))
     time.sleep(.1)

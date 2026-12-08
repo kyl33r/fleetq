@@ -86,9 +86,38 @@ pub fn rpc(socket: &Path, request: Request) -> Result<serde_json::Value> {
         .read_until(b'\n', &mut line)?;
     Ok(decode_response(&line)?)
 }
+/// How long a read-only call keeps retrying while the daemon is busy or restarting.
+const RETRY_FOR: Duration = Duration::from_secs(300);
+
+/// A read-only call (status, logs) that retries transport failures: a daemon that is busy,
+/// restarting or upgrading does not end the caller's wait. API errors are not retried.
+pub fn rpc_read(socket: &Path, request: impl Fn() -> Request) -> Result<serde_json::Value> {
+    let since = std::time::Instant::now();
+    loop {
+        match rpc(socket, request()) {
+            Err(e) if transient(&e) && since.elapsed() < RETRY_FOR => {
+                std::thread::sleep(Duration::from_secs(1))
+            }
+            done => return done,
+        }
+    }
+}
+
+fn transient(e: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::*;
+    e.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                WouldBlock | TimedOut | ConnectionRefused | ConnectionReset | NotFound | BrokenPipe
+            )
+        }) || matches!(c.downcast_ref::<RpcError>(), Some(RpcError::Protocol(m)) if m.starts_with("incomplete server response"))
+    })
+}
+
 pub fn wait(socket: &Path, id: &str) -> Result<serde_json::Value> {
     loop {
-        let value = rpc(socket, Request::Status { id: id.into() })?;
+        let value = rpc_read(socket, || Request::Status { id: id.into() })?;
         if crate::wait_set::terminal(&value).unwrap_or(true) {
             return Ok(value);
         }

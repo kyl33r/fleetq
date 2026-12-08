@@ -195,6 +195,23 @@ fn queue_estimate(
         "assumptions":"No future submissions, cancellations, configuration changes, or cleanup delays; not a guarantee."})
 }
 
+/// Handle one request, reporting any that holds the daemon's loop for more than 2 s.
+fn timed(s: &mut Server, request: Request, raw: &[u8]) -> Result<Value> {
+    let started = Instant::now();
+    let result = s.handle(request);
+    if started.elapsed() > Duration::from_secs(2) {
+        let op = serde_json::from_slice::<Value>(raw)
+            .ok()
+            .and_then(|v| v["op"].as_str().map(String::from))
+            .unwrap_or_default();
+        eprintln!(
+            "fleetq: slow request {op}: {} ms",
+            started.elapsed().as_millis()
+        );
+    }
+    result
+}
+
 pub fn reconcile(jobs: &mut [Job], cfg: &Config) -> Result<()> {
     // With hosts, a queued job needs to fit one of them, not this machine: placement checks
     // each host's budget (a host without memory_cap is probed later, so it never refuses).
@@ -406,9 +423,6 @@ pub fn run(
         }
         let mut keep = Vec::new();
         for mut p in peers.drain(..) {
-            if p.born.elapsed() > Duration::from_secs(10) {
-                continue;
-            }
             let mut closed = false;
             if !p.handled {
                 let mut buf = [0u8; 16384];
@@ -432,6 +446,11 @@ pub fn run(
                         }
                     }
                 }
+                // A peer gets 10 s to send a whole request; one that did is always answered,
+                // even after a slow loop.
+                if !p.input.contains(&b'\n') && p.born.elapsed() > Duration::from_secs(10) {
+                    continue;
+                }
                 let response = if p.input.len() > REQUEST_LIMIT {
                     Some(Response::error("too_large", "request exceeds 4MiB"))
                 } else if let Some(end) = p.input.iter().position(|b| *b == b'\n') {
@@ -439,7 +458,7 @@ pub fn run(
                         Ok(e) if e.version != 1 => {
                             Response::error("version_mismatch", "supported version is 1")
                         }
-                        Ok(e) => match s.handle(e.request) {
+                        Ok(e) => match timed(&mut s, e.request, &p.input[..end]) {
                             Ok(v) => Response::success(v),
                             Err(e) => {
                                 if e.chain().any(|e| e.is::<rusqlite::Error>()) {

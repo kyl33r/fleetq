@@ -12,6 +12,12 @@
   logged and is unset before the check runs. Hosts without one leave the variable
   unset, so setup can fall back.
 - Each checkout prunes stale worktree registrations in the host's repo cache first.
+- Fix: `fleetq wait` and `logs --follow` (and wrappers that use them) gave up with
+  `incomplete server response` or `Resource temporarily unavailable` when the daemon was
+  busy or restarting, before the job ended. Read-only calls now retry transport failures
+  for up to 5 minutes, so waits also ride out daemon upgrades.
+- The daemon answers every request that arrived whole, even after a slow loop (it used to
+  drop connections older than 10 s unread), and logs requests that take over 2 s.
 - Fix: with `[[hosts]]`, the daemon refused to start when a queued job's memory exceeded
   the coordinator's own budget (its RAM × 3/4), though the job runs on a bigger host. Queued
   jobs now need to fit one configured host.

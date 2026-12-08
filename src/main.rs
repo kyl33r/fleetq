@@ -608,15 +608,12 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
                 let mut all_terminal = true;
                 let mut read_any = false;
                 for (i, stream) in ["stdout", "stderr"].iter().enumerate() {
-                    let v = client::rpc(
-                        &socket,
-                        Request::Logs {
-                            id: id.clone(),
-                            stream: (*stream).into(),
-                            offset: offsets[i],
-                            max_bytes: None,
-                        },
-                    )?;
+                    let v = client::rpc_read(&socket, || Request::Logs {
+                        id: id.clone(),
+                        stream: (*stream).into(),
+                        offset: offsets[i],
+                        max_bytes: None,
+                    })?;
                     let bytes = base64::engine::general_purpose::STANDARD
                         .decode(v["data_base64"].as_str().context("missing log data")?)?;
                     offsets[i] = v["next_offset"].as_u64().context("missing log offset")?;
