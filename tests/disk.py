@@ -184,6 +184,8 @@ def test_clean_and_restore(f, repo, far_lane, here_lane, remote_home, local):
     # The bulk is random bytes: an archive this small cannot hold it.
     assert done["archive_bytes"] < BULK // 10 and done["freed_bytes"] > BULK * 9 // 10, done
     assert cleaned["freed_bytes"] == done["freed_bytes"]
+    # An operator's clean goes ahead, and says what went with the lane and is in no archive.
+    assert done["dropped"] == [".setup-ran (ignored, so not archived)"], done
     assert here_lane.exists(), "--host far leaves the same lane on the other host alone"
     archived = one(workspaces(f), "far", "demo/l1")
     assert archived["state"] == "archived" and archived["archive_bytes"] == done["archive_bytes"], archived
@@ -290,13 +292,25 @@ def test_gc(f, repo, far_lane, remote_home, adopted=None):
     assert all(path.exists() for path in lanes.values())
 
     # Free disk can never reach this high-water mark, so GC evicts everything idle for a second.
+    # `.setup-ran` is what this repo's setup leaves in a lane: named as bulk below, so GC
+    # may drop it. Until it is named, GC spares the lane rather than lose the file.
+    bulk = ""
+
     def far_policy(extra="", top="disk_gc = true"):
-        f.configure(extra=config(BIN, 'disk_high_water = "900000000GiB"\nmin_age = "1s"\nadopted_min_age = "1s"\n' + extra, top),
+        f.configure(extra=config(BIN, 'disk_high_water = "900000000GiB"\nmin_age = "1s"\nadopted_min_age = "1s"\n'
+                                 + bulk + extra, top),
                     queues='["10s", "30s"]', cap="1GiB", runners=3)
         f.rpc("reload")
     # With the daemon's own GC off, a dry run shows the plan and nothing moves.
     far_policy(top="disk_gc = false")
     time.sleep(1.5)
+    plan = json.loads(cli(f, "gc", "--dry-run", "--host", "far").stdout)["gc"][0]
+    # GC will not archive a lane when that would drop an ignored file it does not know as bulk.
+    spared = [s for s in plan["spared"] if s["name"] == "demo/l1"]
+    assert spared and "its archive would leave out .setup-ran" in spared[0]["reason"], plan
+    assert "demo/l1" not in {e["name"] for e in plan["evicted"]}, plan
+    bulk = 'archive_bulk = [".setup-ran"]\n'
+    far_policy(top="disk_gc = false")
     plan = json.loads(cli(f, "gc", "--dry-run", "--host", "far").stdout)["gc"][0]
     assert set(lanes) <= {e["name"] for e in plan["evicted"]} and plan["notice"] == "none", plan
     assert {e["action"] for e in plan["evicted"]} <= {"would archive", "would purge"}, plan

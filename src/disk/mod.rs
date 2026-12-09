@@ -394,8 +394,8 @@ impl Store {
         self.root.join(LOCKS).join(format!("{name}.lock"))
     }
     /// Hold `name` against clean and restore, as a job does.
-    fn hold_shared(&self, name: &str) -> Result<File> {
-        let deadline = Instant::now() + hold_wait();
+    fn hold_shared(&self, name: &str, wait: Duration) -> Result<File> {
+        let deadline = Instant::now() + wait;
         loop {
             if let Some(f) = flock(&self.lock_path(name), libc::LOCK_SH | libc::LOCK_NB)? {
                 return Ok(f);
@@ -472,7 +472,12 @@ pub fn is_busy(e: &anyhow::Error) -> bool {
 /// outside a host root (`<root>/jobs/<id>`) has no registry. Only a workspace that stays
 /// held by a clean or restore is an error: trouble with the registry never stops a job.
 pub fn begin(job_dir: &Path, spec: &RunSpec) -> Result<Option<Held>> {
-    match claim_for_job(job_dir, spec) {
+    begin_within(job_dir, spec, hold_wait())
+}
+
+/// As `begin`, waiting up to `wait` for a clean or restore to let go.
+pub fn begin_within(job_dir: &Path, spec: &RunSpec, wait: Duration) -> Result<Option<Held>> {
+    match claim_for_job(job_dir, spec, wait) {
         Err(e) if !e.is::<Busy>() => {
             eprintln!("fleetq: workspace registry: {e:#}");
             Ok(None)
@@ -481,7 +486,7 @@ pub fn begin(job_dir: &Path, spec: &RunSpec) -> Result<Option<Held>> {
     }
 }
 
-fn claim_for_job(job_dir: &Path, spec: &RunSpec) -> Result<Option<Held>> {
+fn claim_for_job(job_dir: &Path, spec: &RunSpec, wait: Duration) -> Result<Option<Held>> {
     let Some(root) = job_dir
         .parent()
         .filter(|jobs| jobs.file_name().is_some_and(|n| n == "jobs"))
@@ -541,19 +546,23 @@ fn claim_for_job(job_dir: &Path, spec: &RunSpec) -> Result<Option<Held>> {
     }
     let mut locks = Vec::new();
     for w in &used {
-        locks.push(store.hold_shared(&w.name)?);
+        locks.push(store.hold_shared(&w.name, wait)?);
     }
     // An eviction of this workspace that was interrupted is finished before the job makes
-    // it again: the archive already has what the half-removed copy held.
+    // it again: the archive already has what the half-removed copy held. Only the
+    // directory the record names is removed, and only when nothing is using it; a job
+    // whose lane is somewhere else, or whose leftover is in use, goes back to the queue.
     for w in &used {
-        if store
-            .load()?
-            .workspaces
-            .get(&w.name)
-            .is_some_and(|known| known.removing)
-        {
-            remove_tree(Path::new(&w.path))?;
+        let registry = store.load()?;
+        let Some(known) = registry.workspaces.get(&w.name).filter(|k| k.removing) else {
+            continue;
+        };
+        if known.path != w.path || used_by(known, &registry.archives, &process_cwds()).is_some() {
+            // Not at once: the job would come straight back.
+            std::thread::sleep(wait.min(Duration::from_secs(60)));
+            return Err(Busy(w.name.clone()).into());
         }
+        remove_tree(Path::new(&known.path))?;
     }
     store.update(|r| {
         for w in used.iter().cloned() {
@@ -941,6 +950,9 @@ pub struct Policy {
     /// Untracked files are archived up to this many bytes in total
     /// (`archive_untracked_cap`).
     pub untracked_cap: u64,
+    /// Names of ignored paths GC may drop with a lane, besides the built-in ones
+    /// (`archive_bulk`): build output this host's repos make.
+    pub bulk: Vec<String>,
 }
 impl Default for Policy {
     fn default() -> Self {
@@ -953,6 +965,7 @@ impl Default for Policy {
             archive_budget: 20 << 30,
             archive_max_age_ms: 30 * 24 * 3_600_000,
             untracked_cap: archive::UNTRACKED_CAP,
+            bulk: Vec::new(),
         }
     }
 }
@@ -1178,10 +1191,12 @@ fn scan(store: &Store) -> Result<Value> {
 
 /// Archive the lane `w`, then remove its working copy. The caller holds the workspace.
 /// The archive is on disk and in the registry before the working copy goes.
-pub fn archive_lane(store: &Store, w: &Workspace, untracked_cap: u64) -> Result<Value> {
+pub fn archive_lane(store: &Store, w: &Workspace, policy: &Policy) -> Result<Value> {
     let path = Path::new(&w.path);
     let size = disk_usage(path);
-    let made = archive::create_capped(store, w, untracked_cap)?;
+    // What goes with the working copy and is in no archive: said, never silent.
+    let dropped = archive::gaps(store, w, policy.untracked_cap, &policy.bulk)?;
+    let made = archive::create_capped(store, w, policy.untracked_cap)?;
     let (key, record) = (made.key, made.record);
     let recorded = store.update(|r| {
         r.archives.insert(key.clone(), record.clone());
@@ -1214,8 +1229,10 @@ pub fn archive_lane(store: &Store, w: &Workspace, untracked_cap: u64) -> Result<
         }
         Ok(())
     })?;
-    Ok(json!({"name": w.name, "action": "archived", "archive": key,
-        "archive_bytes": record.bytes, "freed_bytes": size.saturating_sub(record.bytes)}))
+    Ok(
+        json!({"name": w.name, "action": "archived", "archive": key, "dropped": dropped,
+        "archive_bytes": record.bytes, "freed_bytes": size.saturating_sub(record.bytes)}),
+    )
 }
 
 /// Finish the removal of every archived workspace whose eviction was interrupted.
@@ -1314,15 +1331,7 @@ fn clean(
     for name in targets {
         let evicted = match name.contains('@') {
             true => purge_archive(store, &name, purge),
-            false => evict(
-                store,
-                &call.held,
-                &name,
-                purge,
-                call.policy.untracked_cap,
-                true,
-                None,
-            ),
+            false => evict(store, &call.held, &name, purge, &call.policy, true, None),
         };
         match evicted {
             Ok(Ok(done)) => {
@@ -1350,7 +1359,7 @@ fn evict(
     held: &[String],
     name: &str,
     purge: bool,
-    untracked_cap: u64,
+    host: &Policy,
     act: bool,
     policy: Option<&Rules>,
 ) -> Result<std::result::Result<Value, String>> {
@@ -1402,6 +1411,17 @@ fn evict(
             if let Some(why) = used_by(w, &registry.archives, &process_cwds()) {
                 return Ok(Err(why.to_string()));
             }
+            // A cache someone pushed to is not something to delete and make again.
+            if w.kind == Kind::Cache && !purge {
+                let foreign = archive::foreign_refs(path);
+                if let Some(first) = foreign.first() {
+                    return Ok(Err(format!(
+                        "it holds {} refs fleetq did not write ({first}): work was pushed to it; \
+                         --purge deletes it",
+                        foreign.len()
+                    )));
+                }
+            }
             if !act {
                 let action = match purge || w.kind.reproducible() {
                     true => "would purge",
@@ -1427,7 +1447,7 @@ fn evict(
                 mark_purged()?;
                 return Ok(Ok(purged(size + archives)));
             }
-            Ok(Ok(archive_lane(store, w, untracked_cap)?))
+            Ok(Ok(archive_lane(store, w, host)?))
         }
     }
 }
@@ -2031,9 +2051,7 @@ mod tests {
         let (_tmp, root, spec) = host();
         let store = Store::new(&root).unwrap();
         let cleaning = store.take("demo/l1").unwrap().unwrap();
-        std::env::set_var("FLEETQ_HOLD_WAIT", "200ms");
-        let refused = begin(&root.join("jobs/j1"), &spec);
-        std::env::remove_var("FLEETQ_HOLD_WAIT");
+        let refused = begin_within(&root.join("jobs/j1"), &spec, Duration::from_millis(200));
         assert!(is_busy(&refused.err().unwrap()));
         drop(cleaning);
         assert!(begin(&root.join("jobs/j1"), &spec).unwrap().is_some());
@@ -2086,6 +2104,52 @@ mod tests {
         );
         let now = Store::new(&root).unwrap().load().unwrap().workspaces["demo/l1"].clone();
         assert!(now.state == State::Live && !now.removing);
+    }
+
+    #[test]
+    fn a_job_only_clears_its_own_unused_lane_after_an_interrupted_eviction() {
+        let (tmp, root, spec) = host();
+        begin(&root.join("jobs/j1"), &spec)
+            .unwrap()
+            .unwrap()
+            .end()
+            .unwrap();
+        let lane = tmp.path().join("home/lanes/l1");
+        let elsewhere = tmp.path().join("home/projects/mine");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("work"), "").unwrap();
+        let store = Store::new(&root).unwrap();
+        let half_evicted = |path: &Path| {
+            store
+                .update(|r| {
+                    let w = r.workspaces.get_mut("demo/l1").unwrap();
+                    w.path = path.to_string_lossy().into_owned();
+                    w.state = State::Archived {
+                        archive: "demo/l1-x.tar.zst".into(),
+                    };
+                    w.removing = true;
+                    Ok(())
+                })
+                .unwrap()
+        };
+        let short = Duration::from_millis(200);
+        // The record names another directory (an adopted lane outside the lane root):
+        // the job's lane path is not what was being removed.
+        half_evicted(&elsewhere);
+        let other_path = begin_within(&root.join("jobs/j1"), &spec, short);
+        // The record names the job's lane, but something is using what is left of it.
+        half_evicted(&lane);
+        std::fs::write(lane.join(".fleetq-lock"), "").unwrap();
+        let in_use = begin_within(&root.join("jobs/j1"), &spec, short);
+        assert!(
+            is_busy(&other_path.err().unwrap()),
+            "the job must go back to the queue"
+        );
+        assert!(
+            is_busy(&in_use.err().unwrap()),
+            "the job must go back to the queue"
+        );
+        assert!(elsewhere.join("work").exists() && lane.join("data").exists());
     }
 
     #[test]

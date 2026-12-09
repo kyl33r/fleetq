@@ -381,7 +381,11 @@ workspace named on the command line that stays makes the command exit 1.
 
 - **A lane is archived, not deleted**, and `fleetq restore` brings it back.
 - **A repo cache or job directory is deleted.** Both can be made again. A cache that an
-  archive builds on is refused until that archive is restored or purged.
+  archive builds on is refused until that archive is restored or purged, and so is a
+  cache someone pushed work to, unless `--purge` is given.
+- **`clean` says what it drops.** Whatever goes with a lane and is in no archive (an
+  ignored file that is not bulk, untracked files over the cap, a nested repository) is
+  listed under the lane.
 - `--purge` deletes a lane and every archive of it. `fleetq clean <repo>/<lane>@<time>
   --purge` deletes one archive.
 - A job whose lane a clean or restore holds waits for it (10 minutes, or
@@ -404,12 +408,15 @@ adopted_min_age = "14d"         # the same for adopted lanes
 archive_budget = "20GiB"        # the most the archives may take
 archive_max_age = "30d"         # an archive that holds no work is purged past this
 archive_untracked_cap = "64MiB" # untracked files an archive keeps, in total
+archive_bulk = ["coverage"]     # more ignored names GC may drop with a lane
 ```
 
 **GC never destroys the only copy of uncommitted work.** A lane is archived, never
 deleted, and GC purges an archive only when the archive holds nothing that exists nowhere
-else: no diff, no untracked or result files, and every commit it carries is in a repo
-cache on the host. Any other archive goes only when someone asks for it by name
+else: no diff, no untracked or result files, and every commit it carries is reachable
+from a job's ref (`refs/fleetq/*`) in a repo cache on the host, which means the
+repository the job was sent from has it. A commit only the archive itself keeps in the
+cache, or that someone pushed there, does not count. Any other archive goes only when someone asks for it by name
 (`fleetq clean <name> --purge`), whatever has happened to its lane since.
 
 - **Below the high-water mark** GC evicts workspaces until free disk is back above it:
@@ -427,7 +434,16 @@ cache on the host. Any other archive goes only when someone asks for it by name
   - a repo cache a live lane on the host was cloned from (purged first, that lane's
     archive would have to carry the whole history);
   - a workspace on another volume than the fleetq root, since evicting it frees nothing
-    there.
+    there;
+  - a lane whose archive would leave work out: untracked files over the cap, a nested
+    repository, a submodule with changes or unpushed commits, tracked files marked
+    `skip-worktree` or `assume-unchanged`, commits only the reflog reaches, or an ignored
+    path that is not recognised bulk. Bulk is `node_modules`, `target`, `dist`, `build`,
+    `.venv`, `.next`, the Python and JS tool caches, and the names in the host's
+    `archive_bulk`. `fleetq clean <name>` archives such a lane anyway and lists what it
+    drops;
+  - a repo cache that holds refs fleetq did not write: someone pushed work to it from a
+    lane, so it cannot be made again. `fleetq clean <cache> --purge` deletes it.
 - **It stops** when free disk is back above the mark, or when what it freed covers the
   shortfall measured at the start (free space does not always rise when files go).
 - **Archives.** An archive that holds no work goes when it is older than
@@ -530,8 +546,8 @@ The tables:
 
 - `[[hosts]]`: `name`, `ssh`, `ssh_options`, `bin`, `root`, `tags`, `runners`,
   `heavy_runners`, `memory_cap`, `max_load`, `max_load_high`, `min_free_disk`,
-  `disk_high_water`, `min_age`, `archive_budget`, `archive_max_age`,
-  `archive_untracked_cap` (see GC), `[hosts.env]`, and `[[hosts.hooks]]` with `name`, `when`, `at`, `on_start`, `on_end`.
+  `disk_high_water`, `min_age`, `adopted_min_age`, `archive_budget`, `archive_max_age`,
+  `archive_untracked_cap`, `archive_bulk` (see GC), `[hosts.env]`, and `[[hosts.hooks]]` with `name`, `when`, `at`, `on_start`, `on_end`.
   `setup_env_from` (ssh hosts) maps a variable name to a command run on that host just
   before a repo's setup; its output is the variable's value for the setup steps of repos
   that list it in `setup_env`, never logged, and unset before the check.

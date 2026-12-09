@@ -69,6 +69,11 @@ pub struct HostConfig {
     /// An archive keeps untracked files up to this much in total. Default `64MiB`.
     #[serde(default)]
     pub archive_untracked_cap: Option<String>,
+    /// Names of ignored files and directories GC may drop with a lane, besides the
+    /// built-in ones (`node_modules`, `target`, `dist`, …): build output of this host's
+    /// repos, such as `coverage`.
+    #[serde(default)]
+    pub archive_bulk: Vec<String>,
     /// Environment set for every job on this host, after the remote login's PATH/HOME
     /// (for example a PATH that includes ~/.cargo/bin).
     #[serde(default)]
@@ -114,6 +119,7 @@ impl HostConfig {
             archive_budget: None,
             archive_max_age: None,
             archive_untracked_cap: None,
+            archive_bulk: Vec::new(),
             env: Default::default(),
             hooks: Vec::new(),
         }
@@ -175,6 +181,7 @@ impl HostConfig {
     pub fn disk_policy(&self) -> Result<crate::disk::Policy> {
         let mut policy = crate::disk::Policy {
             host: self.name.clone(),
+            bulk: self.archive_bulk.clone(),
             ..Default::default()
         };
         let size = |field: &str, value: &Option<String>| -> Result<Option<u64>> {

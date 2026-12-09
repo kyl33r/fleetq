@@ -574,6 +574,14 @@ fn clean_text(v: &serde_json::Value) -> String {
                 .as_str()
                 .map_or(String::new(), |a| format!("  archives/{a}"))
         ));
+        // What went with the working copy and is in no archive.
+        for d in c["dropped"].as_array().into_iter().flatten() {
+            out.push_str(&format!(
+                "{:<8}   dropped: {}\n",
+                "",
+                d.as_str().unwrap_or("?")
+            ));
+        }
     }
     for r in v["refused"].as_array().into_iter().flatten() {
         out.push_str(&format!(

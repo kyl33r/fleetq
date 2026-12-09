@@ -138,12 +138,13 @@ fn keeps_archive(
             .map(|e| e.path())
             .collect(),
     };
+    // Reachable from a job's ref, so the caller's repository has every one of them. A
+    // commit this archive's own anchor keeps alive, or that someone pushed, is not that.
     let tips: std::collections::BTreeSet<String> = content.tips.iter().cloned().collect();
-    let in_a_cache = !tips.is_empty()
-        && caches
-            .iter()
-            .filter(|c| c.is_dir())
-            .any(|cache| archive::present(cache, &tips).is_ok_and(|found| found == tips));
+    let in_a_cache = caches
+        .iter()
+        .filter(|c| c.is_dir())
+        .any(|cache| archive::covered(cache, &tips));
     (!in_a_cache).then(|| format!("it holds commits no repo cache on this host has: {by_name}"))
 }
 
@@ -272,6 +273,21 @@ fn spares(
                 age(changed),
                 age(min_age)
             ));
+        }
+    }
+    // Last, since it asks git several questions: would the archive hold everything?
+    if !w.kind.reproducible() {
+        if let Ok(gaps) = archive::gaps(store, w, policy.untracked_cap, &policy.bulk) {
+            if let Some(first) = gaps.first() {
+                return Some(format!(
+                    "its archive would leave out {first}{}: `fleetq clean {}` archives it anyway and says what it drops",
+                    match gaps.len() {
+                        1 => String::new(),
+                        n => format!(" and {} more", n - 1),
+                    },
+                    w.name
+                ));
+            }
         }
     }
     None
@@ -407,7 +423,7 @@ pub fn run(store: &Store, call: &Call, dry_run: bool, host: &Host) -> Result<Val
                     &call.held,
                     &w.name,
                     false,
-                    policy.untracked_cap,
+                    policy,
                     !dry_run,
                     Some(&rules),
                 ),
@@ -859,9 +875,10 @@ mod tests {
             if !kind.reproducible() {
                 sh(
                     &path,
-                    "git init -q -b main . && echo bulk/ > .gitignore && git add -A && git commit -qm base && mkdir bulk",
+                    "git init -q -b main . && echo node_modules/ > .gitignore && git add -A && git commit -qm base && mkdir node_modules",
                 );
-                std::fs::write(path.join("bulk/data"), vec![7u8; 2 * MIB as usize]).unwrap();
+                std::fs::write(path.join("node_modules/data"), vec![7u8; 2 * MIB as usize])
+                    .unwrap();
             } else {
                 std::fs::write(path.join("data"), vec![7u8; 2 * MIB as usize]).unwrap();
             }
@@ -936,12 +953,12 @@ mod tests {
         );
         sh(
             &f.top,
-            "git init -q --bare root/repos/base.git && git -C root/repos/base.git fetch -q ../../../src HEAD:refs/keep",
+            "git init -q --bare root/repos/base.git && git -C root/repos/base.git fetch -q ../../../src HEAD:refs/fleetq/j0",
         );
         let out = std::process::Command::new("git")
             .arg("-C")
             .arg(&cache)
-            .args(["rev-parse", "refs/keep"])
+            .args(["rev-parse", "refs/fleetq/j0"])
             .output()
             .unwrap();
         (
@@ -1626,7 +1643,7 @@ this file when it is.
         let parent = lane.parent().unwrap();
         let locked = std::fs::Permissions::from_mode(0o555);
         std::fs::set_permissions(parent, locked).unwrap();
-        let failed = archive_lane(&f.store, &w, archive::UNTRACKED_CAP);
+        let failed = archive_lane(&f.store, &w, &policy());
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(failed.is_err());
         let now = f.store.load().unwrap().workspaces["demo/idle"].clone();

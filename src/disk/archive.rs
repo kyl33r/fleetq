@@ -201,6 +201,233 @@ fn files_under(base: &Path, path: &Path, out: &mut BTreeSet<PathBuf>) {
     }
 }
 
+/// The refs fleetq itself writes into a repo cache: `refs/fleetq/<job>` for the commit a
+/// job was sent with (the caller's repository has it), and under `refs/fleetq-archive/`
+/// what archives keep alive. Any other ref was pushed there by someone working in a lane.
+const JOB_REFS: &str = "refs/fleetq/";
+const ANCHOR_REFS: &str = "refs/fleetq-archive/";
+
+/// The refs in `cache` that fleetq did not write. A cache with such refs holds work that
+/// may exist nowhere else, so it is not something to delete and make again.
+pub fn foreign_refs(cache: &Path) -> Vec<String> {
+    git(cache, &["for-each-ref", "--format=%(refname)"], None)
+        .map(|out| {
+            lines(&out)
+                .into_iter()
+                .filter(|r| !r.starts_with(JOB_REFS) && !r.starts_with(ANCHOR_REFS))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether every one of `tips` is a commit reachable from a job ref in `cache`: a commit
+/// the caller's repository has. Reachable, not merely present: an object kept alive only
+/// by an archive's own anchor, or by a ref someone pushed, does not count.
+pub(super) fn covered(cache: &Path, tips: &BTreeSet<String>) -> bool {
+    if tips.is_empty() {
+        return false;
+    }
+    let input: String = tips.iter().map(|t| format!("{t}\n")).collect();
+    let all_commits = git(
+        cache,
+        &["cat-file", "--batch-check"],
+        Some(input.as_bytes()),
+    )
+    .is_ok_and(|out| {
+        let kinds = lines(&out);
+        kinds.len() == tips.len() && kinds.iter().all(|l| l.split(' ').nth(1) == Some("commit"))
+    });
+    all_commits
+        && git(
+            cache,
+            &["rev-list", "--stdin", "--not", "--glob=refs/fleetq/*"],
+            Some(input.as_bytes()),
+        )
+        .is_ok_and(|beyond| beyond.is_empty())
+}
+
+/// Names of ignored paths that are built or installed, never written by hand: dropping
+/// them loses nothing.
+const BULK: &[&str] = &[
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".venv",
+    ".next",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".turbo",
+    ".eslintcache",
+    ".DS_Store",
+];
+
+/// What an archive of the lane `w` would leave out: work that would be gone with the
+/// working copy. Unattended eviction spares a lane with any; `fleetq clean <name>` goes
+/// ahead and reports them.
+pub fn gaps(store: &Store, w: &Workspace, cap: u64, bulk: &[String]) -> Result<Vec<String>> {
+    let lane = Path::new(&w.path);
+    let mut gaps: Vec<String> = plan(lane, w, cap)?
+        .skipped
+        .into_iter()
+        .map(|s| format!("{} ({})", s.path, s.reason))
+        .collect();
+    // Ignored paths are never archived. Only recognised bulk may go without a word.
+    let recognised = |p: &Path| {
+        p.components().any(|c| {
+            let name = c.as_os_str().to_string_lossy();
+            BULK.contains(&name.as_ref())
+                || bulk.iter().any(|b| *b == name)
+                || name.ends_with(".pyc")
+        })
+    };
+    for p in paths(&git(
+        lane,
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        ],
+        None,
+    )?) {
+        if !w.results.iter().any(|r| p.starts_with(r)) && !recognised(&p) {
+            gaps.push(format!("{} (ignored, so not archived)", shown(&p)));
+        }
+    }
+    // Edits git is told not to look at are not in the diff.
+    let unseen = lines(&git(lane, &["ls-files", "-v"], None)?)
+        .iter()
+        .filter(|l| l.starts_with(|c: char| c.is_ascii_lowercase() || c == 'S'))
+        .count();
+    if unseen > 0 {
+        gaps.push(format!(
+            "{unseen} tracked files marked skip-worktree or assume-unchanged (their edits are not in the diff)"
+        ));
+    }
+    // A submodule is its own repository: its changes and commits are not in this one's diff.
+    if lane.join(".gitmodules").exists() {
+        match git(lane, &["submodule", "status", "--recursive"], None) {
+            Ok(status) => {
+                for line in lines(&status) {
+                    let Some(sub) = line.get(1..).and_then(|l| l.split(' ').nth(1)) else {
+                        continue;
+                    };
+                    if line.starts_with('-') {
+                        continue;
+                    }
+                    let dir = lane.join(sub);
+                    let dirty = git(&dir, &["status", "--porcelain"], None)
+                        .map_or(true, |out| !out.is_empty());
+                    let unpushed = git(
+                        &dir,
+                        &["rev-list", "-n", "1", "HEAD", "--not", "--remotes"],
+                        None,
+                    )
+                    .map_or(true, |out| !out.is_empty());
+                    if dirty || unpushed {
+                        gaps.push(format!(
+                            "submodule {sub} ({})",
+                            if dirty {
+                                "uncommitted changes"
+                            } else {
+                                "commits not on its remote"
+                            }
+                        ));
+                    }
+                }
+            }
+            Err(_) => gaps.push("submodules (their state could not be read)".into()),
+        }
+    }
+    // Commits only the reflog still reaches are not in the bundle.
+    let lost: BTreeSet<String> = lines(&git(
+        lane,
+        &["rev-list", "--reflog", "--not", "--all", "HEAD"],
+        None,
+    )?)
+    .into_iter()
+    .collect();
+    if !lost.is_empty() && !cache_of(store, lane).is_some_and(|cache| covered(&cache, &lost)) {
+        gaps.push(format!(
+            "{} commits reachable only from the reflog",
+            lost.len()
+        ));
+    }
+    Ok(gaps)
+}
+
+/// Which files an archive of `lane` takes, and which untracked files it leaves out.
+struct Plan {
+    /// Result files and the untracked files within the cap, relative to the lane.
+    keep: BTreeSet<PathBuf>,
+    skipped: Vec<Skipped>,
+    /// How many of `keep` are untracked files.
+    untracked: usize,
+}
+
+fn plan(lane: &Path, w: &Workspace, cap: u64) -> Result<Plan> {
+    // Result paths first: they are archived whole, ignored or not.
+    let mut results = BTreeSet::new();
+    let mut skipped = Vec::new();
+    for p in &w.results {
+        // Through a symlink the path is outside the lane: not this workspace's to
+        // archive, and a restore would write back through the link.
+        if under_symlink(lane, Path::new(p)) {
+            skipped.push(Skipped {
+                path: p.clone(),
+                bytes: 0,
+                reason: "under a symlinked directory".into(),
+            });
+            continue;
+        }
+        files_under(lane, &lane.join(p), &mut results);
+    }
+    let mut keep: BTreeSet<PathBuf> = results.clone();
+    let mut total = 0u64;
+    let mut untracked = 0;
+    for p in paths(&git(
+        lane,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        None,
+    )?) {
+        if keep.contains(&p) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(lane.join(&p)) else {
+            continue;
+        };
+        let skip = |reason: &str| Skipped {
+            path: shown(&p),
+            bytes: meta.len(),
+            reason: reason.into(),
+        };
+        if meta.is_dir() {
+            skipped.push(skip("a nested repository"));
+        } else if !meta.is_file() && !meta.is_symlink() {
+            skipped.push(skip("not a regular file"));
+        } else if total + meta.len() > cap {
+            skipped.push(skip(&format!(
+                "over the {} MiB cap on untracked files",
+                cap >> 20
+            )));
+        } else {
+            total += meta.len();
+            untracked += 1;
+            keep.insert(p);
+        }
+    }
+    Ok(Plan {
+        keep,
+        skipped,
+        untracked,
+    })
+}
+
 /// Archive the lane `w`. The working copy is left as it is; the caller removes it.
 pub fn create(store: &Store, w: &Workspace) -> Result<Created> {
     create_capped(store, w, UNTRACKED_CAP)
@@ -428,57 +655,12 @@ fn write(
 ) -> Result<(u64, Content)> {
     let diff = git(lane, DIFF_ARGS, None)?;
     let tips: BTreeSet<String> = refs.values().cloned().chain([head.clone()]).collect();
-    // Result paths first: they are archived whole, ignored or not.
-    let mut results = BTreeSet::new();
-    let mut skipped = Vec::new();
-    for p in &w.results {
-        // Through a symlink the path is outside the lane: not this workspace's to
-        // archive, and a restore would write back through the link.
-        if under_symlink(lane, Path::new(p)) {
-            skipped.push(Skipped {
-                path: p.clone(),
-                bytes: 0,
-                reason: "under a symlinked directory".into(),
-            });
-            continue;
-        }
-        files_under(lane, &lane.join(p), &mut results);
-    }
+    let Plan {
+        keep,
+        skipped,
+        untracked,
+    } = plan(lane, w, cap)?;
     let in_results = |p: &Path| w.results.iter().any(|r| p.starts_with(r));
-    let mut keep: BTreeSet<PathBuf> = results.clone();
-    let mut total = 0u64;
-    let mut untracked = 0;
-    for p in paths(&git(
-        lane,
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-        None,
-    )?) {
-        if keep.contains(&p) {
-            continue;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(lane.join(&p)) else {
-            continue;
-        };
-        let skip = |reason: &str| Skipped {
-            path: shown(&p),
-            bytes: meta.len(),
-            reason: reason.into(),
-        };
-        if meta.is_dir() {
-            skipped.push(skip("a nested repository"));
-        } else if !meta.is_file() && !meta.is_symlink() {
-            skipped.push(skip("not a regular file"));
-        } else if total + meta.len() > cap {
-            skipped.push(skip(&format!(
-                "over the {} MiB cap on untracked files",
-                cap >> 20
-            )));
-        } else {
-            total += meta.len();
-            untracked += 1;
-            keep.insert(p);
-        }
-    }
     let mut ignored: Vec<String> = paths(&git(
         lane,
         &[
@@ -807,7 +989,7 @@ mod tests {
     fn archive(h: &Host) -> serde_json::Value {
         let store = Store::new(&h.root).unwrap();
         let lane = store.load().unwrap().workspaces["demo/l1"].clone();
-        super::super::archive_lane(&store, &lane, UNTRACKED_CAP).unwrap()
+        super::super::archive_lane(&store, &lane, &super::super::Policy::default()).unwrap()
     }
     fn restore_op(no_setup: bool) -> Op {
         Op::Restore {
@@ -938,6 +1120,17 @@ mod tests {
             "git clone -q --no-checkout root/repos/demo.git lanes/l1 2>/dev/null
              git -C lanes/l1 fetch -q ../../root/repos/demo.git refs/fleetq/j1
              git -C lanes/l1 checkout -qf --detach FETCH_HEAD",
+        );
+    }
+    /// Clone the lane from the cache at `reference`.
+    fn clone_lane_at(top: &Path, reference: &str) {
+        sh(
+            top,
+            &format!(
+                "git clone -q --no-checkout root/repos/demo.git lanes/l1 2>/dev/null
+                 git -C lanes/l1 fetch -q ../../root/repos/demo.git {reference}
+                 git -C lanes/l1 checkout -qf --detach FETCH_HEAD"
+            ),
         );
     }
     /// A job starts in lane `demo/l1`: its supervisor claims the lane and lets go.
@@ -1335,13 +1528,23 @@ mod tests {
         );
     }
 
-    /// Run GC with a policy under which every archive is over the budget and past every age.
-    fn gc_at_its_most_eager(h: &Host) -> serde_json::Value {
+    /// Run GC on the host as if it had `free` bytes free, with `change` applied to a
+    /// policy under which nothing is too recent.
+    fn run_gc(
+        h: &Host,
+        free: u64,
+        change: impl FnOnce(&mut super::super::Policy),
+    ) -> serde_json::Value {
         let machine = super::super::gc::Host {
-            free: Box::new(|| Ok(u64::MAX)),
+            free: Box::new(move || Ok(free)),
             device: Box::new(|_| Some(1)),
             notice: h.top.join("NEEDS-DISK"),
         };
+        let mut policy = super::super::Policy {
+            min_age_ms: 0,
+            ..Default::default()
+        };
+        change(&mut policy);
         let call = Call {
             op: Op::Gc {
                 dry_run: false,
@@ -1349,14 +1552,179 @@ mod tests {
             },
             held: Vec::new(),
             env: Default::default(),
-            policy: super::super::Policy {
-                archive_budget: 1,
-                archive_max_age_ms: 0,
-                min_age_ms: 0,
-                ..Default::default()
-            },
+            policy,
         };
         super::super::gc::run(&Store::new(&h.root).unwrap(), &call, false, &machine).unwrap()
+    }
+    /// GC with every archive over the budget and past every age: it purges what it may.
+    fn gc_at_its_most_eager(h: &Host) -> serde_json::Value {
+        run_gc(h, u64::MAX, |p| {
+            p.archive_budget = 1;
+            p.archive_max_age_ms = 0;
+        })
+    }
+    fn spared_reason(run: &serde_json::Value) -> String {
+        run["spared"][0]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    }
+
+    #[test]
+    fn gc_spares_a_lane_whose_archive_would_leave_work_out_and_clean_says_what_it_drops() {
+        // Each: what is in the lane, and how the gap is named.
+        let cases: [(&str, &str); 6] = [
+            (
+                "head -c 3000 /dev/zero > big.bin",
+                "big.bin (over the 0 MiB cap on untracked files)",
+            ),
+            (
+                "git init -q nested && git -C nested commit -q --allow-empty -m inner",
+                "nested/ (a nested repository)",
+            ),
+            (
+                "echo .env.local >> .git/info/exclude && echo TOKEN=1 > .env.local",
+                ".env.local (ignored, so not archived)",
+            ),
+            (
+                "git update-index --skip-worktree text.txt && echo hidden >> text.txt",
+                "1 tracked files marked skip-worktree or assume-unchanged",
+            ),
+            (
+                "echo more > more.txt && git add more.txt && git commit -qm local && git checkout -q --detach HEAD~1",
+                "1 commits reachable only from the reflog",
+            ),
+            (
+                "git init -q ../../sub && git -C ../../sub commit -q --allow-empty -m s
+                 git -c protocol.file.allow=always submodule add -q \"$PWD/../../sub\" sub 2>/dev/null
+                 git commit -qm 'add sub' && echo change > sub/wip",
+                "submodule sub (uncommitted changes)",
+            ),
+        ];
+        for (make, gap) in cases {
+            let h = host();
+            sh(&h.lane, make);
+            // Low on disk, the lane idle long enough: GC would archive it, but for the gap.
+            let gc = run_gc(&h, 0, |p| p.untracked_cap = 1000);
+            assert_eq!(gc["evicted"], serde_json::json!([]), "{gap}: {gc}");
+            let reason = spared_reason(&gc);
+            assert!(
+                reason.starts_with(&format!("its archive would leave out {gap}")),
+                "{gap}: {reason}"
+            );
+            assert!(h.lane.exists(), "{gap}: the lane was evicted");
+            // An operator who names the lane gets the archive, and is told what went.
+            let cleaned = run(
+                &h.root,
+                &Call {
+                    op: clean(&["demo/l1"], &[]),
+                    held: Vec::new(),
+                    env: Default::default(),
+                    policy: super::super::Policy {
+                        untracked_cap: 1000,
+                        ..Default::default()
+                    },
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                cleaned["cleaned"][0]["action"], "archived",
+                "{gap}: {cleaned}"
+            );
+            let dropped = cleaned["cleaned"][0]["dropped"].as_array().unwrap();
+            assert!(
+                dropped.iter().any(|d| d.as_str().unwrap().starts_with(gap)),
+                "{gap}: {dropped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gc_archives_a_lane_whose_only_ignored_files_are_bulk_and_results() {
+        let h = host();
+        sh(
+            &h.lane,
+            "mkdir -p node_modules/pkg dist .eval-artifacts coverage
+             echo bulk > node_modules/pkg/index.js && echo built > dist/out.js
+             echo coverage/ >> .git/info/exclude && echo report > coverage/lcov
+             echo score > .eval-artifacts/run.json && echo note > notes.txt",
+        );
+        // `coverage` is not built in: this host's configuration names it as bulk.
+        let unnamed = run_gc(&h, 0, |_| {});
+        assert!(spared_reason(&unnamed).contains("coverage/ (ignored, so not archived)"));
+        let run = run_gc(&h, 0, |p| p.bulk = vec!["coverage".into()]);
+        assert_eq!(run["evicted"][0]["action"], "archived", "{run}");
+        assert_eq!(run["evicted"][0]["dropped"], serde_json::json!([]));
+        assert!(!h.lane.exists());
+    }
+
+    #[test]
+    fn an_archive_whose_commit_only_its_own_anchor_keeps_alive_is_not_purged() {
+        let h = host();
+        let archived = archive(&h);
+        // The job's ref goes. The commit is still in the cache, but only the archive's
+        // anchor keeps it there, and purging the archive would let it go.
+        sh(&h.cache, "git update-ref -d refs/fleetq/j1");
+        let run = gc_at_its_most_eager(&h);
+        assert_eq!(run["archives_purged"], serde_json::json!([]), "{run}");
+        assert!(spared_reason(&run).starts_with("it holds commits no repo cache"));
+        assert!(h
+            .root
+            .join("archives")
+            .join(archived["archive"].as_str().unwrap())
+            .exists());
+    }
+
+    #[test]
+    fn work_pushed_to_a_cache_keeps_the_cache_and_the_archive_built_on_it() {
+        let h = host();
+        // Someone pushed a branch from the lane to its origin, the cache: the only ref
+        // that reaches the commit now.
+        sh(
+            &h.cache,
+            "git update-ref refs/heads/feature refs/fleetq/j1 && git update-ref -d refs/fleetq/j1",
+        );
+        Store::new(&h.root)
+            .unwrap()
+            .update(|r| {
+                r.workspaces.insert(
+                    "cache/demo".into(),
+                    Workspace {
+                        name: "cache/demo".into(),
+                        kind: Kind::Cache,
+                        path: h.cache.to_string_lossy().into_owned(),
+                        setup: vec![],
+                        results: vec![],
+                        last_used_ms: 0,
+                        ..r.workspaces["demo/l1"].clone()
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+        std::fs::remove_dir_all(&h.lane).unwrap();
+        // The cache is not something to delete and make again: GC and a plain clean spare it.
+        let run = run_gc(&h, 0, |_| {});
+        let kept = "it holds 1 refs fleetq did not write (refs/heads/feature)";
+        assert!(spared_reason(&run).starts_with(kept), "{run}");
+        let refused = call(&h.root, clean(&["cache/demo"], &[]));
+        assert!(
+            refused["refused"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with(kept),
+            "{refused}"
+        );
+        assert!(h.cache.exists());
+        // An archive whose commit only that branch reaches holds the only durable copy.
+        clone_lane_at(&h.top, "refs/heads/feature");
+        archive(&h);
+        let run = gc_at_its_most_eager(&h);
+        assert_eq!(run["archives_purged"], serde_json::json!([]), "{run}");
+        assert!(run["spared"].as_array().unwrap().iter().any(|s| s["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("it holds commits no repo cache")));
     }
 
     #[test]
@@ -1506,7 +1874,9 @@ mod tests {
         let lane = store.load().unwrap().workspaces["demo/l1"].clone();
         // The registry cannot be read or written: what a full disk does to the update.
         std::fs::write(h.root.join(super::super::REGISTRY), "{").unwrap();
-        assert!(super::super::archive_lane(&store, &lane, UNTRACKED_CAP).is_err());
+        assert!(
+            super::super::archive_lane(&store, &lane, &super::super::Policy::default()).is_err()
+        );
         assert!(h.lane.join("notes dir/deep/plain text.txt").exists());
         let mut left = BTreeSet::new();
         files_under(&h.root, &h.root.join("archives"), &mut left);
