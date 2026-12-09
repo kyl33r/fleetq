@@ -956,6 +956,7 @@ mod maintenance_tests {
                 hooks: Vec::new(),
                 hook_env: Default::default(),
                 workspace: None,
+                relay: false,
             };
             native::atomic_json(&dir.join("spec.json"), &spec).unwrap();
             ids.push(id);

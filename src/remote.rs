@@ -34,6 +34,38 @@ const HOST_LOCAL_ENV: &[&str] = &["PATH", "HOME", "USER", "LOGNAME", "SHELL", "T
 
 pub const REMOTE_SPEC: &str = "remote-spec.json";
 pub const REMOTE_RESULT: &str = "remote-result.json";
+/// The host supervisor's latest sample, kept in the local job directory by the helper.
+pub const REMOTE_STATS: &str = "remote-stats.json";
+/// Present in the local job directory while the memory pool wants the job paused.
+pub const PAUSE_REQUEST: &str = "pause-requested";
+
+/// The latest sample the host's supervisor reported for the job in `local_dir`.
+pub fn read_stats(local_dir: &Path) -> Option<crate::model::Stats> {
+    serde_json::from_slice(&std::fs::read(local_dir.join(REMOTE_STATS)).ok()?).ok()
+}
+
+/// Keep the host supervisor's samples where the local supervisor reads them. Draining
+/// the events also keeps the remote supervisor from blocking on a full pipe.
+fn relay_samples(events: impl Read, local_dir: &Path) {
+    let (stats, temp) = (
+        local_dir.join(REMOTE_STATS),
+        local_dir.join(format!("{REMOTE_STATS}.tmp")),
+    );
+    for line in std::io::BufRead::split(std::io::BufReader::new(events), b'\n') {
+        let Ok(line) = line else { return };
+        if let Ok(crate::model::RunnerEvent::Sample { stats: sample, .. }) =
+            serde_json::from_slice(&line)
+        {
+            // Replaced twice a second and never needed after a crash: no fsync.
+            let written = serde_json::to_vec(&sample)
+                .ok()
+                .and_then(|bytes| std::fs::write(&temp, bytes).ok());
+            if written.is_some() {
+                let _ = std::fs::rename(&temp, &stats);
+            }
+        }
+    }
+}
 
 fn ssh(host: &HostConfig, remote_command: &str) -> Result<Command> {
     let mut cmd = host.ssh_command().context("host has no ssh destination")?;
@@ -118,11 +150,12 @@ pub fn run(host_json: &str, local_dir: &Path) -> Result<i32> {
 
 fn run_job(host: &HostConfig, mut spec: RunSpec, local_dir: &Path) -> Result<i32> {
     let rdir = format!("{}/jobs/{}", host.root, spec.id);
-    // One round trip: create the job directory and learn the remote's own basics.
+    // One round trip: create the job directory and learn the remote's own basics. A run
+    // the memory pool killed left its directory behind; this run starts from a fresh one.
     let probe = String::from_utf8(ssh_output(
         host,
         &format!(
-            "umask 077 && mkdir -p {d}/work && cd {d} && pwd && printf '%s\\n' \"$HOME\" \"$PATH\" \"${{USER:-}}\" \"${{SHELL:-/bin/sh}}\"",
+            "umask 077 && rm -rf {d} && mkdir -p {d}/work && cd {d} && pwd && printf '%s\\n' \"$HOME\" \"$PATH\" \"${{USER:-}}\" \"${{SHELL:-/bin/sh}}\"",
             d = shell_word(&rdir)
         ),
         None,
@@ -194,7 +227,7 @@ fn run_job(host: &HostConfig, mut spec: RunSpec, local_dir: &Path) -> Result<i32
     // From here on use the absolute directory: the supervisor starts the job in its own cwd.
     let rdir = abs_dir.to_string();
     let tails = [Stream::Stdout, Stream::Stderr].map(|s| Tail::start(host, &rdir, s));
-    let outcome = supervise(host, &rdir);
+    let outcome = supervise(host, &rdir, local_dir);
     let offsets = tails.map(|t| t.map_or(0, Tail::stop));
     let fetched = fetch(host, &rdir, local_dir, offsets);
     if fetched.is_err() {
@@ -394,8 +427,9 @@ fn run_end_hooks(host: &HostConfig, spec: &RunSpec) {
 }
 
 /// Start the remote supervisor and keep its control channel until it exits. A local
-/// SIGTERM/SIGINT/SIGHUP becomes a remote cancellation.
-fn supervise(host: &HostConfig, rdir: &str) -> Result<()> {
+/// SIGTERM/SIGINT/SIGHUP becomes a remote cancellation; the local supervisor's pause
+/// request (`PAUSE_REQUEST`) becomes a remote pause, and its removal a resume.
+fn supervise(host: &HostConfig, rdir: &str, local_dir: &Path) -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         signal_hook::flag::register(sig, stop.clone())?;
@@ -410,13 +444,12 @@ fn supervise(host: &HostConfig, rdir: &str) -> Result<()> {
     .spawn()
     .context("start remote supervisor")?;
     let mut control = child.stdin.take().context("control pipe")?;
-    let mut events = child.stdout.take().context("event pipe")?;
+    let events = child.stdout.take().context("event pipe")?;
     control.write_all(b"G")?;
-    // Drain events so the remote supervisor never blocks on a full pipe.
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while matches!(events.read(&mut buf), Ok(n) if n > 0) {}
-    });
+    let stats_dir = local_dir.to_path_buf();
+    std::thread::spawn(move || relay_samples(events, &stats_dir));
+    let pause_request = local_dir.join(PAUSE_REQUEST);
+    let mut paused = false;
     let mut cancelled_at: Option<Instant> = None;
     loop {
         if let Some(status) = child.try_wait()? {
@@ -431,6 +464,10 @@ fn supervise(host: &HostConfig, rdir: &str) -> Result<()> {
         if stop.load(Ordering::Relaxed) && cancelled_at.is_none() {
             let _ = control.write_all(b"C");
             cancelled_at = Some(Instant::now());
+        }
+        if pause_request.exists() != paused && cancelled_at.is_none() {
+            paused = !paused;
+            let _ = control.write_all(if paused { b"P" } else { b"R" });
         }
         if cancelled_at.is_some_and(|t| t.elapsed() > Duration::from_secs(30)) {
             let _ = child.kill();
@@ -563,4 +600,34 @@ fn fetch(host: &HostConfig, rdir: &str, local_dir: &Path, offsets: [u64; 2]) -> 
         serde_json::from_slice(&result).context("remote result")?;
     crate::native::atomic_json(&local_dir.join(REMOTE_RESULT), &outcome)?;
     Ok(outcome.exit_code.unwrap_or(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{RunnerEvent, Stats};
+
+    #[test]
+    fn the_hosts_latest_sample_is_kept_for_the_local_supervisor() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_stats(dir.path()).is_none());
+        let sample = |footprint_bytes| {
+            let event = RunnerEvent::Sample {
+                stats: Stats {
+                    footprint_bytes,
+                    ..Default::default()
+                },
+                stdout_truncated: false,
+                stderr_truncated: false,
+            };
+            serde_json::to_string(&event).unwrap()
+        };
+        let events = format!(
+            "{{\"event\":\"started\",\"at_ms\":1,\"pid\":2,\"token\":3}}\n{}\nnot json\n{}\n",
+            sample(100),
+            sample(700)
+        );
+        relay_samples(events.as_bytes(), dir.path());
+        assert_eq!(read_stats(dir.path()).unwrap().footprint_bytes, 700);
+    }
 }

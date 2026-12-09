@@ -1658,6 +1658,7 @@ mod tests {
             hooks: Vec::new(),
             hook_env: Default::default(),
             workspace: usage,
+            relay: false,
         }
     }
     fn call(root: &Path, op: Op) -> Value {

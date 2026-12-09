@@ -84,6 +84,7 @@ impl Executor for Ssh {
                 lane: None,
                 ..u.clone()
             }),
+            relay: true,
         })
     }
     /// The outcome the host reported, when the helper fetched one.

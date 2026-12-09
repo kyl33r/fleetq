@@ -205,6 +205,12 @@ pub struct Outcome {
     /// The job never started (a clean or restore held its workspace): queue it again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub requeue: bool,
+    /// Time a memory pool held the job stopped. It is not part of `elapsed_ms`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub paused_ms: u64,
+}
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 impl Outcome {
     pub fn interrupted(message: &str) -> Self {
@@ -222,6 +228,7 @@ impl Outcome {
             stderr_truncated: false,
             stats: Stats::default(),
             requeue: false,
+            paused_ms: 0,
         }
     }
 }
@@ -420,6 +427,10 @@ pub struct RunSpec {
     /// What the job uses on its host (its owner, its lane), for the host's workspace registry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<crate::disk::Usage>,
+    /// The command is the `__remote` helper of a job on another host. The helper passes
+    /// pause and resume on to that host's supervisor and brings its samples back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relay: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]

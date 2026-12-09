@@ -143,6 +143,7 @@ impl Server {
             hooks: Vec::new(),
             hook_env: Default::default(),
             workspace: Some(self.usage(j)),
+            relay: false,
         };
         // Host hooks matching this job run on the host, inside its supervisor.
         let mut spec = spec;

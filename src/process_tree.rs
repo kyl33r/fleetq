@@ -495,23 +495,7 @@ impl<H: Host> ProcessTree<H> {
     /// Every identifiable member is killed even when others are unresolved;
     /// the error then names each unresolved identity.
     pub fn kill(&mut self) -> Result<()> {
-        let deadline = Instant::now() + FREEZE_LIMIT;
-        loop {
-            let mut settled = self.refresh().is_ok();
-            let before = self.members.clone();
-            for identity in self.identities() {
-                // Unresolved members are reported by the final pass below.
-                let _ = self.signal(identity, libc::SIGSTOP);
-            }
-            settled &= self.refresh().is_ok();
-            for identity in self.identities() {
-                settled &= self.stopped_or_gone(identity).unwrap_or(true);
-            }
-            if (settled && self.members == before) || Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        self.freeze();
         let refreshed = self.refresh();
         let mut unresolved = Vec::new();
         for identity in self.identities().into_iter().rev() {
@@ -530,6 +514,42 @@ impl<H: Host> ProcessTree<H> {
                 unresolved.join("; ")
             ))
         }
+    }
+
+    /// Stop every member, repeating discovery until none is running and none is new.
+    /// Bounded by `FREEZE_LIMIT`; a member that cannot be signalled is left to the caller.
+    fn freeze(&mut self) {
+        let deadline = Instant::now() + FREEZE_LIMIT;
+        loop {
+            let mut settled = self.refresh().is_ok();
+            let before = self.members.clone();
+            for identity in self.identities() {
+                let _ = self.signal(identity, libc::SIGSTOP);
+            }
+            settled &= self.refresh().is_ok();
+            for identity in self.identities() {
+                settled &= self.stopped_or_gone(identity).unwrap_or(true);
+            }
+            if (settled && self.members == before) || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Hold the whole tree stopped (SIGSTOP). It keeps its memory and stops growing.
+    /// Calling it again stops members that appeared since.
+    pub fn pause(&mut self) {
+        self.freeze();
+    }
+
+    /// Let a paused tree run again (SIGCONT to every member).
+    pub fn resume(&mut self) -> Result<()> {
+        self.refresh()?;
+        for identity in self.identities() {
+            self.signal(identity, libc::SIGCONT)?;
+        }
+        Ok(())
     }
 
     pub fn has_live(&mut self) -> Result<bool> {
@@ -681,6 +701,9 @@ pub mod fake {
                 libc::SIGSTOP => {
                     state.stopped.insert(pid);
                 }
+                libc::SIGCONT => {
+                    state.stopped.remove(&pid);
+                }
                 libc::SIGKILL => {
                     state.procs.remove(&pid);
                     state.stopped.remove(&pid);
@@ -725,6 +748,22 @@ mod tests {
         assert_eq!(tree.members.len(), 3);
         assert!(tree.members.values().all(|m| m.origin.is_some()));
         tree
+    }
+
+    #[test]
+    fn pause_stops_every_member_and_resume_continues_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = FakeHost::default();
+        let mut tree = tree(&host, dir.path());
+        tree.pause();
+        assert_eq!(host.0.borrow().stopped.len(), 3);
+        // A child born as the tree stopped is found and stopped by the next pass.
+        host.insert(2791, ours(400, 2790));
+        tree.pause();
+        assert!(host.0.borrow().stopped.contains(&2791));
+        tree.resume().unwrap();
+        assert!(host.0.borrow().stopped.is_empty());
+        assert_eq!(host.0.borrow().procs.len(), 4, "a pause kills nothing");
     }
 
     #[test]

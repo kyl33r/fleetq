@@ -1183,6 +1183,7 @@ mod tests {
                     results: Vec::new(),
                 }),
             }),
+            relay: false,
         };
         super::super::begin(&job_dir, &spec)
             .unwrap()

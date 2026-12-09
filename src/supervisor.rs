@@ -89,6 +89,61 @@ pub fn run(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The time a memory pool holds the job stopped. The job's own clocks (timeout, stall,
+/// elapsed) do not run then.
+#[derive(Default)]
+struct Pauses {
+    /// Wall-clock time into the run at which the current pause began.
+    since: Option<Duration>,
+    total: Duration,
+}
+impl Pauses {
+    fn paused(&self) -> bool {
+        self.since.is_some()
+    }
+    /// The job's own time at wall-clock time `raw` into the run: all of it but the pauses.
+    fn running(&self, raw: Duration) -> Duration {
+        let current = self.since.map_or(Duration::ZERO, |s| raw.saturating_sub(s));
+        raw.saturating_sub(self.total).saturating_sub(current)
+    }
+    fn set(&mut self, paused: bool, raw: Duration) {
+        match (paused, self.since) {
+            (true, None) => self.since = Some(raw),
+            (false, Some(since)) => {
+                self.total += raw.saturating_sub(since);
+                self.since = None;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A run's clock: when its command started, and the pauses since.
+#[derive(Default)]
+struct RunClock {
+    started: Option<native::Stopwatch>,
+    pauses: Pauses,
+}
+
+/// Apply the pool's pause or resume: stop or continue the tree. For a remote job, leave
+/// the request where its helper reads it; the host's supervisor stops the tree there.
+fn hold(dir: &Path, relay: bool, tree: &mut ProcessTree, paused: bool) -> Result<()> {
+    let request = dir.join(crate::remote::PAUSE_REQUEST);
+    match (relay, paused) {
+        (true, true) => std::fs::write(request, b"")?,
+        (true, false) => match std::fs::remove_file(request) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        },
+        (false, true) => tree.pause(),
+        (false, false) => tree.resume()?,
+    }
+    Ok(())
+}
+
+/// How often a paused tree is sampled and stopped again.
+const PAUSED_SAMPLE: Duration = Duration::from_millis(500);
+
 /// Bound on post-failure cleanup. A tree that cannot be confirmed gone in this
 /// window is reported as unresolved instead of holding the job open forever.
 const CLEANUP_LIMIT: Duration = Duration::from_secs(10);
@@ -118,6 +173,17 @@ enum Root {
     Exited,
     Reaped,
 }
+/// Whether a `waitid(WEXITED)` report is of an exit. macOS also reports a stopped child
+/// there (`CLD_STOPPED`), which the root of a paused job is.
+fn exited(info: &libc::siginfo_t) -> bool {
+    // SAFETY: waitid filled `info` for a child, or left it zeroed.
+    let reported = unsafe { info.si_pid() } != 0;
+    reported
+        && matches!(
+            info.si_code,
+            libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED
+        )
+}
 /// WNOWAIT leaves an exited root unreaped, so its PID and PGID stay pinned.
 fn root_state(pid: i32) -> Root {
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -135,7 +201,7 @@ fn root_state(pid: i32) -> Root {
         } else {
             Root::Running
         }
-    } else if unsafe { info.si_pid() } != 0 {
+    } else if exited(&info) {
         Root::Exited
     } else {
         Root::Running
@@ -332,7 +398,7 @@ fn execute(dir: &Path, spec: &RunSpec) -> Result<Outcome> {
         tree: None,
         armed: true,
     };
-    let mut clock = None;
+    let mut run = RunClock::default();
     let mut stats = Stats::default();
     let mut oom = OomAttribution {
         events: watchdog::oom_counter(),
@@ -345,16 +411,19 @@ fn execute(dir: &Path, spec: &RunSpec) -> Result<Outcome> {
         &mut child,
         &mut guard,
         [&mut out, &mut err],
-        &mut clock,
+        &mut run,
         &mut stats,
     );
-    let elapsed = clock.map_or(Duration::ZERO, |c: native::Stopwatch| c.elapsed());
+    let raw = run.started.map_or(Duration::ZERO, |c| c.elapsed());
+    let elapsed = run.pauses.running(raw);
+    let paused_ms = raw.saturating_sub(elapsed).as_millis() as u64;
     let mut reason = match monitored {
         Ok(reason) => reason,
         Err(e) => {
             let cleanup = guard.cleanup(CLEANUP_LIMIT);
             let reaped = guard.reap();
             let mut o = failure_outcome(&e, cleanup, reaped, elapsed, stats);
+            o.paused_ms = paused_ms;
             o.stdout_truncated = out.truncated;
             o.stderr_truncated = err.truncated;
             let _ = out.file.sync_all();
@@ -402,6 +471,7 @@ fn execute(dir: &Path, spec: &RunSpec) -> Result<Outcome> {
         stderr_truncated: err.truncated,
         stats,
         requeue: false,
+        paused_ms,
     })
 }
 
@@ -413,7 +483,7 @@ fn monitor(
     child: &mut std::process::Child,
     guard: &mut GroupGuard,
     [out, err]: [&mut Output; 2],
-    clock_slot: &mut Option<native::Stopwatch>,
+    run: &mut RunClock,
     stats: &mut Stats,
 ) -> Result<Option<(JobState, String)>> {
     let pid = guard.pid;
@@ -431,7 +501,8 @@ fn monitor(
         native::nonblocking(fd)?;
     }
     // Deadlines count real elapsed time, including system sleep.
-    let clock = *clock_slot.insert(native::Stopwatch::start());
+    let clock = *run.started.insert(native::Stopwatch::start());
+    let pauses = &mut run.pauses;
     let started = wall_ms();
     child
         .stdin
@@ -449,8 +520,11 @@ fn monitor(
     let mut root_exited = false;
     let mut next_sample = Duration::ZERO;
     let mut next_report = Duration::ZERO;
+    let mut want_paused = false;
     loop {
-        let elapsed = clock.elapsed();
+        // `raw` is wall-clock time into the run; `elapsed` leaves out the pauses.
+        let raw = clock.elapsed();
+        let elapsed = pauses.running(raw);
         // Read cancellation/death before checking normal completion, giving a received cancellation
         // deterministic priority over an as-yet-unobserved exit.
         let mut control = [0u8; 32];
@@ -462,10 +536,20 @@ fn monitor(
                 ));
             }
             Ok(n) => {
-                if control[..n].contains(&b'C') {
+                let bytes = &control[..n];
+                if bytes.contains(&b'C') {
                     reason.get_or_insert((JobState::Cancelled, "withdrawn by client".into()));
-                } else if control[..n].contains(&b'S') {
+                } else if bytes.contains(&b'S') {
                     reason.get_or_insert((JobState::Interrupted, "server shutdown".into()));
+                } else if bytes.contains(&b'K') {
+                    reason.get_or_insert((
+                        JobState::Interrupted,
+                        "stopped by the host's memory pool at its critical mark".into(),
+                    ));
+                }
+                // The last pause (P) or resume (R) is the state the daemon wants.
+                if let Some(b) = bytes.iter().rev().find(|b| matches!(b, b'P' | b'R')) {
+                    want_paused = *b == b'P';
                 }
             }
             Err(e)
@@ -496,12 +580,23 @@ fn monitor(
                 std::io::Error::last_os_error().to_string(),
             ));
         } else {
-            root_exited = unsafe { info.si_pid() } != 0;
+            root_exited = exited(&info);
         }
         if root_exited {
             guard.tree.as_mut().unwrap().mark_root_exited();
         }
-        if elapsed >= next_sample && !root_exited {
+        if want_paused != pauses.paused() && reason.is_none() && !root_exited {
+            match hold(dir, spec.relay, guard.tree.as_mut().unwrap(), want_paused) {
+                Ok(()) => pauses.set(want_paused, raw),
+                Err(e) => {
+                    reason.get_or_insert((
+                        JobState::MonitoringFailed,
+                        format!("memory pool pause or resume failed: {e:#}"),
+                    ));
+                }
+            }
+        }
+        if raw >= next_sample && !root_exited {
             match guard.tree.as_mut().unwrap().sample() {
                 Ok(sample) => {
                     stats.sampled_at_ms = wall_ms();
@@ -512,15 +607,25 @@ fn monitor(
                     stats.peak_sampled_footprint_bytes =
                         stats.peak_sampled_footprint_bytes.max(sample.footprint);
                     let obs = Observation { elapsed, sample };
-                    if let Some(stop) = monitors.iter_mut().find_map(|m| m.observe(&obs)) {
-                        reason.get_or_insert(stop);
+                    // A stopped tree neither grows nor stalls.
+                    if !pauses.paused() {
+                        if let Some(stop) = monitors.iter_mut().find_map(|m| m.observe(&obs)) {
+                            reason.get_or_insert(stop);
+                        }
                     }
                 }
                 Err(e) => {
                     reason.get_or_insert((JobState::MonitoringFailed, format!("{e:#}")));
                 }
             }
-            next_sample = elapsed + Duration::from_millis(spec.monitor_ms);
+            next_sample = raw + Duration::from_millis(spec.monitor_ms);
+            if pauses.paused() && reason.is_none() {
+                // A member that was being born at the pause is stopped now.
+                if !spec.relay {
+                    guard.tree.as_mut().unwrap().pause();
+                }
+                next_sample = next_sample.max(raw + PAUSED_SAMPLE);
+            }
         }
         if reason.is_some() || root_exited {
             guard.tree.as_mut().unwrap().kill()?;
@@ -539,15 +644,21 @@ fn monitor(
                 }
             }
         }
-        if elapsed >= next_report {
+        if raw >= next_report {
             if events.len() < 2 {
+                // A remote job's samples are the ones its host took, not the helper's own.
+                let reported = if spec.relay {
+                    crate::remote::read_stats(dir).unwrap_or_default()
+                } else {
+                    stats.clone()
+                };
                 events.push_back(serde_json::to_vec(&RunnerEvent::Sample {
-                    stats: stats.clone(),
+                    stats: reported,
                     stdout_truncated: out.truncated,
                     stderr_truncated: err.truncated,
                 })?);
             }
-            next_report = elapsed + Duration::from_millis(500);
+            next_report = raw + Duration::from_millis(500);
         }
         while let Some(event) = events.front() {
             let mut line = event.clone();
@@ -574,7 +685,7 @@ fn monitor(
             let until_sample = next_sample.saturating_sub(clock.elapsed()).as_millis() as u64;
             let until_deadline = spec
                 .timeout_ms
-                .saturating_sub(clock.elapsed().as_millis() as u64);
+                .saturating_sub(pauses.running(clock.elapsed()).as_millis() as u64);
             until_sample.min(until_deadline).clamp(1, 100) as i32
         };
         let mut fds = [
@@ -645,6 +756,52 @@ mod tests {
         // The guard owns reaping from here on.
         std::mem::forget(child);
         (pid, native::token(pid).unwrap())
+    }
+
+    #[test]
+    fn the_jobs_clock_does_not_run_while_it_is_paused() {
+        let secs = Duration::from_secs;
+        let mut p = Pauses::default();
+        assert_eq!(p.running(secs(3)), secs(3));
+        p.set(true, secs(3));
+        assert!(p.paused());
+        // Ten seconds into a pause, the job has still run for three.
+        assert_eq!(p.running(secs(13)), secs(3));
+        // A repeated pause request does not restart the pause.
+        p.set(true, secs(8));
+        p.set(false, secs(13));
+        assert_eq!(p.running(secs(14)), secs(4));
+        p.set(true, secs(20));
+        p.set(false, secs(21));
+        assert_eq!(p.running(secs(30)), secs(19));
+    }
+
+    #[test]
+    fn a_remote_jobs_pause_is_a_request_left_for_its_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pid, token) = sleeper();
+        let root = process_tree::enroll(&Native, pid, token);
+        let mut tree = ProcessTree::new(dir.path(), root).unwrap();
+        let request = dir.path().join(crate::remote::PAUSE_REQUEST);
+        hold(dir.path(), true, &mut tree, true).unwrap();
+        assert!(request.exists());
+        // The helper and its ssh keep running: stopping them would stop the relay.
+        assert_ne!(Native.status(pid).unwrap(), native::PROCESS_STOPPED);
+        hold(dir.path(), true, &mut tree, false).unwrap();
+        hold(dir.path(), true, &mut tree, false).unwrap();
+        assert!(!request.exists());
+        // A local job's tree is stopped where it is, and continues on resume.
+        hold(dir.path(), false, &mut tree, true).unwrap();
+        assert_eq!(Native.status(pid).unwrap(), native::PROCESS_STOPPED);
+        hold(dir.path(), false, &mut tree, false).unwrap();
+        assert_ne!(Native.status(pid).unwrap(), native::PROCESS_STOPPED);
+        let mut guard = GroupGuard {
+            pid,
+            tree: Some(tree),
+            armed: true,
+        };
+        guard.cleanup(Duration::from_secs(5)).unwrap();
+        guard.reap().unwrap();
     }
 
     #[test]

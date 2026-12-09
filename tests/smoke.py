@@ -107,6 +107,28 @@ FLEETQ_TEST_OVERRIDE = "server"
         return base64.b64decode(self.rpc("logs", id=j["id"], stream=stream)["data_base64"])
 
 
+def supervisor_freezes_clocks():
+    # A job with a 1 s limit is held stopped for 1.5 s. Its timeout does not fire, and
+    # the pause is reported apart from the time it ran.
+    with tempfile.TemporaryDirectory(prefix="jq-sup-", dir="/tmp") as tmp:
+        tmp = Path(tmp).resolve()
+        spec = dict(id="pause", context=dict(command=dict(kind="exec", argv=["/bin/sleep", "0.6"]), cwd=str(tmp), env={}, umask=None), timeout_ms=1000, memory_bytes=1 << 30, monitor_ms=20, log_cap_bytes=1024)
+        (tmp / "spec.json").write_text(json.dumps(spec))
+        supervisor = subprocess.Popen([str(BIN), "__supervise", str(tmp)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+        try:
+            for byte, then in [(b"G", .2), (b"P", 1.5), (b"R", 0)]:
+                supervisor.stdin.write(byte)
+                supervisor.stdin.flush()
+                time.sleep(then)
+            supervisor.wait(timeout=10)
+        finally:
+            supervisor.kill()
+        result = json.loads((tmp / "result.json").read_text())
+        assert result["state"] == "succeeded", result
+        assert result["paused_ms"] >= 1300 and result["elapsed_ms"] < 1000, result
+    print("PASS: a paused job's clocks are frozen", flush=True)
+
+
 def test(f):
     # Real client, direct argv boundaries, exported env, cwd, and override precedence.
     # Only allowlisted names (env_allow = FLEETQ_*) cross from the caller into the job.
@@ -209,6 +231,8 @@ def test(f):
     assert result["outcome"]["elapsed_ms"] < 8000, result
     f.configure()
     f.rpc("reload")
+
+    supervisor_freezes_clocks()
 
     # Output flooding stays bounded and never postpones the timeout.
     flood = f.submit([sys.executable, "-c", "import os;\nwhile True: os.write(1,b'x'*8192); os.write(2,b'y'*8192)"], timeout=150)
