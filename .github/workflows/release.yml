@@ -24,6 +24,7 @@ jobs:
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
           # Cross-compiled on Intel macOS: the Apple Silicon runner pool is often short.
           - { os: macos-15-intel,   target: aarch64-apple-darwin }
+          - { os: macos-15-intel,   target: x86_64-apple-darwin }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -47,17 +48,25 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          path: dist
           merge-multiple: true
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cat fleetq-*.sha256 > SHA256SUMS
+          # The release body is this version's CHANGELOG.md section. A release tag without one
+          # fails here; a prerelease (v1.2.3-rc.1) has no section of its own.
+          case "$GITHUB_REF_NAME" in
+            *-*) echo "Prerelease of ${GITHUB_REF_NAME%%-*}." > notes.md ;;
+            *) scripts/changelog.sh section "$GITHUB_REF_NAME" > notes.md ;;
+          esac
+          cat dist/fleetq-*.sha256 > dist/SHA256SUMS
           pre=; case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; esac
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
-            --notes "See CHANGELOG.md." $pre fleetq-*.tar.gz SHA256SUMS
+            --notes-file notes.md $pre dist/fleetq-*.tar.gz dist/fleetq-*.sha256 dist/SHA256SUMS
   npm:
     # Publishes the npx launcher once an NPM_TOKEN secret is configured; skipped otherwise.
     needs: release
