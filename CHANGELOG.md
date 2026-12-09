@@ -24,6 +24,9 @@
   the GiB freed. It archives lanes and deletes repo caches and job directories; it
   refuses anything in use (a running job, a job the daemon still serves, a lock file,
   a process working inside) or pinned, and a cache an archive builds on.
+- An archive that its lane no longer points at (a job reused the lane) is listed as
+  `<name>@<time>` and can be restored or purged by that name. `clean --purge` on a lane
+  deletes every archive of it.
 - A host running an older fleetq keeps no registry: `workspaces` reports it as
   unreached, and jobs run there as before.
 

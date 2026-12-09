@@ -244,7 +244,8 @@ enum Commands {
     /// ignored files such as node_modules) and can be restored; a repo cache or job
     /// directory is deleted. Anything in use or pinned is refused. Prints GiB freed.
     Clean {
-        /// Workspaces by name (see `fleetq workspaces`).
+        /// Workspaces by name (see `fleetq workspaces`). With --purge, also one archive:
+        /// `<name>@<stamp>`.
         names: Vec<String>,
         /// Everything this pane or session owns.
         #[arg(long)]
@@ -264,6 +265,7 @@ enum Commands {
     },
     /// Rebuild an archived workspace where it was, then rerun the repo's setup.
     Restore {
+        /// A workspace (its newest archive), or one archive: `<name>@<stamp>`.
         name: String,
         #[arg(long)]
         host: Option<String>,

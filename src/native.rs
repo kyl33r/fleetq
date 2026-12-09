@@ -102,10 +102,18 @@ pub fn private_file(path: &Path) -> Result<File> {
 pub fn atomic_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
     use std::io::Write;
     let temp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-    let mut f = private_file(&temp)?;
-    f.write_all(&serde_json::to_vec(value)?)?;
-    f.sync_all()?;
-    std::fs::rename(&temp, path)?;
+    let written = (|| -> Result<()> {
+        let mut f = private_file(&temp)?;
+        f.write_all(&serde_json::to_vec(value)?)?;
+        f.sync_all()?;
+        std::fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        // A full disk fails the write: do not leave the partial file to fill it further.
+        let _ = std::fs::remove_file(&temp);
+    }
+    written?;
     File::open(path.parent().context("file has no parent")?)?.sync_all()?;
     Ok(())
 }

@@ -195,6 +195,17 @@ def test_clean_and_restore(f, repo, far_lane, here_lane, remote_home, local):
     assert "purged" in swept and "freed" in swept and swept.rstrip().endswith("GiB"), swept
     assert not far_lane.exists() and here_lane.exists(), swept
     assert one(workspaces(f), "far", "demo/l1")["state"] == "purged"
+    # A job reuses the purged lane; the next archive and an older one are both reachable.
+    finished(f, lane_job(f, repo, "echo one > one.txt", labels=["far", "pane=alpha"]))
+    first = json.loads(cli(f, "clean", "demo/l1", "--host", "far").stdout)["cleaned"][0]
+    finished(f, lane_job(f, repo, "echo two > two.txt", labels=["far", "pane=alpha"]))
+    names = {w["name"]: w for w in workspaces(f, "--host", "far")}
+    stamp = first["archive"][len("demo/l1-"):-len(".tar.zst")]
+    assert names[f"demo/l1@{stamp}"]["kind"] == "archive" and names["demo/l1"]["state"] == "live", names
+    cli(f, "clean", "demo/l1", "--host", "far", "--purge")
+    assert not [w for w in workspaces(f, "--host", "far") if w["kind"] == "archive"]
+    print("PASS: an archive stays listed under its own name after a job reuses the lane, until purged", flush=True)
+
     own = json.loads(cli(f, "clean", "--mine", "--session", "sess-b").stdout)
     assert [c["action"] for c in own["cleaned"] if c["name"] == "demo/l1"] == ["archived"], own
     assert any(r["name"] == f"job/{local['id']}" and "daemon" in r["reason"] for r in own["refused"]), own

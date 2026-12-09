@@ -32,8 +32,15 @@ pub const UNKNOWN_OWNER: &str = "unknown";
 const REMEASURE_AFTER_MS: u64 = 24 * 3_600_000;
 /// A record of a purged lane is kept this long, so `workspaces` shows what went.
 const TOMBSTONE_MS: u64 = 30 * 24 * 3_600_000;
-/// How long a job waits for a clean or restore that holds its workspace.
+/// How long a job waits for a clean or restore that holds its workspace before it goes
+/// back to the queue. `FLEETQ_HOLD_WAIT` (a duration such as `30s`) overrides it.
 const HOLD_WAIT: Duration = Duration::from_secs(600);
+fn hold_wait() -> Duration {
+    std::env::var("FLEETQ_HOLD_WAIT")
+        .ok()
+        .and_then(|v| crate::config::duration(&v).ok())
+        .map_or(HOLD_WAIT, Duration::from_millis)
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -121,7 +128,17 @@ impl Registry {
         self.archives
             .iter()
             .filter(|(_, a)| a.workspace == workspace)
-            .max_by_key(|(_, a)| a.created_ms)
+            .max_by_key(|(key, a)| (a.created_ms, key.as_str()))
+    }
+    /// The archive `target` names: `<workspace>@<stamp>`, or a workspace's newest.
+    pub fn archive_named(&self, target: &str) -> Option<(&String, &Archive)> {
+        match target.contains('@') {
+            true => self
+                .archives
+                .iter()
+                .find(|(key, a)| archive_ref(&a.workspace, key) == target),
+            false => self.newest_archive(target),
+        }
     }
 }
 
@@ -201,6 +218,30 @@ fn segment(s: &str) -> String {
 pub fn job_name(id: &str) -> String {
     format!("job/{}", segment(id))
 }
+/// A repo cache's workspace name, from its directory name without `.git`.
+pub fn cache_name(stem: &str) -> String {
+    format!("cache/{}", segment(stem))
+}
+/// How an archive is named on the command line and in a listing: `<workspace>@<stamp>`.
+pub fn archive_ref(workspace: &str, key: &str) -> String {
+    let stamp = key
+        .strip_prefix(workspace)
+        .and_then(|k| k.strip_prefix('-'))
+        .and_then(|k| k.strip_suffix(".tar.zst"))
+        .unwrap_or(key);
+    format!("{workspace}@{stamp}")
+}
+/// A workspace name, or an archive of one (`<workspace>@<stamp>`).
+pub fn valid_target(name: &str) -> bool {
+    match name.split_once('@') {
+        Some((workspace, stamp)) => {
+            valid_name(workspace)
+                && !stamp.is_empty()
+                && stamp.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        }
+        None => valid_name(name),
+    }
+}
 /// `<repo>/<lane>` as a workspace name.
 pub fn lane_name(repo: &str, lane: &str) -> String {
     format!("{}/{}", segment(repo), segment(lane))
@@ -270,7 +311,7 @@ impl Store {
     }
     /// Hold `name` against clean and restore, as a job does.
     fn hold_shared(&self, name: &str) -> Result<File> {
-        let deadline = Instant::now() + HOLD_WAIT;
+        let deadline = Instant::now() + hold_wait();
         loop {
             if let Some(f) = flock(&self.lock_path(name), libc::LOCK_SH | libc::LOCK_NB)? {
                 return Ok(f);
@@ -281,9 +322,21 @@ impl Store {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
-    /// Take `name` for a clean or restore; `None` while a job (or another clean) holds it.
+    /// Probe or take `name` exclusively; `None` while anyone holds it. A caller that
+    /// does not hold the registry lock can lose to a listing's probe: see `take`.
     fn hold_exclusive(&self, name: &str) -> Result<Option<File>> {
         flock(&self.lock_path(name), libc::LOCK_EX | libc::LOCK_NB)
+    }
+    /// Take `name` for a clean or restore; `None` while a job (or another clean) holds it.
+    /// Under the registry lock, so a listing's probe is never mistaken for a holder.
+    fn take(&self, name: &str) -> Result<Option<File>> {
+        let _registry = flock(&self.root.join(REGISTRY_LOCK), libc::LOCK_EX)?;
+        self.hold_exclusive(name)
+    }
+    /// Hold `name` against clean without waiting; `None` while a clean or restore has it.
+    pub(crate) fn share(&self, name: &str) -> Result<Option<File>> {
+        let _registry = flock(&self.root.join(REGISTRY_LOCK), libc::LOCK_EX)?;
+        flock(&self.lock_path(name), libc::LOCK_SH | libc::LOCK_NB)
     }
     pub fn archive_file(&self, key: &str) -> PathBuf {
         self.root.join(ARCHIVES).join(key)
@@ -299,13 +352,18 @@ pub struct Held {
 
 /// A workspace a job needs stayed held by a clean or restore.
 #[derive(Debug)]
-struct Busy(String);
+pub struct Busy(String);
 impl std::fmt::Display for Busy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "workspace {} is held by a clean or restore", self.0)
     }
 }
 impl std::error::Error for Busy {}
+/// Whether `e` is a job's workspace staying held by a clean or restore: the job did not
+/// start and can be queued again.
+pub fn is_busy(e: &anyhow::Error) -> bool {
+    e.is::<Busy>()
+}
 
 /// Record what the job in `job_dir` uses and hold it until `Held::end`. A job directory
 /// outside a host root (`<root>/jobs/<id>`) has no registry. Only a workspace that stays
@@ -359,7 +417,7 @@ fn claim_for_job(job_dir: &Path, spec: &RunSpec) -> Result<Option<Held>> {
             .is_some_and(|p| p == store.root.join("repos"));
         if let (true, Some(stem)) = (inside, cache.file_stem().and_then(|s| s.to_str())) {
             used.push(blank(
-                format!("cache/{}", segment(stem)),
+                cache_name(stem),
                 Kind::Cache,
                 &store.root.join("repos").join(cache.file_name().unwrap()),
             ));
@@ -481,52 +539,51 @@ impl std::fmt::Display for InUse {
     }
 }
 
-/// The facts an in-use check needs beyond the workspace itself, gathered once per call.
-struct Scene<'a> {
-    store: &'a Store,
-    held: &'a [String],
-    cwds: Vec<(i32, PathBuf)>,
+/// Take the live workspace `w` for eviction, or say what uses it. The returned lock keeps
+/// jobs out while it lives. `archives` and `cwds` are the host's archives and its
+/// processes' working directories as they are now. The caller holds the registry lock, or
+/// accepts that a listing's probe can look like a holder.
+fn claim(
+    store: &Store,
+    w: &Workspace,
+    held: &[String],
+    archives: &BTreeMap<String, Archive>,
+    cwds: &[(i32, PathBuf)],
+) -> Result<std::result::Result<File, InUse>> {
+    if held.contains(&w.name) {
+        return Ok(Err(InUse::Daemon));
+    }
+    let Some(lock) = store.hold_exclusive(&w.name)? else {
+        return Ok(Err(InUse::Held));
+    };
+    Ok(match used_by(w, archives, cwds) {
+        Some(why) => Err(why),
+        None => Ok(lock),
+    })
 }
-impl<'a> Scene<'a> {
-    fn new(store: &'a Store, held: &'a [String]) -> Self {
-        Self {
-            store,
-            held,
-            cwds: process_cwds(),
-        }
+
+/// What uses `w` other than a lock holder or the daemon.
+fn used_by(
+    w: &Workspace,
+    archives: &BTreeMap<String, Archive>,
+    cwds: &[(i32, PathBuf)],
+) -> Option<InUse> {
+    let path = Path::new(&w.path);
+    if let Some(found) = lock_file(path, w.kind) {
+        return Some(InUse::LockFile(found));
     }
-    /// Take the workspace for eviction, or say what uses it. The returned lock keeps jobs
-    /// out while it lives. `archives` are the host's archives as they are now.
-    fn claim(
-        &self,
-        w: &Workspace,
-        archives: &BTreeMap<String, Archive>,
-    ) -> Result<std::result::Result<File, InUse>> {
-        if self.held.contains(&w.name) {
-            return Ok(Err(InUse::Daemon));
-        }
-        let Some(lock) = self.store.hold_exclusive(&w.name)? else {
-            return Ok(Err(InUse::Held));
-        };
-        let path = Path::new(&w.path);
-        if let Some(found) = lock_file(path, w.kind) {
-            return Ok(Err(InUse::LockFile(found)));
-        }
-        if let Ok(real) = std::fs::canonicalize(path) {
-            if let Some((pid, _)) = self.cwds.iter().find(|(_, cwd)| cwd.starts_with(&real)) {
-                return Ok(Err(InUse::Cwd(*pid)));
-            }
-            let needed = archives.iter().find(|(_, a)| {
-                a.base
-                    .as_ref()
-                    .is_some_and(|b| std::fs::canonicalize(b).is_ok_and(|b| b == real))
-            });
-            if let Some((key, _)) = needed {
-                return Ok(Err(InUse::Archive(key.clone())));
-            }
-        }
-        Ok(Ok(lock))
+    let real = std::fs::canonicalize(path).ok()?;
+    if let Some((pid, _)) = cwds.iter().find(|(_, cwd)| cwd.starts_with(&real)) {
+        return Some(InUse::Cwd(*pid));
     }
+    archives
+        .iter()
+        .find(|(_, a)| {
+            a.base
+                .as_ref()
+                .is_some_and(|b| std::fs::canonicalize(b).is_ok_and(|b| b == real))
+        })
+        .map(|(key, _)| InUse::Archive(key.clone()))
 }
 
 /// A lock file inside the workspace: git's own (`*.lock` in the git directory, an
@@ -642,8 +699,14 @@ pub enum Op {
 impl Op {
     pub fn validate(&self) -> Result<()> {
         match self {
-            Op::Pin { name, .. } | Op::Restore { name, .. } => {
+            Op::Pin { name, .. } => {
                 ensure!(valid_name(name), "{name:?} is not a workspace name")
+            }
+            Op::Restore { name, .. } => {
+                ensure!(
+                    valid_target(name),
+                    "{name:?} is not a workspace or archive name"
+                )
             }
             Op::Clean {
                 names,
@@ -652,7 +715,10 @@ impl Op {
                 ..
             } => {
                 for name in names {
-                    ensure!(valid_name(name), "{name:?} is not a workspace name");
+                    ensure!(
+                        valid_target(name),
+                        "{name:?} is not a workspace or archive name"
+                    );
                 }
                 ensure!(
                     !names.is_empty() || !owners.is_empty() || older_than_ms.is_some(),
@@ -691,13 +757,15 @@ pub fn run(root: &Path, call: &Call) -> Result<Value> {
         Op::List { owners } => list(&store, &call.held, owners),
         Op::Scan {} => scan(&store),
         Op::Pin { name, pinned } => store.update(|r| {
-            Ok(match r.workspaces.get_mut(name) {
-                Some(w) => {
-                    w.pinned = *pinned;
-                    json!({"name": name, "pinned": pinned})
-                }
-                None => json!({"not_found": name}),
-            })
+            let Some(w) = r.workspaces.get_mut(name) else {
+                return Ok(json!({"not_found": name}));
+            };
+            // A clean that holds the workspace has already read its pin: say so instead
+            // of setting a pin that would come too late.
+            let free = flock(&store.lock_path(name), libc::LOCK_SH | libc::LOCK_NB)?;
+            ensure!(free.is_some(), "{name} is being cleaned or restored");
+            w.pinned = *pinned;
+            Ok(json!({"name": name, "pinned": pinned}))
         }),
         Op::Clean {
             names,
@@ -713,7 +781,7 @@ fn list(store: &Store, held: &[String], owners: &[String]) -> Result<Value> {
     // Under the registry lock, so two listings do not see each other's probe as a holder.
     let _lock = flock(&store.root.join(REGISTRY_LOCK), libc::LOCK_EX)?;
     let registry = store.load()?;
-    let scene = Scene::new(store, held);
+    let cwds = process_cwds();
     let mut rows = Vec::new();
     for w in registry.workspaces.values() {
         if !owners.is_empty() && !owners.contains(&w.owner) {
@@ -721,7 +789,7 @@ fn list(store: &Store, held: &[String], owners: &[String]) -> Result<Value> {
         }
         let mut row = serde_json::to_value(w)?;
         let in_use = match w.state {
-            State::Live => scene.claim(w, &registry.archives)?.err(),
+            State::Live => claim(store, w, held, &registry.archives, &cwds)?.err(),
             _ => None,
         };
         // Gone and held by nobody (a job directory removed after its job): the next scan
@@ -740,6 +808,23 @@ fn list(store: &Store, held: &[String], owners: &[String]) -> Result<Value> {
             }
         }
         rows.push(row);
+    }
+    // An archive its workspace no longer points at (a job reused the lane, or a newer
+    // archive replaced it) is listed under its own name, so it can be restored or purged.
+    for (key, a) in &registry.archives {
+        let current = registry
+            .workspaces
+            .get(&a.workspace)
+            .is_some_and(|w| matches!(&w.state, State::Archived { archive } if archive == key));
+        if current || (!owners.is_empty() && !owners.contains(&a.owner)) {
+            continue;
+        }
+        rows.push(
+            json!({"name": archive_ref(&a.workspace, key), "kind": "archive",
+            "workspace": a.workspace, "path": a.path, "owner": a.owner, "state": "archived",
+            "archive": key, "archive_bytes": a.bytes, "archived_at_ms": a.created_ms,
+            "last_used_ms": a.created_ms, "pinned": false, "in_use": false}),
+        );
     }
     Ok(json!({"root": store.root, "workspaces": rows}))
 }
@@ -846,11 +931,20 @@ fn scan(store: &Store) -> Result<Value> {
 pub fn archive_lane(store: &Store, w: &Workspace) -> Result<Value> {
     let path = Path::new(&w.path);
     let size = disk_usage(path);
-    let (key, record) = archive::create(store, w)?;
-    store.update(|r| {
+    let made = archive::create(store, w)?;
+    let (key, record) = (made.key, made.record);
+    let recorded = store.update(|r| {
         r.archives.insert(key.clone(), record.clone());
         Ok(())
-    })?;
+    });
+    if let Err(e) = recorded {
+        // Unrecorded, the file and the commits it keeps in the cache would never be freed.
+        archive::release(&record);
+        let _ = std::fs::remove_file(store.archive_file(&key));
+        return Err(e.context("record the archive"));
+    }
+    // From here the registry keeps the cache: a clean of it sees the archive.
+    drop(made.cache_hold);
     remove_tree(path)?;
     store.update(|r| {
         if let Some(w) = r.workspaces.get_mut(&w.name) {
@@ -889,43 +983,47 @@ fn clean(
     purge: bool,
 ) -> Result<Value> {
     let now = wall_ms();
+    // Only to choose the targets: each is read again once it is held.
     let registry = store.load()?;
-    let named = !names.is_empty();
     let mut not_found = Vec::new();
-    let targets: Vec<Workspace> = if named {
-        names
-            .iter()
-            .filter_map(|n| {
-                let found = registry.workspaces.get(n).cloned();
-                if found.is_none() {
-                    not_found.push(n.clone());
-                }
-                found
-            })
-            .collect()
-    } else {
+    let mut targets: Vec<String> = if names.is_empty() {
         registry
             .workspaces
             .values()
             .filter(|w| w.state == State::Live)
             .filter(|w| owners.is_empty() || owners.contains(&w.owner))
             .filter(|w| older_than_ms.is_none_or(|age| now.saturating_sub(w.last_used_ms) >= age))
-            .cloned()
+            .map(|w| w.name.clone())
             .collect()
+    } else {
+        let known = |n: &String| match n.contains('@') {
+            true => registry.archive_named(n).is_some(),
+            false => registry.workspaces.contains_key(n),
+        };
+        let (found, missing) = names.iter().cloned().partition(known);
+        not_found = missing;
+        found
     };
     // Lanes first: a cache an archive then builds on is refused, not purged under it.
-    let mut targets = targets;
-    targets.sort_by_key(|w| w.kind.reproducible());
-    let scene = Scene::new(store, held);
+    targets.sort_by_key(|n| {
+        registry
+            .workspaces
+            .get(n)
+            .is_some_and(|w| w.kind.reproducible())
+    });
     let (mut cleaned, mut refused, mut freed) = (Vec::new(), Vec::new(), 0u64);
-    for w in targets {
-        match evict(store, &scene, &w, purge) {
+    for name in targets {
+        let evicted = match name.contains('@') {
+            true => purge_archive(store, &name, purge),
+            false => evict(store, held, &name, purge),
+        };
+        match evicted {
             Ok(Ok(done)) => {
                 freed += done["freed_bytes"].as_u64().unwrap_or(0);
                 cleaned.push(done);
             }
-            Ok(Err(reason)) => refused.push(json!({"name": w.name, "reason": reason})),
-            Err(e) => refused.push(json!({"name": w.name, "reason": format!("{e:#}")})),
+            Ok(Err(reason)) => refused.push(json!({"name": name, "reason": reason})),
+            Err(e) => refused.push(json!({"name": name, "reason": format!("{e:#}")})),
         }
     }
     Ok(
@@ -933,102 +1031,158 @@ fn clean(
     )
 }
 
-/// Evict one workspace, or say why not.
+/// Evict the workspace `name`, or say why not. Everything that decides is read after the
+/// workspace is held: its record (a pin may have landed since the sweep began), the
+/// host's archives and the processes' working directories.
 fn evict(
     store: &Store,
-    scene: &Scene,
-    w: &Workspace,
+    held: &[String],
+    name: &str,
     purge: bool,
 ) -> Result<std::result::Result<Value, String>> {
+    if held.iter().any(|h| h == name) {
+        return Ok(Err(InUse::Daemon.to_string()));
+    }
+    let Some(_lock) = store.take(name)? else {
+        return Ok(Err(InUse::Held.to_string()));
+    };
+    let registry = store.load()?;
+    let Some(w) = registry.workspaces.get(name) else {
+        return Ok(Err("no longer registered".into()));
+    };
     if w.pinned {
         return Ok(Err("pinned".into()));
     }
     let path = Path::new(&w.path);
+    let purged = |freed: u64| json!({"name": name, "action": "purged", "freed_bytes": freed});
+    let mark_purged = || {
+        store.update(|r| {
+            if let Some(w) = r.workspaces.get_mut(name) {
+                w.state = State::Purged {
+                    purged_at_ms: wall_ms(),
+                };
+                w.size_bytes = None;
+            }
+            Ok(())
+        })
+    };
     match &w.state {
         State::Purged { .. } => Ok(Err("already purged".into())),
         State::Archived { .. } if !purge => Ok(Err("already archived".into())),
         State::Archived { .. } => {
-            let Some(_lock) = store.hold_exclusive(&w.name)? else {
-                return Ok(Err(InUse::Held.to_string()));
-            };
-            let freed = drop_archives(store, &w.name)?;
-            store.update(|r| {
-                if let Some(w) = r.workspaces.get_mut(&w.name) {
-                    w.state = State::Purged {
-                        purged_at_ms: wall_ms(),
-                    };
-                }
-                Ok(())
-            })?;
-            Ok(Ok(
-                json!({"name": w.name, "action": "purged", "freed_bytes": freed}),
-            ))
+            let freed = drop_archives(store, name)?;
+            mark_purged()?;
+            Ok(Ok(purged(freed)))
         }
         State::Live => {
-            // Archives made earlier in this sweep count.
-            let _lock = match scene.claim(w, &store.load()?.archives)? {
-                Ok(lock) => lock,
-                Err(why) => return Ok(Err(why.to_string())),
-            };
-            if purge || w.kind.reproducible() {
+            if let Some(why) = used_by(w, &registry.archives, &process_cwds()) {
+                return Ok(Err(why.to_string()));
+            }
+            if w.kind.reproducible() {
                 let size = disk_usage(path);
                 remove_tree(path)?;
                 store.update(|r| {
-                    if w.kind.reproducible() {
-                        r.workspaces.remove(&w.name);
-                    } else if let Some(w) = r.workspaces.get_mut(&w.name) {
-                        w.state = State::Purged {
-                            purged_at_ms: wall_ms(),
-                        };
-                        w.size_bytes = None;
-                    }
+                    r.workspaces.remove(name);
                     Ok(())
                 })?;
-                return Ok(Ok(
-                    json!({"name": w.name, "action": "purged", "freed_bytes": size}),
-                ));
+                return Ok(Ok(purged(size)));
+            }
+            if purge {
+                // Everything of the name goes: the working copy and any earlier archives.
+                let size = disk_usage(path);
+                remove_tree(path)?;
+                let archives = drop_archives(store, name)?;
+                mark_purged()?;
+                return Ok(Ok(purged(size + archives)));
             }
             Ok(Ok(archive_lane(store, w)?))
         }
     }
 }
 
+/// Delete the archive `target` (`<workspace>@<stamp>`). An archive is only ever purged.
+fn purge_archive(
+    store: &Store,
+    target: &str,
+    purge: bool,
+) -> Result<std::result::Result<Value, String>> {
+    if !purge {
+        return Ok(Err(
+            "an archive: restore it, or delete it with --purge".into()
+        ));
+    }
+    let workspace = target.split_once('@').map_or(target, |(w, _)| w);
+    let Some(_lock) = store.take(workspace)? else {
+        return Ok(Err(InUse::Held.to_string()));
+    };
+    let registry = store.load()?;
+    let Some((key, record)) = registry
+        .archive_named(target)
+        .map(|(k, a)| (k.clone(), a.clone()))
+    else {
+        return Ok(Err("no longer registered".into()));
+    };
+    if registry.workspaces.get(workspace).is_some_and(|w| w.pinned) {
+        return Ok(Err("pinned".into()));
+    }
+    drop_archive(store, &key, &record)?;
+    Ok(Ok(
+        json!({"name": target, "action": "purged", "freed_bytes": record.bytes}),
+    ))
+}
+
+/// Delete one archive: its file, the commits it keeps in the cache, its record. A
+/// workspace that was archived as it falls back to its newest other archive, or is purged.
+fn drop_archive(store: &Store, key: &str, record: &Archive) -> Result<()> {
+    archive::release(record);
+    let _ = std::fs::remove_file(store.archive_file(key));
+    store.update(|r| {
+        r.archives.remove(key);
+        let next = r.newest_archive(&record.workspace).map(|(k, _)| k.clone());
+        if let Some(w) = r.workspaces.get_mut(&record.workspace) {
+            if matches!(&w.state, State::Archived { archive } if archive == key) {
+                w.state = match next {
+                    Some(archive) => State::Archived { archive },
+                    None => State::Purged {
+                        purged_at_ms: wall_ms(),
+                    },
+                };
+            }
+        }
+        Ok(())
+    })
+}
+
 /// Delete every archive of `workspace`; the bytes that freed.
 fn drop_archives(store: &Store, workspace: &str) -> Result<u64> {
-    let keys: Vec<(String, Archive)> = store
-        .load()?
-        .archives
-        .into_iter()
-        .filter(|(_, a)| a.workspace == workspace)
-        .collect();
     let mut freed = 0;
-    for (key, a) in keys {
-        archive::release(&a);
-        let _ = std::fs::remove_file(store.archive_file(&key));
-        freed += a.bytes;
-        store.update(|r| {
-            r.archives.remove(&key);
-            Ok(())
-        })?;
+    for (key, a) in store.load()?.archives {
+        if a.workspace == workspace {
+            drop_archive(store, &key, &a)?;
+            freed += a.bytes;
+        }
     }
     Ok(freed)
 }
 
+/// Rebuild the working copy of `target`: a workspace (its newest archive) or one archive
+/// (`<workspace>@<stamp>`).
 fn restore(
     store: &Store,
-    name: &str,
+    target: &str,
     setup: bool,
     env: &BTreeMap<String, String>,
 ) -> Result<Value> {
+    let name = target.split_once('@').map_or(target, |(w, _)| w);
+    let Some(_lock) = store.take(name)? else {
+        bail!("{name}: {}", InUse::Held);
+    };
     let registry = store.load()?;
     let Some((key, record)) = registry
-        .newest_archive(name)
+        .archive_named(target)
         .map(|(k, a)| (k.clone(), a.clone()))
     else {
-        return Ok(json!({"not_found": name}));
-    };
-    let Some(_lock) = store.hold_exclusive(name)? else {
-        bail!("{name}: {}", InUse::Held);
+        return Ok(json!({"not_found": target}));
     };
     let dest = PathBuf::from(&record.path);
     let restored = archive::restore(&store.archive_file(&key), &dest, setup, env)?;
@@ -1069,7 +1223,7 @@ fn restore(
     let _ = std::fs::remove_file(store.archive_file(&key));
     Ok(
         json!({"name": name, "path": record.path, "head": restored.manifest.head,
-        "files": restored.files, "setup": restored.setup}),
+        "archive": key, "files": restored.files, "setup": restored.setup}),
     )
 }
 
@@ -1436,6 +1590,126 @@ mod tests {
         assert!(done["freed_bytes"].as_u64().unwrap() >= 300_000, "{done}");
         let listing = call(&root, Op::List { owners: vec![] });
         assert_eq!(row(&listing, "demo/l1")["state"], "purged");
+    }
+
+    /// Run a clean of `name` that reads its targets, then meets `change` before it can
+    /// take the workspace: what a pin or a `cd` landing in the middle of a sweep looks like.
+    fn clean_interrupted_by(root: &Path, name: &str, change: impl FnOnce()) -> Value {
+        let registry = flock(&root.join(REGISTRY_LOCK), libc::LOCK_EX)
+            .unwrap()
+            .unwrap();
+        let (root, name) = (root.to_path_buf(), name.to_string());
+        let sweep = std::thread::spawn(move || {
+            call(
+                &root,
+                Op::Clean {
+                    names: vec![name],
+                    owners: vec![],
+                    older_than_ms: None,
+                    purge: true,
+                },
+            )
+        });
+        // The sweep has read the registry and waits for the lock held here.
+        std::thread::sleep(Duration::from_millis(400));
+        change();
+        drop(registry);
+        sweep.join().unwrap()
+    }
+
+    #[test]
+    fn a_pin_that_lands_during_a_sweep_is_honoured() {
+        let (_tmp, root, spec) = host();
+        begin(&root.join("jobs/j1"), &spec)
+            .unwrap()
+            .unwrap()
+            .end()
+            .unwrap();
+        let store = Store::new(&root).unwrap();
+        let swept = clean_interrupted_by(&root, "cache/abc", || {
+            let mut registry = store.load().unwrap();
+            registry.workspaces.get_mut("cache/abc").unwrap().pinned = true;
+            crate::native::atomic_json(&root.join(REGISTRY), &registry).unwrap();
+        });
+        assert_eq!(swept["refused"][0]["reason"], "pinned", "{swept}");
+        assert!(root.join("repos/abc.git").exists());
+        // Once a clean holds the workspace it has read the pin: a pin then says so.
+        let cleaning = store.take("cache/abc").unwrap().unwrap();
+        let late = run(
+            &root,
+            &Call {
+                op: Op::Pin {
+                    name: "cache/abc".into(),
+                    pinned: false,
+                },
+                held: vec![],
+                env: Default::default(),
+            },
+        );
+        assert!(format!("{:#}", late.unwrap_err()).contains("being cleaned"));
+        drop(cleaning);
+    }
+
+    #[test]
+    fn a_process_that_enters_a_lane_during_a_sweep_keeps_it() {
+        let (tmp, root, spec) = host();
+        begin(&root.join("jobs/j1"), &spec)
+            .unwrap()
+            .unwrap()
+            .end()
+            .unwrap();
+        let lane = tmp.path().join("home/lanes/l1");
+        let mut sleeper = None;
+        let swept = clean_interrupted_by(&root, "demo/l1", || {
+            sleeper = Some(
+                std::process::Command::new("sleep")
+                    .arg("30")
+                    .current_dir(&lane)
+                    .spawn()
+                    .unwrap(),
+            );
+            // Give the child time to be in its directory.
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        let mut sleeper = sleeper.unwrap();
+        sleeper.kill().unwrap();
+        sleeper.wait().unwrap();
+        assert!(
+            swept["refused"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("working directory inside"),
+            "{swept}"
+        );
+        assert!(lane.join("data").exists());
+    }
+
+    #[test]
+    fn a_job_whose_workspace_stays_held_reports_it_as_busy() {
+        let (_tmp, root, spec) = host();
+        let store = Store::new(&root).unwrap();
+        let cleaning = store.take("demo/l1").unwrap().unwrap();
+        std::env::set_var("FLEETQ_HOLD_WAIT", "200ms");
+        let refused = begin(&root.join("jobs/j1"), &spec);
+        std::env::remove_var("FLEETQ_HOLD_WAIT");
+        assert!(is_busy(&refused.err().unwrap()));
+        drop(cleaning);
+        assert!(begin(&root.join("jobs/j1"), &spec).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_failed_registry_write_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // The target is a directory, so the rename fails after the file was written.
+        let target = dir.path().join("workspaces.json");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("x"), "").unwrap();
+        assert!(crate::native::atomic_json(&target, &Registry::default()).is_err());
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["workspaces.json"]);
     }
 
     #[test]

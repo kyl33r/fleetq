@@ -300,9 +300,8 @@ fleetq unpin web/nightly
   (`pane=build`), else that job's session, else `unknown`. `--mine` selects by
   `--pane` (default `$FLEETQ_PANE`) and `--session` (default `$FLEETQ_SESSION`).
 - **In use.** Never stored, always computed: a job placed on the host uses the
-  workspace; the daemon still serves the job's logs (this machine's job directories,
-  until `retention`);
-  a git lock (`.git/*.lock`) or a `.fleetq-lock` file is inside it; or a process has its
+  workspace (its lane, its directory); the daemon still serves the job's
+  logs (this machine's job directories, until `retention`); a git lock (`.git/*.lock`) or a `.fleetq-lock` file is inside it; or a process has its
   working directory inside it.
 
 ### Archives and restore
@@ -338,7 +337,13 @@ restore leaves nothing behind and keeps the archive.
   needs one fails; the result says `setup: failed: …` and the working copy stays. The
   lane's next job runs setup in full.
 - A job sent to an archived lane starts it fresh. The archive stays until it is
-  restored or purged.
+  restored or purged, and `fleetq workspaces` lists it under its own name,
+  `<repo>/<lane>@<time>` (kind `archive`). `fleetq restore web/nightly@20261209T010203Z`
+  restores that archive; `fleetq restore web/nightly` restores the newest.
+- An archive is created only when every ref and HEAD can come back from the cache or
+  the bundle. The file is readable by its owner only.
+- Result paths under a symlinked directory are not archived (the manifest lists them as
+  skipped), and a restore never writes through a symlink.
 
 ### Clean
 
@@ -355,8 +360,8 @@ workspace named on the command line that stays makes the command exit 1.
 - **A lane is archived, not deleted**, and `fleetq restore` brings it back.
 - **A repo cache or job directory is deleted.** Both can be made again. A cache that an
   archive builds on is refused until that archive is restored or purged.
-- `--purge` deletes a lane instead of archiving it. On an archived lane it deletes the
-  archives.
+- `--purge` deletes a lane and every archive of it. `fleetq clean <repo>/<lane>@<time>
+  --purge` deletes one archive.
 
 ## Safety
 

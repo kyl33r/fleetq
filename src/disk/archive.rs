@@ -128,13 +128,32 @@ fn lines(bytes: &[u8]) -> Vec<String> {
         .filter(|l| !l.is_empty())
         .collect()
 }
-/// NUL-separated paths from `git ls-files -z`.
-fn paths(bytes: &[u8]) -> Vec<String> {
+/// NUL-separated paths from `git ls-files -z`, byte for byte: a file name need not be UTF-8.
+fn paths(bytes: &[u8]) -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
     bytes
         .split(|b| *b == 0)
         .filter(|p| !p.is_empty())
-        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .map(|p| PathBuf::from(std::ffi::OsStr::from_bytes(p)))
         .collect()
+}
+fn shown(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+/// Whether a directory above `rel` inside `base` is a symlink: a path through it leads
+/// outside `base`.
+fn under_symlink(base: &Path, rel: &Path) -> bool {
+    rel.ancestors()
+        .skip(1)
+        .filter(|a| !a.as_os_str().is_empty())
+        .any(|a| std::fs::symlink_metadata(base.join(a)).is_ok_and(|m| m.is_symlink()))
+}
+/// Create `dir` and its missing parents for this user only: archives hold a workspace's
+/// diff and untracked files.
+fn private_dirs(dir: &Path) -> Result<()> {
+    std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
+        .create(dir)
+        .with_context(|| format!("create {}", dir.display()))
 }
 
 /// Of `ids`, the commits (or tags) the repository in `dir` has.
@@ -169,7 +188,7 @@ fn stamp(ms: u64) -> String {
 }
 
 /// Every file and symlink under `path` (itself included when it is one), relative to `base`.
-fn files_under(base: &Path, path: &Path, out: &mut BTreeSet<String>) {
+fn files_under(base: &Path, path: &Path, out: &mut BTreeSet<PathBuf>) {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return;
     };
@@ -177,17 +196,27 @@ fn files_under(base: &Path, path: &Path, out: &mut BTreeSet<String>) {
         for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
             files_under(base, &entry.path(), out);
         }
-    } else if let Some(rel) = path.strip_prefix(base).ok().and_then(Path::to_str) {
-        out.insert(rel.to_string());
+    } else if let Ok(rel) = path.strip_prefix(base) {
+        out.insert(rel.to_path_buf());
     }
 }
 
 /// Archive the lane `w`. The working copy is left as it is; the caller removes it.
-pub fn create(store: &Store, w: &Workspace) -> Result<(String, Archive)> {
+pub fn create(store: &Store, w: &Workspace) -> Result<Created> {
     create_capped(store, w, UNTRACKED_CAP)
 }
 
-pub(super) fn create_capped(store: &Store, w: &Workspace, cap: u64) -> Result<(String, Archive)> {
+/// A finished archive file, not yet in the registry.
+pub struct Created {
+    /// The file's path under `<root>/archives`.
+    pub key: String,
+    pub record: Archive,
+    /// Keeps the repo cache the archive builds on from being cleaned. Hold it until the
+    /// record is in the registry, which keeps the cache from then on.
+    pub cache_hold: Option<File>,
+}
+
+pub(super) fn create_capped(store: &Store, w: &Workspace, cap: u64) -> Result<Created> {
     let lane = Path::new(&w.path);
     ensure!(
         lane.join(".git").exists(),
@@ -228,11 +257,22 @@ pub(super) fn create_capped(store: &Store, w: &Workspace, cap: u64) -> Result<(S
         key
     };
     let file = store.archive_file(&key);
-    std::fs::create_dir_all(file.parent().context("archive directory")?)?;
+    private_dirs(file.parent().context("archive directory")?)?;
     let scratch = Scratch::new(&file)?;
 
-    // The bundle: what HEAD and the refs reach that the cache's refs do not.
-    let base = cache_of(store, lane);
+    // The bundle: what HEAD and the refs reach that the cache's refs do not. The cache is
+    // held while the archive is made; a cache that a clean holds is not built on, and the
+    // bundle then carries everything.
+    let (base, cache_hold) = match cache_of(store, lane) {
+        Some(cache) => {
+            let stem = cache.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            match store.share(&super::cache_name(stem))? {
+                Some(hold) if cache.is_dir() => (Some(cache), Some(hold)),
+                _ => (None, None),
+            }
+        }
+        None => (None, None),
+    };
     let tips: BTreeSet<String> = refs.values().cloned().chain([head.clone()]).collect();
     let basis = match &base {
         Some(cache) => {
@@ -260,20 +300,49 @@ pub(super) fn create_capped(store: &Store, w: &Workspace, cap: u64) -> Result<(S
         .filter_map(|l| l.strip_prefix('-'))
         .map(String::from)
         .collect();
-    let bundle = walked.iter().any(|l| !l.starts_with('-'));
+    // Objects the cache has need no bundle. A ref can point at one no commit walk shows:
+    // an annotated tag made in the lane, on a commit the cache already has.
+    let in_cache = match &base {
+        Some(cache) => present(cache, &tips)?,
+        None => BTreeSet::new(),
+    };
+    let bundle = walked.iter().any(|l| !l.starts_with('-')) || in_cache != tips;
     let bundle_file = scratch.0.join(BUNDLE);
+    let mut bundled = BTreeSet::new();
     if bundle {
         let mut args: Vec<String> = ["bundle", "create", "-q"].map(String::from).to_vec();
         args.push(bundle_file.to_string_lossy().into_owned());
         args.push("HEAD".into());
         args.extend(refs.keys().cloned());
-        args.extend(boundary.iter().map(|b| format!("^{b}")));
+        args.extend(boundary.union(&in_cache).map(|b| format!("^{b}")));
         git(
             lane,
             &args.iter().map(String::as_str).collect::<Vec<_>>(),
             None,
         )?;
+        let bundle_s = bundle_file.to_str().context("bundle path")?;
+        // In the repository a restore starts from: what the bundle builds on must be there.
+        git(
+            base.as_deref().unwrap_or(lane),
+            &["bundle", "verify", "-q", bundle_s],
+            None,
+        )
+        .context("the bundle would not restore")?;
+        bundled = lines(&git(lane, &["bundle", "list-heads", bundle_s], None)?)
+            .iter()
+            .filter_map(|l| l.split(' ').next().map(String::from))
+            .collect();
     }
+    // Before the working copy can go: every ref and HEAD must come back from the cache
+    // or the bundle.
+    let lost: Vec<&String> = tips
+        .iter()
+        .filter(|t| !in_cache.contains(*t) && !bundled.contains(*t))
+        .collect();
+    ensure!(
+        lost.is_empty(),
+        "the archive would not hold {lost:?}, which a ref or HEAD points at"
+    );
     // Keep what the bundle builds on, and the tips the cache already has, alive in the cache.
     let anchor = match &base {
         Some(cache) => {
@@ -307,7 +376,11 @@ pub(super) fn create_capped(store: &Store, w: &Workspace, cap: u64) -> Result<(S
         &scratch, &file, lane, w, &record, head, branch, refs, bundle, cap,
     );
     match written {
-        Ok(bytes) => Ok((key, Archive { bytes, ..record })),
+        Ok(bytes) => Ok(Created {
+            key,
+            record: Archive { bytes, ..record },
+            cache_hold,
+        }),
         Err(e) => {
             release(&record);
             Err(e)
@@ -351,16 +424,22 @@ fn write(
     let diff = git(lane, DIFF_ARGS, None)?;
     // Result paths first: they are archived whole, ignored or not.
     let mut results = BTreeSet::new();
+    let mut skipped = Vec::new();
     for p in &w.results {
+        // Through a symlink the path is outside the lane: not this workspace's to
+        // archive, and a restore would write back through the link.
+        if under_symlink(lane, Path::new(p)) {
+            skipped.push(Skipped {
+                path: p.clone(),
+                bytes: 0,
+                reason: "under a symlinked directory".into(),
+            });
+            continue;
+        }
         files_under(lane, &lane.join(p), &mut results);
     }
-    let in_results = |p: &str| {
-        w.results
-            .iter()
-            .any(|r| Path::new(p.trim_end_matches('/')).starts_with(r))
-    };
-    let mut keep: BTreeSet<String> = results.clone();
-    let mut skipped = Vec::new();
+    let in_results = |p: &Path| w.results.iter().any(|r| p.starts_with(r));
+    let mut keep: BTreeSet<PathBuf> = results.clone();
     let mut total = 0u64;
     let mut untracked = 0;
     for p in paths(&git(
@@ -375,7 +454,7 @@ fn write(
             continue;
         };
         let skip = |reason: &str| Skipped {
-            path: p.clone(),
+            path: shown(&p),
             bytes: meta.len(),
             reason: reason.into(),
         };
@@ -408,6 +487,7 @@ fn write(
     )?)
     .into_iter()
     .filter(|p| !in_results(p))
+    .map(|p| shown(&p))
     .collect();
     let ignored_more = ignored.len().saturating_sub(IGNORED_LISTED);
     ignored.truncate(IGNORED_LISTED);
@@ -432,7 +512,12 @@ fn write(
     };
 
     let partial = scratch.0.join("archive");
-    let mut tar = tar::Builder::new(zstd::Encoder::new(File::create(&partial)?, 3)?);
+    let out = std::os::unix::fs::OpenOptionsExt::mode(
+        std::fs::OpenOptions::new().write(true).create_new(true),
+        0o600,
+    )
+    .open(&partial)?;
+    let mut tar = tar::Builder::new(zstd::Encoder::new(out, 3)?);
     tar.follow_symlinks(false);
     let mut put = |name: &str, bytes: &[u8]| -> Result<()> {
         let mut header = tar::Header::new_gnu();
@@ -449,7 +534,7 @@ fn write(
     }
     for p in &keep {
         tar.append_path_with_name(lane.join(p), Path::new(FILES).join(p))
-            .with_context(|| format!("archive {p}"))?;
+            .with_context(|| format!("archive {}", p.display()))?;
     }
     let out = tar.into_inner()?.finish()?;
     out.sync_all()?;
@@ -546,6 +631,11 @@ fn rebuild(archive: &Path, dest: &Path) -> Result<(Manifest, usize)> {
                 check_out(m, &scratch, dest)?;
                 checked_out = true;
             }
+            ensure!(
+                !under_symlink(dest, rel),
+                "archive entry {} would be written through a symlink, outside the workspace",
+                rel.display()
+            );
             let target = dest.join(rel);
             std::fs::create_dir_all(target.parent().context("file parent")?)?;
             entry.unpack(&target)?;
@@ -729,7 +819,7 @@ mod tests {
         head: String,
         branch: Option<String>,
         diff: Vec<u8>,
-        untracked: BTreeMap<String, (Vec<u8>, u32, Option<PathBuf>)>,
+        untracked: BTreeMap<PathBuf, (Vec<u8>, u32, Option<PathBuf>)>,
     }
     fn snapshot(lane: &Path) -> Snapshot {
         let untracked = paths(
@@ -768,6 +858,7 @@ mod tests {
 
     struct Host {
         _tmp: tempfile::TempDir,
+        top: PathBuf,
         root: PathBuf,
         cache: PathBuf,
         lane: PathBuf,
@@ -793,11 +884,9 @@ mod tests {
         sh(
             &top,
             "git init -q --bare root/repos/demo.git
-             git -C root/repos/demo.git fetch -q ../../../src '+HEAD:refs/fleetq/j1'
-             git clone -q --no-checkout root/repos/demo.git lanes/l1 2>/dev/null
-             git -C lanes/l1 fetch -q ../../root/repos/demo.git refs/fleetq/j1
-             git -C lanes/l1 checkout -qf --detach FETCH_HEAD",
+             git -C root/repos/demo.git fetch -q ../../../src '+HEAD:refs/fleetq/j1'",
         );
+        clone_lane(&top);
         let store = Store::new(&root).unwrap();
         store
             .update(|r| {
@@ -823,10 +912,67 @@ mod tests {
             .unwrap();
         Host {
             _tmp: tmp,
+            top,
             root,
             cache,
             lane,
         }
+    }
+    /// Clone the lane from the cache, as a lane job's script does.
+    fn clone_lane(top: &Path) {
+        sh(
+            top,
+            "git clone -q --no-checkout root/repos/demo.git lanes/l1 2>/dev/null
+             git -C lanes/l1 fetch -q ../../root/repos/demo.git refs/fleetq/j1
+             git -C lanes/l1 checkout -qf --detach FETCH_HEAD",
+        );
+    }
+    /// A job starts in lane `demo/l1`: its supervisor claims the lane and lets go.
+    fn job_uses_the_lane(h: &Host) {
+        let job_dir = h.root.join("jobs/j2");
+        std::fs::create_dir_all(&job_dir).unwrap();
+        let spec = crate::model::RunSpec {
+            id: "j2".into(),
+            context: crate::model::Context {
+                command: crate::model::CommandSpec::Exec {
+                    argv: vec!["true".into()],
+                },
+                cwd: "/".into(),
+                env: BTreeMap::from([("HOME".to_string(), h.top.to_string_lossy().into_owned())]),
+                umask: None,
+            },
+            timeout_ms: 1000,
+            memory_bytes: 1 << 20,
+            monitor_ms: 100,
+            log_cap_bytes: 1024,
+            stall_after_ms: None,
+            stall_min_cpu_ms: 0,
+            stall_requires_pressure: true,
+            hooks: Vec::new(),
+            hook_env: Default::default(),
+            workspace: Some(super::super::Usage {
+                owner: "pane=build".into(),
+                repo: None,
+                lane: Some(super::super::LaneUse {
+                    name: "demo/l1".into(),
+                    root: "lanes".into(),
+                    dir: "l1".into(),
+                    setup: Vec::new(),
+                    results: Vec::new(),
+                }),
+            }),
+        };
+        super::super::begin(&job_dir, &spec)
+            .unwrap()
+            .unwrap()
+            .end()
+            .unwrap();
+    }
+    fn archive_refs(h: &Host) -> String {
+        text(git(&h.cache, &["for-each-ref", "refs/fleetq-archive"], None).unwrap())
+    }
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
     /// Work in the lane: a commit the cache lacks, every kind of tracked change, untracked
     /// files of every kind, ignored bulk and a result store.
@@ -964,7 +1110,7 @@ mod tests {
         std::fs::write(h.lane.join("c-small"), vec![3u8; 100]).unwrap();
         let store = Store::new(&h.root).unwrap();
         let w = store.load().unwrap().workspaces["demo/l1"].clone();
-        let (key, _) = create_capped(&store, &w, 1000).unwrap();
+        let key = create_capped(&store, &w, 1000).unwrap().key;
         let (manifest, names) = entries(&store.archive_file(&key));
         assert_eq!(manifest.files, 2);
         assert_eq!(manifest.skipped.len(), 1, "{:?}", manifest.skipped);
@@ -1114,5 +1260,272 @@ mod tests {
         let listing = call(&h.root, Op::List { owners: vec![] });
         assert_eq!(listing["workspaces"][0]["state"], "purged", "{listing}");
         assert_eq!(call(&h.root, restore_op(true))["not_found"], "demo/l1");
+    }
+
+    #[test]
+    fn an_archive_stays_reachable_after_a_job_reuses_the_lane() {
+        let h = host();
+        dirty(&h.lane);
+        let before = snapshot(&h.lane);
+        let first = archive(&h);
+        let first_ref = super::super::archive_ref("demo/l1", first["archive"].as_str().unwrap());
+        // A job reuses the name: a fresh clone, and the record is live again.
+        clone_lane(&h.top);
+        job_uses_the_lane(&h);
+        let listing = call(&h.root, Op::List { owners: vec![] });
+        let rows = listing["workspaces"].as_array().unwrap();
+        let orphan = rows.iter().find(|w| w["name"] == first_ref.as_str());
+        assert_eq!(orphan.unwrap()["kind"], "archive", "{listing}");
+        assert!(rows
+            .iter()
+            .any(|w| w["name"] == "demo/l1" && w["state"] == "live"));
+        // A second archive of the name does not hide the first.
+        let second = archive(&h);
+        assert_ne!(first["archive"], second["archive"]);
+        let restored = call(
+            &h.root,
+            Op::Restore {
+                name: first_ref.clone(),
+                no_setup: true,
+            },
+        );
+        assert_eq!(restored["archive"], first["archive"], "{restored}");
+        assert_eq!(snapshot(&h.lane), before);
+        // Purging the lane drops every archive of it, and what each kept in the cache.
+        assert!(!archive_refs(&h).is_empty());
+        let purged = call(
+            &h.root,
+            Op::Clean {
+                names: vec!["demo/l1".into()],
+                owners: vec![],
+                older_than_ms: None,
+                purge: true,
+            },
+        );
+        assert_eq!(purged["cleaned"][0]["action"], "purged", "{purged}");
+        assert!(!h.lane.exists());
+        assert!(!h
+            .root
+            .join("archives")
+            .join(second["archive"].as_str().unwrap())
+            .exists());
+        assert_eq!(archive_refs(&h), "");
+        let listing = call(&h.root, Op::List { owners: vec![] });
+        assert!(
+            listing["workspaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|w| w["kind"] != "archive"),
+            "{listing}"
+        );
+    }
+
+    #[test]
+    fn one_archive_is_purged_by_its_own_name() {
+        let h = host();
+        let first = archive(&h);
+        let first_ref = super::super::archive_ref("demo/l1", first["archive"].as_str().unwrap());
+        let kept = call(&h.root, clean(&[&first_ref], &[]));
+        assert!(
+            kept["refused"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("--purge"),
+            "{kept}"
+        );
+        let purged = call(
+            &h.root,
+            Op::Clean {
+                names: vec![first_ref],
+                owners: vec![],
+                older_than_ms: None,
+                purge: true,
+            },
+        );
+        assert_eq!(purged["freed_bytes"], first["archive_bytes"], "{purged}");
+        assert_eq!(archive_refs(&h), "");
+        let listing = call(&h.root, Op::List { owners: vec![] });
+        assert_eq!(listing["workspaces"][0]["state"], "purged", "{listing}");
+    }
+
+    #[test]
+    fn a_tag_object_made_in_the_lane_comes_back() {
+        let h = host();
+        // An annotated tag on a commit the cache has: no commit is new, the tag object is.
+        sh(&h.lane, "git tag -a v1 -m release");
+        let tag = text(git(&h.lane, &["rev-parse", "refs/tags/v1"], None).unwrap());
+        let archived = archive(&h);
+        let (manifest, _) = entries(
+            &h.root
+                .join("archives")
+                .join(archived["archive"].as_str().unwrap()),
+        );
+        assert!(manifest.bundle, "the tag object needs the bundle");
+        call(&h.root, restore_op(true));
+        assert_eq!(
+            text(git(&h.lane, &["rev-parse", "refs/tags/v1"], None).unwrap()),
+            tag
+        );
+        assert_eq!(
+            text(git(&h.lane, &["cat-file", "-t", &tag], None).unwrap()),
+            "tag"
+        );
+    }
+
+    #[test]
+    fn the_cache_is_held_while_an_archive_is_made_on_it() {
+        let h = host();
+        let store = Store::new(&h.root).unwrap();
+        let lane = store.load().unwrap().workspaces["demo/l1"].clone();
+        let made = create(&store, &lane).unwrap();
+        assert!(made.record.base.is_some());
+        assert!(
+            store.take("cache/demo").unwrap().is_none(),
+            "a clean of the cache must wait for the archive's record"
+        );
+        drop(made.cache_hold);
+        assert!(store.take("cache/demo").unwrap().is_some());
+    }
+
+    #[test]
+    fn an_archive_made_while_its_cache_is_being_cleaned_stands_alone() {
+        let h = host();
+        dirty(&h.lane);
+        let before = snapshot(&h.lane);
+        let store = Store::new(&h.root).unwrap();
+        // A clean has taken the cache and is about to remove it.
+        let cleaning = store.take("cache/demo").unwrap().unwrap();
+        let archived = archive(&h);
+        let (manifest, _) = entries(
+            &h.root
+                .join("archives")
+                .join(archived["archive"].as_str().unwrap()),
+        );
+        assert_eq!(
+            manifest.base, None,
+            "the archive must not build on that cache"
+        );
+        std::fs::remove_dir_all(&h.cache).unwrap();
+        drop(cleaning);
+        call(&h.root, restore_op(true));
+        assert_eq!(snapshot(&h.lane), before);
+    }
+
+    #[test]
+    fn an_archive_that_cannot_be_recorded_leaves_nothing_behind() {
+        let h = host();
+        dirty(&h.lane);
+        let store = Store::new(&h.root).unwrap();
+        let lane = store.load().unwrap().workspaces["demo/l1"].clone();
+        // The registry cannot be read or written: what a full disk does to the update.
+        std::fs::write(h.root.join(super::super::REGISTRY), "{").unwrap();
+        assert!(super::super::archive_lane(&store, &lane).is_err());
+        assert!(h.lane.join("notes dir/deep/plain text.txt").exists());
+        let mut left = BTreeSet::new();
+        files_under(&h.root, &h.root.join("archives"), &mut left);
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(archive_refs(&h), "");
+    }
+
+    #[test]
+    fn archives_are_readable_by_their_owner_only() {
+        let h = host();
+        let archived = archive(&h);
+        let file = h
+            .root
+            .join("archives")
+            .join(archived["archive"].as_str().unwrap());
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(mode(file.parent().unwrap()), 0o700);
+        assert_eq!(mode(&h.root.join("archives")), 0o700);
+    }
+
+    #[test]
+    fn result_paths_under_a_symlink_are_skipped_not_archived() {
+        let h = host();
+        std::fs::create_dir_all(h.top.join("shared/results")).unwrap();
+        std::fs::write(h.top.join("shared/results/other.json"), "theirs").unwrap();
+        std::os::unix::fs::symlink(h.top.join("shared"), h.lane.join("out")).unwrap();
+        let store = Store::new(&h.root).unwrap();
+        let mut lane = store.load().unwrap().workspaces["demo/l1"].clone();
+        lane.results = vec!["out/results".into()];
+        let key = create(&store, &lane).unwrap().key;
+        let (manifest, names) = entries(&store.archive_file(&key));
+        assert!(
+            manifest
+                .skipped
+                .iter()
+                .any(|s| s.path == "out/results" && s.reason.contains("symlink")),
+            "{:?}",
+            manifest.skipped
+        );
+        assert!(!names.iter().any(|n| n.contains("other.json")), "{names:?}");
+    }
+
+    #[test]
+    fn a_restore_never_writes_through_a_symlink() {
+        let h = host();
+        let store = Store::new(&h.root).unwrap();
+        let lane = store.load().unwrap().workspaces["demo/l1"].clone();
+        let key = create(&store, &lane).unwrap().key;
+        let (manifest, _) = entries(&store.archive_file(&key));
+        // An archive whose files leave the lane: a symlink, then a file under it.
+        let outside = h.top.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let crafted = h.root.join("archives/crafted.tar.zst");
+        let mut tar =
+            tar::Builder::new(zstd::Encoder::new(File::create(&crafted).unwrap(), 3).unwrap());
+        let mut put = |name: &str, bytes: &[u8]| {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            tar.append_data(&mut header, name, bytes).unwrap();
+        };
+        put(MANIFEST, &serde_json::to_vec(&manifest).unwrap());
+        put(DIFF, b"");
+        let mut link = tar::Header::new_gnu();
+        link.set_entry_type(tar::EntryType::Symlink);
+        link.set_size(0);
+        tar.append_link(&mut link, "files/out", &outside).unwrap();
+        let mut header = tar::Header::new_gnu();
+        header.set_size(5);
+        header.set_mode(0o644);
+        tar.append_data(&mut header, "files/out/pwned", &b"pwned"[..])
+            .unwrap();
+        tar.into_inner().unwrap().finish().unwrap();
+
+        std::fs::remove_dir_all(&h.lane).unwrap();
+        let refused = restore(&crafted, &h.lane, false, &BTreeMap::new());
+        assert!(
+            format!("{:#}", refused.err().unwrap()).contains("through a symlink"),
+            "the restore must name the escape"
+        );
+        assert!(!outside.join("pwned").exists());
+        assert!(!h.lane.exists());
+    }
+
+    #[test]
+    fn file_names_from_git_are_kept_byte_for_byte() {
+        use std::os::unix::ffi::OsStrExt;
+        let listed = paths(b"plain\0caf\xe9.txt\0");
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[1].as_os_str().as_bytes(), b"caf\xe9.txt");
+    }
+
+    /// macOS file systems refuse names that are not UTF-8, so only Linux can hold one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_untracked_file_whose_name_is_not_utf8_is_archived_and_restored() {
+        use std::os::unix::ffi::OsStrExt;
+        let h = host();
+        let name = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+        std::fs::write(h.lane.join(name), "latin-1 name").unwrap();
+        archive(&h);
+        call(&h.root, restore_op(true));
+        assert_eq!(
+            std::fs::read_to_string(h.lane.join(name)).unwrap(),
+            "latin-1 name"
+        );
     }
 }
