@@ -73,6 +73,22 @@ pub struct JobMemory {
     pub expected_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<Paused>,
+    /// The pool asked the job's supervisor to pause it and waits for the confirmation.
+    #[serde(skip)]
+    pub pause_request: Option<PauseRequest>,
+    /// The supervisor never confirmed a pause (an older fleetq on the host, say), so the
+    /// pool no longer tries to pause this run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unpausable: bool,
+    /// When the pool last let this run continue.
+    #[serde(skip)]
+    pub resumed_at_ms: Option<u64>,
+    /// When the pool let this run continue because it had been paused for `max_pause`.
+    #[serde(skip)]
+    pub released_at_ms: Option<u64>,
+    /// The job carries credentials the daemon let through, so the pool never reruns it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub carries_secrets: bool,
     /// Killed by the pool and queued again: it starts before every other queued job.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub front: bool,
@@ -82,7 +98,23 @@ pub struct JobMemory {
     /// The pool asked this run's supervisor to stop it; its end is a requeue.
     #[serde(skip)]
     pub pool_kill: bool,
+    /// The pool gave up on this run and asked its supervisor to stop it; its end is a
+    /// failure with this message.
+    #[serde(skip)]
+    pub pool_fail: Option<String>,
 }
+
+/// A pause sent to a supervisor and not yet confirmed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PauseRequest {
+    pub reason: String,
+    /// Probes of the host since the request.
+    pub probes: u32,
+}
+/// Probes a supervisor gets to confirm a pause before the job counts as unpausable.
+pub const PAUSE_ACK_PROBES: u32 = 2;
+/// How often the pool may kill and requeue one job. The next kill fails it.
+pub const MAX_POOL_REQUEUES: u32 = 2;
 fn is_zero(n: &u32) -> bool {
     *n == 0
 }
@@ -105,6 +137,8 @@ pub struct Pool {
     pub critical: f64,
     pub pressure: Pressure,
     pub kill_requeue: bool,
+    /// The longest the pool holds one job stopped before it lets the job run again.
+    pub max_pause_ms: u64,
     /// Jobs the pool holds stopped, oldest pause first.
     pub paused: Vec<String>,
 }
@@ -161,6 +195,20 @@ impl Pool {
             self.size_bytes as f64 / GIB,
         ))
     }
+    /// `used 26.1 + growth 0.5 of 28.0 GiB, pressure normal`.
+    pub fn figures(&self) -> String {
+        format!(
+            "used {:.1} + growth {:.1} of {:.1} GiB, pressure {}",
+            self.used_bytes.unwrap_or(0) as f64 / GIB,
+            self.growth_bytes as f64 / GIB,
+            self.size_bytes as f64 / GIB,
+            format!("{:?}", self.pressure).to_lowercase()
+        )
+    }
+    /// A job that expects `need` bytes can start here once the pool is empty enough.
+    pub fn can_ever_fit(&self, need: u64) -> bool {
+        need <= (self.configured_bytes as f64 * self.high_water) as u64
+    }
     /// `pool at 93% of 28.0 GiB`, or the pressure level when that is what tripped.
     pub fn describe(&self) -> String {
         let used = self.used_bytes.unwrap_or(0);
@@ -183,7 +231,13 @@ pub struct PoolJob {
     pub started_at_ms: u64,
     pub emergency: bool,
     pub paused_at_ms: Option<u64>,
-    /// May be killed and run again (no `push`, `credentials` or `no-restart` label).
+    /// The pool can pause it: its supervisor confirms pauses and none is pending.
+    pub pausable: bool,
+    /// When the pool last resumed it, and when it last did so for `max_pause`.
+    pub resumed_at_ms: Option<u64>,
+    pub released_at_ms: Option<u64>,
+    /// May be killed and run again: it has a retry left, carries no credentials and has
+    /// no `push`, `credentials` or `no-restart` label.
     pub restartable: bool,
 }
 
@@ -191,64 +245,110 @@ pub struct PoolJob {
 pub enum Action {
     Pause(String),
     Resume(String),
+    /// Resume a job that has been paused for `max_pause`.
+    Release(String),
     /// Kill, then requeue at the head without counting an attempt.
     Kill(String),
+    /// Kill and fail with this message: the pool can neither hold nor rerun the job.
+    Fail(String, String),
 }
 
-/// The one thing to do for this pool at this probe. `previous_used` is the use measured
-/// at the probe before, so pausing repeats only while use still rises.
-pub fn decide(pool: &Pool, jobs: &[PoolJob], previous_used: Option<u64>) -> Option<Action> {
+/// What the pool knows beyond its own figures at one probe.
+#[derive(Debug, Clone, Copy)]
+pub struct Tick {
+    /// Use measured at the probe before, so pausing repeats only while use still rises.
+    pub previous_used: Option<u64>,
+    pub now_ms: u64,
+    /// False while a job the pool killed is still being reaped, and for one probe after:
+    /// its memory is not back yet, and a second kill would be for the same bytes.
+    pub may_kill: bool,
+}
+
+/// The one thing to do for this pool at this probe.
+pub fn decide(pool: &Pool, jobs: &[PoolJob], tick: Tick) -> Option<Action> {
     let used = pool.used_bytes?;
-    let oldest_paused = || {
-        jobs.iter()
-            .filter(|j| j.paused_at_ms.is_some())
-            .min_by_key(|j| j.paused_at_ms)
-            .map(|j| Action::Resume(j.id.clone()))
-    };
-    let any_paused = jobs.iter().any(|j| j.paused_at_ms.is_some());
+    let oldest = jobs
+        .iter()
+        .filter(|j| j.paused_at_ms.is_some())
+        .min_by_key(|j| j.paused_at_ms);
+    let resume_oldest = || oldest.map(|j| Action::Resume(j.id.clone()));
+    let any_paused = oldest.is_some();
     let running = jobs.iter().filter(|j| j.paused_at_ms.is_none()).count();
+    let within_max_pause =
+        |at: Option<u64>| at.is_some_and(|t| tick.now_ms.saturating_sub(t) < pool.max_pause_ms);
+    // A stopped job keeps its memory and its clocks stand still, so no pause lasts
+    // longer than `max_pause`, whatever the marks say.
+    if let Some(j) = oldest.filter(|j| !within_max_pause(j.paused_at_ms)) {
+        return Some(Action::Release(j.id.clone()));
+    }
+    let killable = |j: &PoolJob| pool.kill_requeue && j.restartable && !j.emergency;
     // Lowest priority first, then the newest; never an emergency job. The last running
     // job is left alone while others are paused: with every job stopped nothing could
-    // finish, and stopped jobs keep their memory.
-    let pause_victim = || {
+    // finish. A job released for `max_pause` that would be paused again soon cannot be
+    // held: it is rerun, or failed when it cannot be rerun.
+    let pause_victim = |also_resumed: bool| {
         if any_paused && running <= 1 {
             return None;
         }
-        jobs.iter()
-            .filter(|j| j.paused_at_ms.is_none() && !j.emergency)
-            .max_by_key(|j| (j.priority, j.started_at_ms))
-            .map(|j| Action::Pause(j.id.clone()))
+        let j = jobs
+            .iter()
+            .filter(|j| j.paused_at_ms.is_none() && !j.emergency && j.pausable)
+            .filter(|j| also_resumed || j.resumed_at_ms.is_none())
+            .max_by_key(|j| (j.priority, j.started_at_ms))?;
+        if !within_max_pause(j.released_at_ms) {
+            return Some(Action::Pause(j.id.clone()));
+        }
+        match killable(j) {
+            true if tick.may_kill => Some(Action::Kill(j.id.clone())),
+            true => None,
+            false => Some(Action::Fail(
+                j.id.clone(),
+                format!(
+                    "paused by the memory pool for {} min and could not resume: {}",
+                    pool.max_pause_ms / 60_000,
+                    pool.figures()
+                ),
+            )),
+        }
     };
     match pool.level(used) {
         Level::Critical => {
-            let lowering = previous_used.is_some_and(|p| used < p);
-            let victim = pause_victim();
-            if pool.kill_requeue && !lowering && (any_paused || victim.is_none()) {
-                let kill = jobs
+            let lowering = tick.previous_used.is_some_and(|p| used < p);
+            let victim = pause_victim(true);
+            if tick.may_kill && !lowering && (any_paused || victim.is_none()) {
+                let newest = jobs
                     .iter()
-                    .filter(|j| j.restartable && !j.emergency)
+                    .filter(|j| killable(j))
                     .max_by_key(|j| j.started_at_ms);
-                if let Some(j) = kill {
+                if let Some(j) = newest {
                     return Some(Action::Kill(j.id.clone()));
                 }
             }
             victim
         }
+        // With every shared job stopped nothing the pool controls can lower use.
+        Level::High | Level::Between if running == 0 => resume_oldest(),
         Level::High => {
-            let rising = previous_used.is_none_or(|p| used > p);
-            if rising || !any_paused {
-                pause_victim()
+            let rising = tick.previous_used.is_none_or(|p| used > p);
+            if rising {
+                pause_victim(true)
+            } else if !any_paused {
+                // Flat use over the mark (host pressure, say): pause once. A job the
+                // pool already resumed is paused again only while use rises.
+                pause_victim(false)
             } else {
                 None
             }
         }
-        Level::Low => oldest_paused(),
-        // Under the high-water mark with every shared job stopped, nothing the pool
-        // controls can bring use down to the low-water mark: let the oldest run.
-        Level::Between if running == 0 => oldest_paused(),
+        Level::Low => resume_oldest(),
         Level::Between => None,
     }
 }
+
+/// How often a job the pool resumed may be paused again is bounded by rising use; how
+/// long one pause may last is `max_pause`. The frozen clocks of a paused job are bounded
+/// too: at most this many pauses' worth of time is left out of its timeout.
+pub const PAUSE_BUDGET_FACTOR: u64 = 2;
 
 /// Peak memory of past runs, per job key.
 #[derive(Debug, Default)]
@@ -271,22 +371,49 @@ impl PeakHistory {
     }
 }
 
-/// The history key of a job: its kind, repository and command.
-/// A check is keyed without its script, which names the commit.
-pub fn history_key(kind: &str, repo: Option<&str>, command: Option<&CommandSpec>) -> String {
+/// The history key of a job: its kind, where it runs from (the check's repository, or
+/// the working directory of a raw job), who owns it (its `pane=` label), and the shape of
+/// its command. The shape keeps the words of the command and drops what changes from
+/// run to run, so a wrapper that submits a fresh encoded script each time still learns.
+pub fn history_key(kind: &str, place: &str, labels: &[String], command: &str) -> String {
     use sha2::{Digest, Sha256};
+    let owner = labels
+        .iter()
+        .find(|l| l.starts_with("pane="))
+        .map_or("", String::as_str);
     let mut h = Sha256::new();
-    h.update(kind.as_bytes());
-    h.update([0]);
-    h.update(repo.unwrap_or("").as_bytes());
-    h.update([0]);
-    if let Some(command) = command {
-        h.update(serde_json::to_vec(command).unwrap_or_default());
+    for part in [kind, place, owner, &command_shape(command)] {
+        h.update(part.as_bytes());
+        h.update([0]);
     }
     h.finalize()[..8]
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// A command with each word that looks generated replaced by `*`: any word of 32
+/// characters or more, and any word with a run of 8 or more hex digits or digits.
+pub fn command_shape(command: &str) -> String {
+    let generated = |word: &str| {
+        word.len() >= 32
+            || word
+                .split(|c: char| !c.is_ascii_hexdigit())
+                .any(|run| run.len() >= 8)
+    };
+    command
+        .split_whitespace()
+        .map(|word| if generated(word) { "*" } else { word })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A job's command as one line, for its history key.
+pub fn command_line(command: &CommandSpec) -> String {
+    match command {
+        CommandSpec::Exec { argv } => argv.join(" "),
+        CommandSpec::Shell { command, .. } => command.clone(),
+    }
 }
 
 #[cfg(test)]
@@ -307,8 +434,18 @@ mod tests {
             critical: 0.97,
             pressure: Pressure::Normal,
             kill_requeue: true,
+            max_pause_ms: 600_000,
             paused: Vec::new(),
         }
+    }
+    const NOW: u64 = 1_000_000;
+    fn d(pool: &Pool, jobs: &[PoolJob], previous_used: Option<u64>) -> Option<Action> {
+        let tick = Tick {
+            previous_used,
+            now_ms: NOW,
+            may_kill: true,
+        };
+        decide(pool, jobs, tick)
     }
     fn job(id: &str, started_at_ms: u64) -> PoolJob {
         PoolJob {
@@ -317,12 +454,16 @@ mod tests {
             started_at_ms,
             emergency: false,
             paused_at_ms: None,
+            pausable: true,
+            resumed_at_ms: None,
+            released_at_ms: None,
             restartable: true,
         }
     }
-    fn paused(id: &str, started_at_ms: u64, paused_at_ms: u64) -> PoolJob {
+    /// Paused `ago` ms before NOW.
+    fn paused(id: &str, started_at_ms: u64, ago: u64) -> PoolJob {
         PoolJob {
-            paused_at_ms: Some(paused_at_ms),
+            paused_at_ms: Some(NOW - ago),
             ..job(id, started_at_ms)
         }
     }
@@ -361,45 +502,45 @@ mod tests {
         urgent.emergency = true;
         let jobs = [job("old", 2), low, job("new", 5), urgent];
         assert_eq!(
-            decide(&pool(90 * G), &jobs, None),
+            d(&pool(90 * G), &jobs, None),
             Some(Action::Pause("low-old".into()))
         );
         assert_eq!(
-            decide(&pool(90 * G), &[jobs[0].clone(), jobs[2].clone()], None),
+            d(&pool(90 * G), &[jobs[0].clone(), jobs[2].clone()], None),
             Some(Action::Pause("new".into()))
         );
-        assert_eq!(decide(&pool(90 * G), &jobs[3..], None), None);
-        assert_eq!(decide(&pool(89 * G), &jobs, None), None);
+        assert_eq!(d(&pool(90 * G), &jobs[3..], None), None);
+        assert_eq!(d(&pool(89 * G), &jobs, None), None);
     }
 
     #[test]
     fn pausing_repeats_only_while_use_still_rises() {
         let jobs = [job("a", 1), job("b", 2), paused("c", 3, 10)];
         assert_eq!(
-            decide(&pool(92 * G), &jobs, Some(91 * G)),
+            d(&pool(92 * G), &jobs, Some(91 * G)),
             Some(Action::Pause("b".into()))
         );
-        assert_eq!(decide(&pool(92 * G), &jobs, Some(92 * G)), None);
+        assert_eq!(d(&pool(92 * G), &jobs, Some(92 * G)), None);
     }
 
     #[test]
     fn the_last_running_job_is_not_paused_while_others_are() {
         let jobs = [job("a", 1), paused("b", 2, 10)];
-        assert_eq!(decide(&pool(93 * G), &jobs, Some(91 * G)), None);
+        assert_eq!(d(&pool(93 * G), &jobs, Some(91 * G)), None);
     }
 
     #[test]
     fn low_water_resumes_the_oldest_pause_first() {
-        let jobs = [job("a", 1), paused("b", 2, 20), paused("c", 3, 10)];
+        let jobs = [job("a", 1), paused("b", 2, 10), paused("c", 3, 20)];
         assert_eq!(
-            decide(&pool(75 * G), &jobs, Some(80 * G)),
+            d(&pool(75 * G), &jobs, Some(80 * G)),
             Some(Action::Resume("c".into()))
         );
         // Between the marks a paused job waits while another job still runs.
-        assert_eq!(decide(&pool(80 * G), &jobs, Some(80 * G)), None);
+        assert_eq!(d(&pool(80 * G), &jobs, Some(80 * G)), None);
         // With nothing running it resumes under the high-water mark.
         assert_eq!(
-            decide(&pool(80 * G), &jobs[1..], Some(80 * G)),
+            d(&pool(80 * G), &jobs[1..], Some(80 * G)),
             Some(Action::Resume("c".into()))
         );
     }
@@ -411,27 +552,27 @@ mod tests {
         let jobs = [job("old", 1), job("new", 5), push.clone()];
         // First the pool pauses: the newest job, whatever its labels.
         assert_eq!(
-            decide(&pool(98 * G), &jobs, None),
+            d(&pool(98 * G), &jobs, None),
             Some(Action::Pause("push-newest".into()))
         );
         // Pausing did not lower use: the newest restartable job is killed, not the push job.
-        push.paused_at_ms = Some(10);
+        push.paused_at_ms = Some(NOW - 10);
         let jobs = [job("old", 1), job("new", 5), push.clone()];
         assert_eq!(
-            decide(&pool(98 * G), &jobs, Some(98 * G)),
+            d(&pool(98 * G), &jobs, Some(98 * G)),
             Some(Action::Kill("new".into()))
         );
         // Use is falling: give the pause time.
         assert_eq!(
-            decide(&pool(98 * G), &jobs, Some(99 * G)),
+            d(&pool(98 * G), &jobs, Some(99 * G)),
             Some(Action::Pause("new".into()))
         );
         // Only unrestartable jobs: paused, never killed.
-        assert_eq!(decide(&pool(98 * G), &[push], Some(98 * G)), None);
+        assert_eq!(d(&pool(98 * G), &[push], Some(98 * G)), None);
         let mut off = pool(98 * G);
         off.kill_requeue = false;
         assert_eq!(
-            decide(&off, &jobs, Some(98 * G)),
+            d(&off, &jobs, Some(98 * G)),
             Some(Action::Pause("new".into()))
         );
     }
@@ -440,39 +581,148 @@ mod tests {
     fn host_pressure_counts_as_the_marks_even_with_memory_showing_free() {
         let mut p = pool(10 * G);
         p.pressure = Pressure::Warn;
-        assert_eq!(
-            decide(&p, &[job("a", 1)], None),
-            Some(Action::Pause("a".into()))
-        );
+        assert_eq!(d(&p, &[job("a", 1)], None), Some(Action::Pause("a".into())));
         assert_eq!(p.describe(), "host memory pressure warn");
         p.pressure = Pressure::Critical;
         assert_eq!(
-            decide(&p, &[paused("a", 1, 5)], Some(10 * G)),
+            d(&p, &[paused("a", 1, 5)], Some(10 * G)),
             Some(Action::Kill("a".into()))
         );
     }
 
     #[test]
     fn history_estimates_the_largest_recent_peak_per_key() {
-        let argv = |a: &str| CommandSpec::Exec {
-            argv: vec![a.into()],
+        let key = |place: &str, labels: &[&str], command: &str| {
+            let labels: Vec<String> = labels.iter().map(|l| l.to_string()).collect();
+            history_key("run", place, &labels, command)
         };
-        let (a, b) = (
-            history_key("run", None, Some(&argv("a"))),
-            history_key("run", None, Some(&argv("b"))),
+        let a = key("/repo", &[], "make test");
+        assert_ne!(a, key("/repo", &[], "make docs"));
+        // The same command in another repository, or for another pane, is other work.
+        assert_ne!(a, key("/other", &[], "make test"));
+        assert_ne!(a, key("/repo", &["pane=build"], "make test"));
+        assert_eq!(a, key("/repo", &["heavy"], "make test"));
+        // A wrapper's fresh encoded script each run is the same work for its pane.
+        let script = |payload: &str| format!("bash -c echo {payload} | base64 -d | bash");
+        assert_eq!(
+            key(
+                "/repo",
+                &["pane=om"],
+                &script("ZWNobyBoZWxsbyB3b3JsZCBmcm9tIGEgc2NyaXB0Cg==")
+            ),
+            key(
+                "/repo",
+                &["pane=om"],
+                &script("bHMgLWxhIC90bXAgJiYgZWNobyBkb25lIHdpdGggaXQK")
+            )
         );
-        assert_ne!(a, b);
-        assert_ne!(a, history_key("run", Some("repo"), Some(&argv("a"))));
+        assert_eq!(
+            command_shape("run 3f9a1c2b7d tests/a.rs 20261209"),
+            "run * tests/a.rs *"
+        );
         let mut h = PeakHistory::default();
         assert_eq!(h.estimate(&a), None);
         h.record(&a, 3 * G);
         h.record(&a, 2 * G);
         h.record(&a, 0);
         assert_eq!(h.estimate(&a), Some(3 * G));
-        assert_eq!(h.estimate(&b), None);
         for _ in 0..PeakHistory::KEPT {
             h.record(&a, G);
         }
         assert_eq!(h.estimate(&a), Some(G));
+    }
+
+    #[test]
+    fn no_pause_outlasts_max_pause_and_a_job_that_cannot_be_held_is_rerun_or_failed() {
+        // Over the high-water mark with everything stopped, and use that cannot fall.
+        let held = paused("held", 1, 600_000);
+        assert_eq!(
+            d(&pool(95 * G), std::slice::from_ref(&held), Some(95 * G)),
+            Some(Action::Release("held".into()))
+        );
+        // The same at the critical mark, and when the job is not the only one.
+        assert_eq!(
+            d(&pool(99 * G), &[job("a", 1), held], Some(99 * G)),
+            Some(Action::Release("held".into()))
+        );
+        // Released a minute ago and use rises again: it is rerun, not paused again.
+        let mut again = job("again", 5);
+        again.resumed_at_ms = Some(NOW - 60_000);
+        again.released_at_ms = Some(NOW - 60_000);
+        let jobs = [job("old", 1), again.clone()];
+        assert_eq!(
+            d(&pool(92 * G), &jobs, Some(91 * G)),
+            Some(Action::Kill("again".into()))
+        );
+        // It cannot be rerun: it fails, and the message carries the pool's figures.
+        let mut push = again.clone();
+        push.restartable = false;
+        let failed = d(&pool(92 * G), &[job("old", 1), push], Some(91 * G));
+        let Some(Action::Fail(id, message)) = failed else {
+            panic!("{failed:?}")
+        };
+        assert_eq!(id, "again");
+        assert_eq!(
+            message,
+            "paused by the memory pool for 10 min and could not resume: used 92.0 + growth 0.0 of 100.0 GiB, pressure normal"
+        );
+        // A release older than max_pause no longer counts: the job is paused as usual.
+        again.released_at_ms = Some(NOW - 600_000);
+        assert_eq!(
+            d(&pool(92 * G), &[job("old", 1), again], Some(91 * G)),
+            Some(Action::Pause("again".into()))
+        );
+    }
+
+    #[test]
+    fn at_high_water_with_every_job_stopped_the_oldest_resumes_and_is_not_paused_on_flat_use() {
+        let jobs = [paused("a", 1, 20), paused("b", 2, 10)];
+        assert_eq!(
+            d(&pool(93 * G), &jobs, Some(93 * G)),
+            Some(Action::Resume("a".into()))
+        );
+        // Host pressure with flat use: the resumed job runs on, the other stays paused.
+        let mut resumed = job("a", 1);
+        resumed.resumed_at_ms = Some(NOW - 2_000);
+        let mut warn = pool(10 * G);
+        warn.pressure = Pressure::Warn;
+        assert_eq!(d(&warn, &[resumed.clone()], Some(10 * G)), None);
+        // Rising use pauses it again.
+        assert_eq!(
+            d(&pool(94 * G), &[resumed], Some(93 * G)),
+            Some(Action::Pause("a".into()))
+        );
+    }
+
+    #[test]
+    fn a_job_that_does_not_confirm_pauses_is_passed_over() {
+        let mut deaf = job("deaf", 9);
+        deaf.pausable = false;
+        assert_eq!(
+            d(&pool(92 * G), &[job("a", 1), deaf.clone()], None),
+            Some(Action::Pause("a".into()))
+        );
+        assert_eq!(d(&pool(92 * G), &[deaf], None), None);
+    }
+
+    #[test]
+    fn no_second_kill_while_the_first_is_still_being_reaped() {
+        let jobs = [job("a", 1), paused("b", 2, 10)];
+        let tick = |may_kill| Tick {
+            previous_used: Some(98 * G),
+            now_ms: NOW,
+            may_kill,
+        };
+        assert_eq!(
+            decide(&pool(98 * G), &jobs, tick(true)),
+            Some(Action::Kill("b".into()))
+        );
+        assert_eq!(decide(&pool(98 * G), &jobs, tick(false)), None);
+    }
+
+    #[test]
+    fn a_job_fits_a_pool_only_under_its_high_water_mark() {
+        assert!(pool(0).can_ever_fit(90 * G));
+        assert!(!pool(0).can_ever_fit(90 * G + 1));
     }
 }

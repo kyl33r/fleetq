@@ -69,6 +69,13 @@ impl HostView {
             _ => MemoryMode::Reserved,
         }
     }
+    /// Whether the job could start here with the host otherwise idle. A pool never
+    /// admits past its high-water mark.
+    pub fn can_ever_fit(&self, job: &Job) -> bool {
+        self.pool
+            .as_ref()
+            .is_none_or(|p| p.can_ever_fit(self.memory_need(job)))
+    }
     /// The memory a job must find here to start: its reservation, or in a shared pool
     /// its expected peak.
     pub fn memory_need(&self, job: &Job) -> u64 {
@@ -286,6 +293,11 @@ impl Pipeline {
                 });
             }
             for &h in &ranked {
+                // A job the pool requeued first does not hold a host that could never
+                // take it.
+                if job.memory.front && !hosts[h].can_ever_fit(job) {
+                    continue;
+                }
                 bucket[h] = true;
                 if c.blocking {
                     held[h] = true;
@@ -642,6 +654,7 @@ mod tests {
             critical: 0.97,
             pressure: Default::default(),
             kill_requeue: true,
+            max_pause_ms: 600_000,
             paused: Vec::new(),
         }
     }
@@ -701,6 +714,32 @@ mod tests {
         jobs[2].memory.front = true;
         let first = order.candidates(&jobs, 0)[0];
         assert_eq!((first.index, first.blocking), (2, true));
+    }
+
+    #[test]
+    fn a_requeued_job_holds_only_hosts_it_could_ever_fit() {
+        let mut p = pipeline(Vec::new(), Vec::new());
+        p.limit.push(Box::new(MemoryPool));
+        p.order = Box::new(TieredOrder {
+            inner: BucketOrder { aging_ms: u64::MAX },
+            raise_after_ms: u64::MAX,
+        });
+        let mut jobs = [job(1, 1), job(2, 1)];
+        jobs[0].memory.front = true;
+        jobs[0].memory.expected_bytes = Some(60);
+        jobs[1].memory.expected_bytes = Some(5);
+        let shared = |used| HostView {
+            pool: Some(pool(used, 0)),
+            ..host("shared", 0, 0)
+        };
+        // It fits the pool but not now: it holds the host against the job behind it.
+        assert_eq!(p.next(&jobs, &[shared(50)], 0), None);
+        // It can never fit (the high-water mark is 90): the job behind it starts.
+        jobs[0].memory.expected_bytes = Some(91);
+        assert_eq!(
+            p.next(&jobs, &[shared(50)], 0),
+            Some(Placement { index: 1, host: 0 })
+        );
     }
 
     #[test]

@@ -33,6 +33,10 @@ regex = "1"
 tar = { version = "0.4", default-features = false }
 zstd = { version = "0.13", default-features = false }
 
+[features]
+# Test hooks that must not exist in a release build (FLEETQ_FACTS_OVERRIDE).
+test-seams = []
+
 [dev-dependencies]
 tempfile = "3"
 

@@ -1659,6 +1659,8 @@ mod tests {
             hook_env: Default::default(),
             workspace: usage,
             relay: false,
+            pause_budget_ms: None,
+            rerun: 0,
         }
     }
     fn call(root: &Path, op: Op) -> Value {

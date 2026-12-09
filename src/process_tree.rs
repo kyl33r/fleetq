@@ -543,6 +543,15 @@ impl<H: Host> ProcessTree<H> {
         self.freeze();
     }
 
+    /// One pass of `pause`, for a tree already held: stop whatever is running now,
+    /// without waiting for it to report stopped.
+    pub fn stop_once(&mut self) {
+        let _ = self.refresh();
+        for identity in self.identities() {
+            let _ = self.signal(identity, libc::SIGSTOP);
+        }
+    }
+
     /// Let a paused tree run again (SIGCONT to every member).
     pub fn resume(&mut self) -> Result<()> {
         self.refresh()?;
@@ -761,9 +770,24 @@ mod tests {
         host.insert(2791, ours(400, 2790));
         tree.pause();
         assert!(host.0.borrow().stopped.contains(&2791));
+        // Holding the tree is one pass, even with a member that cannot be stopped.
+        host.insert(2792, ours(500, 2790));
+        host.insert(
+            2789,
+            Proc::Foreign {
+                start_us: 2000,
+                uid: UID,
+            },
+        );
+        host.0.borrow_mut().stopped.remove(&2789);
+        let started = Instant::now();
+        tree.stop_once();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(host.0.borrow().stopped.contains(&2792));
+        host.insert(2789, ours(200, ROOT));
         tree.resume().unwrap();
         assert!(host.0.borrow().stopped.is_empty());
-        assert_eq!(host.0.borrow().procs.len(), 4, "a pause kills nothing");
+        assert_eq!(host.0.borrow().procs.len(), 5, "a pause kills nothing");
     }
 
     #[test]

@@ -88,14 +88,16 @@ impl Server {
                     memory: crate::memory::JobMemory {
                         requested_mode: memory_mode,
                         declared: max_memory_bytes.is_some(),
-                        key: Some(crate::memory::history_key(
-                            "run",
-                            None,
-                            Some(&context.command),
-                        )),
+                        carries_secrets: self.cfg.env_policy.carries_secrets(&context.env),
                         ..Default::default()
                     },
                 };
+                j.memory.key = Some(crate::memory::history_key(
+                    "run",
+                    &context.cwd,
+                    &j.labels,
+                    &crate::memory::command_line(&context.command),
+                ));
                 j.memory.expected_bytes = Some(self.expected_memory(&j));
                 if let crate::pipeline::Verdict::Reject { rule, reason } =
                     self.pipeline().admit(&j, &self.host_views())
@@ -161,12 +163,7 @@ impl Server {
                     "queued":self.jobs.iter().filter(|j|!j.emergency&&j.queued()&&j.queue_limit_ms==*q).count(),
                     "running":self.jobs.iter().filter(|j|!j.emergency&&j.active()&&j.queue_limit_ms==*q).count(),
                     "estimate": queue_estimate(&self.jobs,&estimates,|j|!j.emergency&&j.queue_limit_ms==*q)})).collect();
-                let reserved: u64 = self
-                    .jobs
-                    .iter()
-                    .filter(|j| j.holds_reservation() && !j.shares_pool())
-                    .map(|j| j.max_memory_bytes)
-                    .sum();
+                let reserved = self.reserved_total();
                 let quarantined: Vec<_> = self
                     .jobs
                     .iter()

@@ -53,6 +53,11 @@ impl EnvPolicy {
             .collect()
     }
 
+    /// Whether an environment this policy let through holds a credential-shaped value.
+    pub fn carries_secrets(&self, env: &BTreeMap<String, String>) -> bool {
+        self.allow_secrets && env.iter().any(|(k, v)| looks_secret(k, v))
+    }
+
     /// Explicit overrides are deliberate, so they are not allowlisted, but a
     /// credential-shaped one is refused unless secrets are allowed.
     pub fn check_override(&self, name: &str, value: &str) -> Result<()> {

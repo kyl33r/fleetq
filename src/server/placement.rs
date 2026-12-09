@@ -22,8 +22,7 @@ impl Server {
                     .iter()
                     .filter(|j| j.holds_reservation())
                     .filter(on_host)
-                    .map(|j| j.max_memory_bytes)
-                    .sum();
+                    .fold(0u64, |sum, j| sum.saturating_add(j.reservation_bytes()));
                 let facts = self.cfg.probe_hosts.then(|| {
                     self.facts
                         .get(&h.name)
@@ -160,6 +159,16 @@ impl Server {
             hook_env: Default::default(),
             workspace: Some(self.usage(j)),
             relay: false,
+            pause_budget_ms: j.shares_pool().then(|| {
+                let host = self
+                    .cfg
+                    .hosts
+                    .iter()
+                    .find(|h| Some(&h.name) == j.host.as_ref());
+                host.map_or(crate::hosts::DEFAULT_MAX_PAUSE_MS, |h| h.max_pause_ms())
+                    .saturating_mul(crate::memory::PAUSE_BUDGET_FACTOR)
+            }),
+            rerun: j.memory.pool_requeues,
         };
         // Host hooks matching this job run on the host, inside its supervisor.
         let mut spec = spec;

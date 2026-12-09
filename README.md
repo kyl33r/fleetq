@@ -249,33 +249,58 @@ pool = "64GiB"        # default: memory_cap when set, else physical memory less 
 A shared pool follows four rules. `size` is the pool, `used` is the host's physical
 memory less what the OS reports available, and the marks are fractions of `size`.
 
-1. **Admit** a job when `used + growth + expected ≤ high_water × size`. `expected` is
-   the largest peak of recent runs of the same work (same check and repository, or
-   same command), else the job's declared memory, else `default_expected_memory`.
-   `growth` is what running jobs are still expected to grow by, so jobs that have
-   just started count at their expected peak.
+1. **Admit** a job when `used + growth + expected ≤ high_water × size`. `growth` is
+   what running jobs are still expected to grow by, so jobs that have just started
+   count at their expected peak. `expected` is the larger of the job's declared memory
+   and the largest peak of recent runs of the same work, else
+   `default_expected_memory`. Runs are the same work when they share:
+   - for a check, its name, its repository and its `pane=` label; a `run:` check also
+     the shape of its command;
+   - for a raw job, its working directory, its `pane=` label and the shape of its
+     command.
+
+   The shape of a command is the command with each generated word replaced by `*`: a
+   word of 32 characters or more, or one with 8 or more hex digits in a row. A wrapper
+   that submits a fresh encoded script every time is therefore one kind of work per
+   pane and directory, and learns its peak.
 2. **Pause** at `high_water`: stop (SIGSTOP) the tree of the lowest-priority, newest
    job, one more per probe while `used` still rises. Never an emergency job, and never
    the last running job while others are paused. A paused job keeps its memory, its
-   runner and its lane. Its timeout, stall and elapsed clocks do not run.
+   runner and its lane, and a tool it runs keeps the locks it holds. Its timeout,
+   stall and elapsed clocks do not run. The job counts as paused once the supervisor
+   on its host confirms it.
 3. **Resume** at `low_water`: continue the job paused longest, one per probe. Paused
    jobs resume before any queued job starts. With every shared job paused, the oldest
-   resumes as soon as `used` is under `high_water`.
+   resumes as soon as `used` is under `critical`, and a resumed job is paused again
+   only while `used` rises. No pause lasts longer than `max_pause` (default `10m`): the
+   job then runs again, and if it would be paused again within `max_pause` it is rerun
+   as in rule 4, or failed with the pool's figures when it cannot be rerun. Twice
+   `max_pause` is also the most pause time left out of a job's timeout.
 4. **Kill and requeue** at `critical`, when a pause did not bring `used` down: the
    newest restartable job is killed and queued again ahead of every other job. This
-   counts as no attempt, and the peak it reached is its next `expected`. A job
-   labelled `push`, `credentials` or `no-restart` is never killed this way, only paused.
+   counts as no attempt, and the peak it reached is its next `expected`. After a kill
+   the pool waits until that job is gone, and one probe more, before it kills again.
+   A job is restartable when it may retry (no `--no-retry`), carries no credentials
+   the daemon let through (`allow_secret_env`), and has none of the labels `push`,
+   `credentials` and `no-restart`; any other job is only paused. The pool requeues
+   one job at most twice: the third kill fails it as `memory_exceeded` with a hint to
+   resubmit. So does a kill at a peak that no pool the job may run in could admit.
 
 On macOS the kernel's memory pressure level counts too: `warn` as `high_water`,
 `critical` as `critical`.
 
+A pool is measured only while its host answers probes. With the last probe older than
+three probe intervals the pool admits nothing and decides nothing.
+
 A job submitted with `--memory-mode reserved` to a shared host starts when its whole
-reservation fits under `high_water`. While it runs the pool is smaller by that
-reservation, and the pool never pauses or kills it. A reserved host has no pool: a job
-that asks for `shared` there reserves like any other.
+reservation fits under `high_water`. While it runs, the part of the reservation it has
+not used yet counts as growth, and the pool never pauses or kills it. A reserved host
+has no pool: a job that asks for `shared` there reserves like any other.
 
 `fleetq reload` switches modes without a drain. A running job keeps the mode it started
-under. Jobs the pool paused on a host that is now `reserved` resume at once.
+under. Jobs the pool paused on a host that is now `reserved` resume at once. A shared
+run has no memory cap, so on a host that now reserves it counts at its expected peak,
+or at what it uses when that is more.
 
 Where to look:
 
@@ -286,8 +311,10 @@ Where to look:
 - `fleetq explain <id>` shows per host what the job needs and the pool figures that
   decide.
 
-Every host of a shared pool needs this version of fleetq: an older supervisor ignores
-the pause and resume requests.
+A host of a shared pool needs this version of fleetq to pause jobs. A supervisor from
+an older version never confirms a pause. After two probes without confirmation the
+daemon logs it, withdraws the request and marks the job `unpausable` in `status`; such
+a job can still be killed and requeued.
 
 ## Hosts
 
@@ -639,8 +666,8 @@ The tables:
   Memory mode keys: `memory_mode` (default: the top-level value); and for `shared`,
   `pool` (default: `memory_cap` when set, else physical memory less `headroom`),
   `headroom` (default `4GiB` on macOS, `8GiB` on Linux), `low_water` (0.75),
-  `high_water` (0.90), `critical` (0.97) and `kill_requeue` (default true; false only
-  pauses at `critical`). `runners` defaults to 2 on a `reserved` host and to no limit on
+  `high_water` (0.90), `critical` (0.97), `max_pause` (`10m`) and `kill_requeue`
+  (default true; false only pauses at `critical`). `runners` defaults to 2 on a `reserved` host and to no limit on
   a `shared` one.
 - `[[rules]]`: `name`, `when`, and one of `require`, `prefer`, `refuse`, `external`.
 - `[[repos]]`: `name`, `match`, `base`, `setup`, `labels`, `touched`, `tests_check`,

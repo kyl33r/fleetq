@@ -216,14 +216,23 @@ impl Server {
             memory: crate::memory::JobMemory {
                 requested_mode: opts.memory_mode,
                 declared,
-                key: Some(crate::memory::history_key(
-                    &format!("check:{}", plan.check),
-                    Some(&plan.repo.url),
-                    None,
-                )),
+                carries_secrets: self.cfg.env_policy.carries_secrets(&context.env),
                 ..Default::default()
             },
         };
+        // A named check is the same work whatever files it covers; a `run:` check is
+        // told apart by the shape of its command.
+        let command = if plan.check == "run" {
+            plan.command.clone()
+        } else {
+            String::new()
+        };
+        j.memory.key = Some(crate::memory::history_key(
+            &format!("check:{}", plan.check),
+            &plan.repo.url,
+            &j.labels,
+            &command,
+        ));
         j.memory.expected_bytes = Some(self.expected_memory(&j));
         if let crate::pipeline::Verdict::Reject { rule, reason } =
             self.pipeline().admit(&j, &self.host_views())

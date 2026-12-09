@@ -21,6 +21,7 @@ impl Server {
                 }
             }
             ensure!(r.buffer.len() < 65536, "supervisor event buffer overflow");
+            let mut confirmations = Vec::new();
             while let Some(end) = r.buffer.iter().position(|b| *b == b'\n') {
                 let line: Vec<_> = r.buffer.drain(..=end).collect();
                 let ev: RunnerEvent = serde_json::from_slice(&line)?;
@@ -42,9 +43,14 @@ impl Server {
                         self.jobs[i].stats = stats;
                         r.log_truncated = [stdout_truncated, stderr_truncated];
                     }
+                    RunnerEvent::Paused { paused } => confirmations.push(paused),
                 }
             }
-            if let Some(status) = r.child.try_wait()? {
+            let exited = r.child.try_wait()?;
+            for paused in confirmations {
+                self.pause_confirmed(i, paused)?;
+            }
+            if let Some(status) = exited {
                 let mut quarantine = false;
                 let outcome = match read_result(&self.dir(&id)) {
                     Ok(Some(outcome)) => self
@@ -94,21 +100,38 @@ impl Server {
                     self.runners.remove(&id);
                     continue;
                 }
-                if self.jobs[i].memory.pool_kill
-                    && outcome.state == JobState::Interrupted
+                // A run the pool stopped ends as the pool decided: back at the head of the
+                // queue, or failed for good. Neither is an attempt to retry.
+                let by_pool = outcome.state == JobState::Interrupted
                     && !quarantine
-                    && !self.jobs[i].cancellation_requested
+                    && !self.jobs[i].cancellation_requested;
+                let mut pool_failed = false;
+                if by_pool && self.jobs[i].memory.pool_kill {
+                    match self.requeue_or_fail(i, &outcome)? {
+                        None => {
+                            self.log_failure(i, &outcome, "requeued_first");
+                            self.runners.remove(&id);
+                            continue;
+                        }
+                        Some(why) => {
+                            outcome.state = JobState::MemoryExceeded;
+                            outcome.message = Some(why);
+                            pool_failed = true;
+                        }
+                    }
+                } else if let Some(why) = self.jobs[i].memory.pool_fail.clone().filter(|_| by_pool)
                 {
-                    self.log_failure(i, &outcome, "requeued_first");
-                    self.requeue_front(i, &outcome)?;
-                    self.runners.remove(&id);
-                    continue;
+                    outcome.message = Some(why);
+                    pool_failed = true;
                 }
-                if pool::ran_to_its_peak(outcome.state) {
+                if pool_failed {
+                    self.log_failure(i, &outcome, "final");
+                }
+                if pool::ran_to_its_peak(outcome.state) && self.sampled_the_job(i) {
                     let key = self.jobs[i].memory.key.clone();
                     self.record_peak(key.as_deref(), outcome.stats.peak_sampled_footprint_bytes);
                 }
-                if outcome.state.is_watchdog_kill() {
+                if outcome.state.is_watchdog_kill() && !pool_failed {
                     let j = &self.jobs[i];
                     let mut retry =
                         !quarantine && !j.cancellation_requested && j.attempt < j.max_attempts;
@@ -142,7 +165,9 @@ impl Server {
                 j.helper_pid = None;
                 j.helper_token = None;
                 j.memory.paused = None;
+                j.memory.pause_request = None;
                 j.memory.pool_kill = false;
+                j.memory.pool_fail = None;
                 self.store.save(&j)?;
                 self.jobs[i] = j;
                 self.runners.remove(&id);
@@ -153,6 +178,17 @@ impl Server {
             }
         }
         Ok(())
+    }
+    /// Whether the finished run's outcome carries samples of the job itself. A remote
+    /// job whose result never came back has only its local ssh helper's.
+    pub(super) fn sampled_the_job(&self, i: usize) -> bool {
+        let j = &self.jobs[i];
+        let remote = self
+            .cfg
+            .hosts
+            .iter()
+            .any(|h| Some(&h.name) == j.host.as_ref() && !h.is_local());
+        !remote || self.dir(&j.id).join(crate::remote::REMOTE_RESULT).exists()
     }
     /// Put a job that never started back in the queue as it was: same attempt and priority.
     fn requeue_unstarted(&mut self, i: usize) -> Result<()> {
@@ -186,6 +222,7 @@ impl Server {
             crate::remote::REMOTE_SPEC,
             crate::remote::REMOTE_RESULT,
             crate::remote::REMOTE_STATS,
+            crate::remote::REMOTE_PAUSED,
             crate::remote::PAUSE_REQUEST,
         ] {
             let _ = std::fs::remove_file(dir.join(file));

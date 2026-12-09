@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     hosts::HostConfig,
-    memory::{self, Action, Paused, Pool, PoolJob},
+    memory::{self, Action, PauseRequest, Paused, Pool, PoolJob},
 };
 
 /// What the daemon remembers of a host's pool between probes.
@@ -14,6 +14,8 @@ pub(super) struct PoolTick {
     probe: Option<u64>,
     /// Use measured at that probe.
     used: Option<u64>,
+    /// A job the pool killed was still being reaped at that probe.
+    killing: bool,
 }
 
 impl Server {
@@ -44,25 +46,27 @@ impl Server {
             .map_or(if os == "macos" { 4 << 30 } else { 8 << 30 }, bytes);
         Some(physical.saturating_sub(headroom))
     }
-    /// The pool of a host in shared mode, as measured at its latest probe.
+    /// The pool of a host in shared mode, as measured at its latest probe. A probe too
+    /// old to trust leaves the pool unmeasured, and an unmeasured pool admits nothing.
     pub(super) fn pool(&self, h: &HostConfig) -> Option<Pool> {
         if !h.shared() {
             return None;
         }
         let configured = self.pool_size(h).unwrap_or(0);
-        // A reserved job's whole reservation leaves the pool, so its own footprint is
-        // not counted a second time as use.
-        let (mut reserved, mut reserved_footprint, mut growth) = (0u64, 0u64, 0u64);
+        // Measured use already holds what every job uses now. Growth is what is still
+        // to come: a shared job up to its expected peak, a reserved job up to its whole
+        // reservation.
+        let (mut reserved, mut growth) = (0u64, 0u64);
         for j in self.on_host(h).filter(|j| j.holds_reservation()) {
-            if j.shares_pool() {
-                let expected = j.memory.expected_bytes.unwrap_or(j.max_memory_bytes);
-                growth += expected.saturating_sub(j.stats.footprint_bytes);
+            let ceiling = if j.shares_pool() {
+                j.memory.expected_bytes.unwrap_or(j.max_memory_bytes)
             } else {
-                reserved += j.max_memory_bytes;
-                reserved_footprint += j.stats.footprint_bytes;
-            }
+                reserved = reserved.saturating_add(j.max_memory_bytes);
+                j.max_memory_bytes
+            };
+            growth = growth.saturating_add(ceiling.saturating_sub(j.stats.footprint_bytes));
         }
-        let facts = self.facts.get(&h.name).and_then(Result::ok);
+        let facts = self.facts.fresh(&h.name).and_then(Result::ok);
         let mut paused: Vec<(u64, &String)> = self
             .on_host(h)
             .filter_map(|j| Some((j.memory.paused.as_ref()?.at_ms, &j.id)))
@@ -70,31 +74,48 @@ impl Server {
         paused.sort();
         let (low_water, high_water, critical) = h.marks();
         Some(Pool {
-            size_bytes: configured.saturating_sub(reserved),
+            size_bytes: configured,
             configured_bytes: configured,
             reserved_bytes: reserved,
             used_bytes: facts
                 .as_ref()
                 .filter(|_| configured > 0)
-                .map(|f| f.used_memory_bytes().saturating_sub(reserved_footprint)),
+                .map(|f| f.used_memory_bytes()),
             growth_bytes: growth,
             low_water,
             high_water,
             critical,
             pressure: facts.map(|f| f.memory_pressure).unwrap_or_default(),
             kill_requeue: h.kill_requeue.unwrap_or(true),
+            max_pause_ms: h.max_pause_ms(),
             paused: paused.into_iter().map(|(_, id)| id.clone()).collect(),
         })
     }
     /// What a shared pool expects this job to reach: the largest recent peak of the same
-    /// work, else its declared size, else the configured default.
+    /// work and its declared size, whichever is larger; else the configured default.
     pub(super) fn expected_memory(&self, j: &Job) -> u64 {
-        j.memory
-            .key
-            .as_deref()
-            .and_then(|k| self.peaks.estimate(k))
-            .or(j.memory.declared.then_some(j.max_memory_bytes))
+        let history = j.memory.key.as_deref().and_then(|k| self.peaks.estimate(k));
+        let declared = j.memory.declared.then_some(j.max_memory_bytes);
+        history
+            .max(declared)
             .unwrap_or(self.cfg.default_expected_bytes)
+    }
+    /// What running and quarantined jobs hold against the reservation budgets: every
+    /// job but those sharing a pool on a host that still has one.
+    pub(super) fn reserved_total(&self) -> u64 {
+        let pooled: Vec<&String> = self
+            .cfg
+            .hosts
+            .iter()
+            .filter(|h| h.shared())
+            .flat_map(|h| self.on_host(h))
+            .filter(|j| j.shares_pool())
+            .map(|j| &j.id)
+            .collect();
+        self.jobs
+            .iter()
+            .filter(|j| j.holds_reservation() && !pooled.contains(&&j.id))
+            .fold(0, |sum, j| sum.saturating_add(j.reservation_bytes()))
     }
     /// Add a finished run's peak to the history, and bring waiting jobs of the same work
     /// up to date.
@@ -160,7 +181,7 @@ impl Server {
         let stranded: Vec<usize> = (0..self.jobs.len())
             .filter(|&i| {
                 let j = &self.jobs[i];
-                j.memory.paused.is_some()
+                (j.memory.paused.is_some() || j.memory.pause_request.is_some())
                     && !self
                         .cfg
                         .hosts
@@ -169,11 +190,14 @@ impl Server {
             })
             .collect();
         for i in stranded {
-            self.resume_job(i)?;
+            self.resume_job(i, false)?;
         }
         for h in self.cfg.hosts.clone() {
             let Some(pool) = self.pool(&h) else { continue };
             let probe = self.facts.probe_number(&h.name);
+            let killing = self
+                .on_host(&h)
+                .any(|j| j.memory.pool_kill || j.memory.pool_fail.is_some());
             let tick = self.pool_ticks.entry(h.name.clone()).or_default();
             if probe.is_none() || tick.probe == probe {
                 continue;
@@ -183,31 +207,61 @@ impl Server {
                 PoolTick {
                     probe,
                     used: pool.used_bytes,
+                    killing,
                 },
             );
+            self.expire_pause_requests(&h)?;
             let jobs: Vec<PoolJob> = self
                 .on_host(&h)
-                .filter(|j| j.active() && j.shares_pool())
-                .filter(|j| !j.cancellation_requested && !j.memory.pool_kill)
+                .filter(|j| j.active() && j.shares_pool() && !j.cancellation_requested)
+                .filter(|j| !j.memory.pool_kill && j.memory.pool_fail.is_none())
                 .map(|j| PoolJob {
                     id: j.id.clone(),
                     priority: j.priority,
                     started_at_ms: j.started_at_ms.unwrap_or(u64::MAX),
                     emergency: j.emergency,
                     paused_at_ms: j.memory.paused.as_ref().map(|p| p.at_ms),
+                    pausable: !j.memory.unpausable && j.memory.pause_request.is_none(),
+                    resumed_at_ms: j.memory.resumed_at_ms,
+                    released_at_ms: j.memory.released_at_ms,
                     restartable: j.restartable(),
                 })
                 .collect();
-            match memory::decide(&pool, &jobs, previous.used) {
-                Some(Action::Pause(id)) => {
+            let tick = memory::Tick {
+                previous_used: previous.used,
+                now_ms: self.now(),
+                may_kill: !killing && !previous.killing,
+            };
+            let Some(action) = memory::decide(&pool, &jobs, tick) else {
+                continue;
+            };
+            // One unconfirmed pause at a time: the next waits for the answer, or for the
+            // request to be given up.
+            let asked = self.on_host(&h).any(|j| j.memory.pause_request.is_some());
+            match action {
+                Action::Pause(_) if asked => {}
+                Action::Pause(id) => {
                     let i = self.index(&id)?;
-                    self.pause_job(i, pool.describe())?;
+                    self.jobs[i].memory.pause_request = Some(PauseRequest {
+                        reason: pool.describe(),
+                        probes: 0,
+                    });
+                    self.control(&id, b"P");
                 }
-                Some(Action::Resume(id)) => {
+                Action::Resume(id) => {
                     let i = self.index(&id)?;
-                    self.resume_job(i)?;
+                    self.resume_job(i, false)?;
                 }
-                Some(Action::Kill(id)) => {
+                Action::Release(id) => {
+                    let i = self.index(&id)?;
+                    eprintln!(
+                        "job {id}: paused for max_pause on {}; {}",
+                        h.name,
+                        pool.figures()
+                    );
+                    self.resume_job(i, true)?;
+                }
+                Action::Kill(id) => {
                     let i = self.index(&id)?;
                     eprintln!(
                         "job {id}: {} on {}; killed, goes back to the head of the queue",
@@ -217,8 +271,60 @@ impl Server {
                     self.jobs[i].memory.pool_kill = true;
                     self.control(&id, b"K");
                 }
-                None => {}
+                Action::Fail(id, message) => {
+                    let i = self.index(&id)?;
+                    eprintln!("job {id}: {message}");
+                    self.jobs[i].memory.pool_fail = Some(message);
+                    self.control(&id, b"K");
+                }
             }
+        }
+        Ok(())
+    }
+    /// A pause the supervisor has not confirmed after `PAUSE_ACK_PROBES` probes is
+    /// withdrawn, and the pool stops trying to pause that run: an older fleetq on the
+    /// host ignores the request, and a job taken for paused would keep growing.
+    fn expire_pause_requests(&mut self, h: &HostConfig) -> Result<()> {
+        let pending: Vec<String> = self
+            .on_host(h)
+            .filter(|j| j.memory.pause_request.is_some())
+            .map(|j| j.id.clone())
+            .collect();
+        for id in pending {
+            let i = self.index(&id)?;
+            let mut j = self.jobs[i].clone();
+            let request = j.memory.pause_request.as_mut().expect("pending request");
+            request.probes += 1;
+            if request.probes > memory::PAUSE_ACK_PROBES {
+                eprintln!(
+                    "job {id}: its supervisor on {} did not confirm a pause; the pool will not pause this run (is fleetq on the host older than the daemon?)",
+                    h.name
+                );
+                j.memory.pause_request = None;
+                j.memory.unpausable = true;
+                self.store.save(&j)?;
+                self.control(&id, b"R");
+            }
+            self.jobs[i] = j;
+        }
+        Ok(())
+    }
+    /// The supervisor confirmed that the job's tree is stopped, or runs again.
+    pub(super) fn pause_confirmed(&mut self, i: usize, paused: bool) -> Result<()> {
+        let mut j = self.jobs[i].clone();
+        match (paused, j.memory.pause_request.take()) {
+            (true, Some(request)) => {
+                eprintln!("job {}: paused ({})", j.id, request.reason);
+                j.memory.paused = Some(Paused {
+                    at_ms: self.now(),
+                    reason: request.reason,
+                });
+                self.store.save(&j)?;
+                self.jobs[i] = j;
+            }
+            // Confirmed after the pool withdrew the request: make sure it runs.
+            (true, None) if j.memory.paused.is_none() => self.control(&j.id, b"R"),
+            _ => {}
         }
         Ok(())
     }
@@ -228,35 +334,64 @@ impl Server {
             let _ = r.control.write_all(byte);
         }
     }
-    fn pause_job(&mut self, i: usize, reason: String) -> Result<()> {
-        let mut j = self.jobs[i].clone();
-        eprintln!("job {}: paused ({reason})", j.id);
-        j.memory.paused = Some(Paused {
-            at_ms: self.now(),
-            reason,
-        });
-        self.store.save(&j)?;
-        self.control(&j.id, b"P");
-        self.jobs[i] = j;
-        Ok(())
-    }
-    fn resume_job(&mut self, i: usize) -> Result<()> {
+    /// Let a job run again. `released`: because it was paused for `max_pause`.
+    fn resume_job(&mut self, i: usize, released: bool) -> Result<()> {
         let mut j = self.jobs[i].clone();
         eprintln!("job {}: resumed", j.id);
+        let now = self.now();
         j.memory.paused = None;
+        j.memory.pause_request = None;
+        j.memory.resumed_at_ms = Some(now);
+        if released {
+            j.memory.released_at_ms = Some(now);
+        }
         self.store.save(&j)?;
         self.control(&j.id, b"R");
         self.jobs[i] = j;
         Ok(())
     }
-    /// Put a job the pool killed back in the queue, first: the same attempt and priority,
-    /// with the peak it reached in the history so it starts only where that fits.
-    pub(super) fn requeue_front(&mut self, i: usize, outcome: &Outcome) -> Result<()> {
-        let mut j = self.jobs[i].clone();
+    /// A job the pool killed goes back in the queue, first, unless that cannot end well.
+    /// Some: the reason it fails instead. It fails after `MAX_POOL_REQUEUES` requeues,
+    /// and when no pool it may run in could ever hold the peak it reached.
+    pub(super) fn requeue_or_fail(
+        &mut self,
+        i: usize,
+        outcome: &Outcome,
+    ) -> Result<Option<String>> {
+        let j = &self.jobs[i];
         let peak = outcome
             .stats
             .peak_sampled_footprint_bytes
             .max(j.stats.peak_sampled_footprint_bytes);
+        let gib = peak as f64 / (1u64 << 30) as f64;
+        let hint =
+            "resubmit with --max-memory and --memory-mode reserved, or on a host with more memory";
+        if j.memory.pool_requeues >= memory::MAX_POOL_REQUEUES {
+            return Ok(Some(format!(
+                "killed by the memory pool {} times, last at {gib:.1} GiB; {hint}",
+                memory::MAX_POOL_REQUEUES + 1
+            )));
+        }
+        let mut grown = j.clone();
+        grown.memory.expected_bytes = Some(self.expected_memory(j).max(peak));
+        let hosts = self.host_views();
+        let fits = self
+            .pipeline()
+            .ranked_hosts(&grown, &hosts)
+            .into_iter()
+            .any(|h| hosts[h].can_ever_fit(&grown));
+        if !fits {
+            return Ok(Some(format!(
+                "killed by the memory pool at {gib:.1} GiB, more than the high-water mark of any pool it may run in; {hint}"
+            )));
+        }
+        self.requeue_front(i, peak)?;
+        Ok(None)
+    }
+    /// Put a job the pool killed back in the queue, first: the same attempt and priority,
+    /// with the peak it reached in the history so it starts only where that fits.
+    fn requeue_front(&mut self, i: usize, peak: u64) -> Result<()> {
+        let mut j = self.jobs[i].clone();
         self.clear_launch_files(&j.id);
         j.host = None;
         j.state = JobState::Queued;
@@ -267,6 +402,9 @@ impl Server {
         j.helper_token = None;
         j.memory.mode = None;
         j.memory.paused = None;
+        j.memory.pause_request = None;
+        j.memory.resumed_at_ms = None;
+        j.memory.released_at_ms = None;
         j.memory.pool_kill = false;
         j.memory.front = true;
         j.memory.pool_requeues += 1;
@@ -300,7 +438,7 @@ mod tests {
     use crate::{
         config::FileConfig,
         hosts::Facts,
-        memory::{MemoryMode, Pressure},
+        memory::{MemoryMode, Pressure, MAX_POOL_REQUEUES, PAUSE_ACK_PROBES},
     };
 
     const G: u64 = 1 << 30;
@@ -352,6 +490,7 @@ mod tests {
             "emergency": false, "requested_timeout_ms": 1000, "queue_limit_ms": 1000,
             "max_memory_bytes": memory, "submitted_at_ms": 0, "started_at_ms": null,
             "cancellation_requested": false, "stats": Stats::default(), "outcome": null,
+            "max_attempts": 2,
         }))
         .unwrap();
         j.memory.declared = true;
@@ -368,6 +507,48 @@ mod tests {
         j.state = JobState::Running;
         j.started_at_ms = Some(j.sequence);
         Some(j.id.clone())
+    }
+    /// One look at the pools, with every supervisor confirming the pause asked of it.
+    fn tick(s: &mut Server) {
+        s.pool_tick().unwrap();
+        for i in 0..s.jobs.len() {
+            if s.jobs[i].memory.pause_request.is_some() {
+                s.pause_confirmed(i, true).unwrap();
+            }
+        }
+    }
+    /// A supervisor for `id` that only records the control bytes it is sent.
+    fn supervisor(s: &mut Server, id: &str) -> PathBuf {
+        let record = s.state.join(format!("{id}.control"));
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$0\"", record.to_str().unwrap()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (control, events) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        s.runners.insert(
+            id.into(),
+            Runner {
+                child,
+                control,
+                events,
+                buffer: Vec::new(),
+                log_truncated: [false; 2],
+            },
+        );
+        record
+    }
+    /// What the recording supervisor has been sent, once it is `expected`.
+    fn sent(record: &Path, expected: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let got = std::fs::read_to_string(record).unwrap_or_default();
+            if got == expected || Instant::now() >= deadline {
+                return got;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     fn paused(s: &Server) -> Vec<&str> {
         s.jobs
@@ -414,6 +595,12 @@ mod tests {
         s.jobs[i].memory.key = Some("k".into());
         s.record_peak(Some("k"), 7 * G);
         assert_eq!(s.jobs[i].memory.expected_bytes, Some(7 * G));
+        // A declared size above the history is believed: this run may be the bigger one.
+        s.jobs[i].memory.declared = true;
+        s.jobs[i].max_memory_bytes = 9 * G;
+        assert_eq!(s.expected_memory(&s.jobs[i]), 9 * G);
+        s.jobs[i].max_memory_bytes = 2 * G;
+        assert_eq!(s.expected_memory(&s.jobs[i]), 7 * G);
     }
 
     #[test]
@@ -425,11 +612,11 @@ mod tests {
         queue(&mut s, "new", G);
         start_next(&mut s);
         start_next(&mut s);
-        s.pool_tick().unwrap();
+        tick(&mut s);
         assert!(paused(&s).is_empty());
 
         probe(&s, 95 * G, Pressure::Normal);
-        s.pool_tick().unwrap();
+        tick(&mut s);
         assert_eq!(paused(&s), ["new"]);
         let reason = &s.jobs[1].memory.paused.as_ref().unwrap().reason;
         assert_eq!(reason, "pool at 95% of 100.0 GiB");
@@ -445,7 +632,7 @@ mod tests {
         // Between the marks the pool has room for a small job, but the paused one is first.
         queue(&mut s, "waiting", G);
         probe(&s, 80 * G, Pressure::Normal);
-        s.pool_tick().unwrap();
+        tick(&mut s);
         assert_eq!(paused(&s), ["new"]);
         assert_eq!(start_next(&mut s), None);
         let why = s
@@ -458,7 +645,7 @@ mod tests {
         assert_eq!(why["hosts"][0]["pool"]["used_bytes"], 80 * G);
 
         probe(&s, 70 * G, Pressure::Normal);
-        s.pool_tick().unwrap();
+        tick(&mut s);
         assert!(paused(&s).is_empty());
         assert_eq!(start_next(&mut s).as_deref(), Some("waiting"));
     }
@@ -471,7 +658,7 @@ mod tests {
         queue(&mut s, "a", G);
         start_next(&mut s);
         probe(&s, 10 * G, Pressure::Warn);
-        s.pool_tick().unwrap();
+        tick(&mut s);
         assert_eq!(paused(&s), ["a"]);
         assert_eq!(
             s.jobs[0].memory.paused.as_ref().unwrap().reason,
@@ -495,24 +682,31 @@ mod tests {
         s.jobs[r].stats.footprint_bytes = 30 * G;
         probe(&s, 40 * G, Pressure::Normal);
         let pool = s.pool(&s.cfg.hosts[0]).unwrap();
-        // The reservation leaves the pool; the job's own 30 GiB is not use of the rest.
+        // Measured use holds the 30 GiB the job uses; the 10 GiB of its reservation it
+        // has not touched yet counts as growth.
         assert_eq!(
-            (pool.size_bytes, pool.reserved_bytes, pool.used_bytes),
-            (60 * G, 40 * G, Some(10 * G))
+            (pool.reserved_bytes, pool.used_bytes, pool.growth_bytes),
+            (40 * G, Some(40 * G), 10 * G)
         );
-        // A 50 GiB reservation would fit the whole pool, but not the 60 GiB left of it:
-        // 10 + 50 is over the high-water mark of 54.
-        let second = queue(&mut s, "reserved-2", 50 * G);
+        // 40 used + 10 to come + a 41 GiB reservation is over the high-water mark.
+        let second = queue(&mut s, "reserved-2", 41 * G);
         s.jobs[second].memory.requested_mode = Some(MemoryMode::Reserved);
         assert_eq!(start_next(&mut s), None);
+        s.jobs[second].max_memory_bytes = 40 * G;
+        assert!(s.host_views()[0]
+            .pool
+            .as_ref()
+            .unwrap()
+            .admits(40 * G)
+            .is_ok());
         s.jobs[second].state = JobState::Cancelled;
 
         queue(&mut s, "shared", G);
         start_next(&mut s);
-        // The rest of the host fills the smaller pool: only the shared job is paused.
+        // The host fills up: only the shared job is paused.
         for _ in 0..3 {
             probe(&s, 125 * G, Pressure::Normal);
-            s.pool_tick().unwrap();
+            tick(&mut s);
         }
         assert_eq!(paused(&s), ["shared"]);
         assert!(!s.jobs[r].memory.pool_kill);
@@ -528,23 +722,30 @@ mod tests {
         start_next(&mut s);
         start_next(&mut s);
         probe(&s, 95 * G, Pressure::Normal);
-        s.pool_tick().unwrap();
+        tick(&mut s);
         assert_eq!(paused(&s), ["b"]);
 
         // What a reload does when the host's mode changes.
         s.cfg.hosts[0].memory_mode = Some(MemoryMode::Reserved);
         s.cfg.hosts[0].memory_cap = Some("100GiB".into());
-        s.pool_tick().unwrap();
+        tick(&mut s);
         assert!(paused(&s).is_empty());
         assert_eq!(s.jobs[1].memory.mode, Some(MemoryMode::Shared));
         // The host is at 95 GiB, and reserved mode pauses nothing.
         probe(&s, 96 * G, Pressure::Normal);
-        s.pool_tick().unwrap();
+        tick(&mut s);
         assert!(paused(&s).is_empty());
         // A job started now reserves, next to the reservations of the running two.
         let c = queue(&mut s, "c", 2 * G);
         probe(&s, 10 * G, Pressure::Normal);
         assert_eq!(s.host_views()[0].free_memory, 98 * G);
+        // `queues` and placement count the same: the two shared runs have no cap, so
+        // each counts at what it is expected to reach, or already has.
+        assert_eq!(s.reserved_total(), 2 * G);
+        s.jobs[0].stats.footprint_bytes = 10 * G;
+        assert_eq!(s.reserved_total(), 11 * G);
+        assert_eq!(s.host_views()[0].free_memory, 89 * G);
+        s.jobs[0].stats.footprint_bytes = 0;
         start_next(&mut s);
         assert_eq!(s.jobs[c].memory.mode, Some(MemoryMode::Reserved));
     }
@@ -561,20 +762,20 @@ mod tests {
         start_next(&mut s);
         // Pausing comes first, and a pause frees nothing: use stays at 98 GiB.
         probe(&s, 98 * G, Pressure::Normal);
-        s.pool_tick().unwrap();
+        tick(&mut s);
         assert_eq!(paused(&s), ["victim"]);
         // One decision per probe: the pause gets until the next probe to show.
-        s.pool_tick().unwrap();
+        tick(&mut s);
         assert!(!s.jobs[victim].memory.pool_kill);
         probe(&s, 98 * G, Pressure::Normal);
-        s.pool_tick().unwrap();
+        tick(&mut s);
         assert!(s.jobs[victim].memory.pool_kill);
         assert!(!s.jobs[push].memory.pool_kill);
 
         // The supervisor reports the kill; the job reached 6 GiB.
         let mut outcome = Outcome::interrupted("stopped by the host's memory pool");
         outcome.stats.peak_sampled_footprint_bytes = 6 * G;
-        s.requeue_front(victim, &outcome).unwrap();
+        assert_eq!(s.requeue_or_fail(victim, &outcome).unwrap(), None);
         let j = &s.jobs[victim];
         assert_eq!(
             (j.state, j.attempt, j.history.len()),
@@ -587,7 +788,7 @@ mod tests {
         // Still critical: the push job is paused and never killed.
         for _ in 0..3 {
             probe(&s, 98 * G, Pressure::Normal);
-            s.pool_tick().unwrap();
+            tick(&mut s);
         }
         assert_eq!(paused(&s), ["push"]);
         assert!(!s.jobs[push].memory.pool_kill);
@@ -599,7 +800,7 @@ mod tests {
         s.jobs[urgent].sequence = 0;
         probe(&s, 10 * G, Pressure::Normal);
         assert_eq!(start_next(&mut s), None);
-        s.pool_tick().unwrap();
+        tick(&mut s);
         assert!(paused(&s).is_empty());
         assert_eq!(start_next(&mut s).as_deref(), Some("victim"));
         assert!(!s.jobs[victim].memory.front);
@@ -618,7 +819,7 @@ mod tests {
         start_next(&mut s);
         for _ in 0..3 {
             probe(&s, 98 * G, Pressure::Normal);
-            s.pool_tick().unwrap();
+            tick(&mut s);
         }
         assert_eq!(paused(&s), ["b"]);
         assert!(s.jobs.iter().all(|j| !j.memory.pool_kill));
@@ -637,5 +838,236 @@ mod tests {
         assert_eq!(s.pool_size(&s.cfg.hosts[0]), Some(100 * G));
         s.cfg.hosts[0].memory_cap = Some("30GiB".into());
         assert_eq!(s.pool_size(&s.cfg.hosts[0]), Some(30 * G));
+    }
+
+    #[test]
+    fn the_supervisor_is_sent_each_decision_and_a_job_is_paused_only_once_it_confirms() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = server(tmp.path());
+        probe(&s, 10 * G, Pressure::Normal);
+        queue(&mut s, "old", G);
+        queue(&mut s, "new", G);
+        start_next(&mut s);
+        start_next(&mut s);
+        let record = supervisor(&mut s, "new");
+        probe(&s, 95 * G, Pressure::Normal);
+        s.pool_tick().unwrap();
+        assert_eq!(sent(&record, "P"), "P");
+        // Asked, not confirmed: the job is not shown as paused, and nothing else is asked.
+        assert!(paused(&s).is_empty());
+        s.pause_confirmed(1, true).unwrap();
+        assert_eq!(paused(&s), ["new"]);
+        probe(&s, 50 * G, Pressure::Normal);
+        s.pool_tick().unwrap();
+        assert_eq!(sent(&record, "PR"), "PR");
+        probe(&s, 98 * G, Pressure::Normal);
+        tick(&mut s);
+        probe(&s, 98 * G, Pressure::Normal);
+        s.pool_tick().unwrap();
+        assert_eq!(sent(&record, "PRPK"), "PRPK");
+    }
+
+    #[test]
+    fn a_supervisor_that_never_confirms_a_pause_makes_its_job_unpausable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = server(tmp.path());
+        probe(&s, 10 * G, Pressure::Normal);
+        queue(&mut s, "old", G);
+        queue(&mut s, "deaf", G);
+        start_next(&mut s);
+        start_next(&mut s);
+        let record = supervisor(&mut s, "deaf");
+        for _ in 0..=PAUSE_ACK_PROBES {
+            probe(&s, 95 * G, Pressure::Normal);
+            s.pool_tick().unwrap();
+            assert!(!s.jobs[1].memory.unpausable && paused(&s).is_empty());
+        }
+        probe(&s, 96 * G, Pressure::Normal);
+        s.pool_tick().unwrap();
+        // The request is withdrawn, and the pool turns to the job it can pause.
+        assert!(s.jobs[1].memory.unpausable && s.jobs[1].memory.paused.is_none());
+        assert_eq!(sent(&record, "PR"), "PR");
+        assert!(s.jobs[0].memory.pause_request.is_some());
+        // A confirmation that comes after all is answered with a resume.
+        s.pause_confirmed(1, true).unwrap();
+        assert!(paused(&s).is_empty());
+        assert_eq!(sent(&record, "PRR"), "PRR");
+    }
+
+    #[test]
+    fn a_pause_ends_at_max_pause_and_a_job_paused_again_is_rerun_or_failed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = server(tmp.path());
+        s.cfg.hosts[0].max_pause = Some("1h".into());
+        probe(&s, 10 * G, Pressure::Normal);
+        queue(&mut s, "old", G);
+        let push = queue(&mut s, "push", G);
+        s.jobs[push].labels = vec!["push".into()];
+        start_next(&mut s);
+        start_next(&mut s);
+        // Something outside the pool keeps the host over the high-water mark.
+        probe(&s, 95 * G, Pressure::Normal);
+        tick(&mut s);
+        assert_eq!(paused(&s), ["push"]);
+        probe(&s, 95 * G, Pressure::Normal);
+        tick(&mut s);
+        assert_eq!(paused(&s), ["push"]);
+        s.jobs[push].memory.paused.as_mut().unwrap().at_ms -= 3_600_000;
+        probe(&s, 95 * G, Pressure::Normal);
+        tick(&mut s);
+        assert!(paused(&s).is_empty() && s.jobs[push].memory.released_at_ms.is_some());
+        // Use rises again within the hour. A push job cannot be rerun: it fails.
+        probe(&s, 96 * G, Pressure::Normal);
+        tick(&mut s);
+        let why = s.jobs[push].memory.pool_fail.clone().unwrap();
+        assert!(
+            why.starts_with("paused by the memory pool for 60 min and could not resume: used 96.0"),
+            "{why}"
+        );
+        assert!(paused(&s).is_empty() && !s.jobs[push].memory.pool_kill);
+    }
+
+    #[test]
+    fn the_third_pool_kill_fails_a_job_and_one_that_fits_no_pool_is_not_requeued() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = server(tmp.path());
+        probe(&s, 10 * G, Pressure::Normal);
+        let i = queue(&mut s, "leak", G);
+        s.jobs[i].memory.declared = false;
+        start_next(&mut s);
+        let mut outcome = Outcome::interrupted("stopped by the host's memory pool");
+        outcome.stats.peak_sampled_footprint_bytes = 20 * G;
+        for requeues in 1..=MAX_POOL_REQUEUES {
+            assert_eq!(s.requeue_or_fail(i, &outcome).unwrap(), None);
+            assert_eq!(s.jobs[i].memory.pool_requeues, requeues);
+            start_next(&mut s).unwrap();
+        }
+        let why = s.requeue_or_fail(i, &outcome).unwrap().unwrap();
+        assert!(
+            why.starts_with("killed by the memory pool 3 times, last at 20.0 GiB; resubmit"),
+            "{why}"
+        );
+        assert_eq!(s.jobs[i].state, JobState::Running);
+
+        // 91 GiB is over the 90 GiB high-water mark of the only pool.
+        let big = queue(&mut s, "big", G);
+        s.jobs[i].state = JobState::Succeeded;
+        start_next(&mut s).unwrap();
+        outcome.stats.peak_sampled_footprint_bytes = 91 * G;
+        let why = s.requeue_or_fail(big, &outcome).unwrap().unwrap();
+        assert!(
+            why.contains("more than the high-water mark of any pool"),
+            "{why}"
+        );
+        // With a reserving host to go to, it is requeued.
+        let mut other = crate::hosts::HostConfig::local("other", 2);
+        other.ssh = Some("other".into());
+        other.memory_cap = Some("200GiB".into());
+        other.memory_mode = Some(MemoryMode::Reserved);
+        s.cfg.hosts.push(other);
+        assert_eq!(s.requeue_or_fail(big, &outcome).unwrap(), None);
+    }
+
+    #[test]
+    fn no_second_kill_until_the_first_is_reaped_and_one_probe_has_passed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = server(tmp.path());
+        probe(&s, 10 * G, Pressure::Normal);
+        for id in ["a", "b", "c"] {
+            queue(&mut s, id, G);
+            start_next(&mut s);
+        }
+        let at_critical = |s: &mut Server| {
+            probe(s, 98 * G, Pressure::Normal);
+            tick(s);
+        };
+        at_critical(&mut s);
+        at_critical(&mut s);
+        assert!(s.jobs[2].memory.pool_kill);
+        // `c` is still dying and holds its memory: `b` is paused, not killed for it.
+        for _ in 0..3 {
+            at_critical(&mut s);
+        }
+        assert_eq!(paused(&s), ["b", "c"]);
+        assert!(!s.jobs[1].memory.pool_kill);
+        let outcome = Outcome::interrupted("stopped by the host's memory pool");
+        s.requeue_or_fail(2, &outcome).unwrap();
+        at_critical(&mut s);
+        assert!(!s.jobs[1].memory.pool_kill);
+        at_critical(&mut s);
+        assert!(s.jobs[1].memory.pool_kill);
+    }
+
+    #[test]
+    fn a_pool_with_stale_facts_is_unmeasured_and_decides_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = server(tmp.path());
+        probe(&s, 10 * G, Pressure::Normal);
+        queue(&mut s, "a", G);
+        queue(&mut s, "b", G);
+        start_next(&mut s);
+        probe(&s, 95 * G, Pressure::Normal);
+        s.facts.backdate("box", Duration::from_secs(60));
+        assert_eq!(s.pool(&s.cfg.hosts[0]).unwrap().used_bytes, None);
+        tick(&mut s);
+        assert!(paused(&s).is_empty());
+        probe(&s, 10 * G, Pressure::Normal);
+        s.facts.backdate("box", Duration::from_secs(60));
+        assert_eq!(start_next(&mut s), None);
+        probe(&s, 10 * G, Pressure::Normal);
+        assert_eq!(start_next(&mut s).as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn budgets_that_do_not_fit_a_u64_saturate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = server(tmp.path());
+        probe(&s, 10 * G, Pressure::Normal);
+        for id in ["a", "b"] {
+            let i = queue(&mut s, id, G);
+            start_next(&mut s);
+            s.jobs[i].memory.expected_bytes = Some(u64::MAX);
+            s.jobs[i].max_memory_bytes = u64::MAX;
+        }
+        assert_eq!(s.pool(&s.cfg.hosts[0]).unwrap().growth_bytes, u64::MAX);
+        s.cfg.hosts[0].memory_mode = Some(MemoryMode::Reserved);
+        assert_eq!(s.reserved_total(), u64::MAX);
+        assert_eq!(s.host_views()[0].free_memory, 0);
+    }
+
+    #[test]
+    fn only_a_job_with_a_retry_and_without_credentials_or_a_forbidding_label_is_rerun() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = server(tmp.path());
+        let i = queue(&mut s, "a", G);
+        assert!(s.jobs[i].restartable());
+        s.jobs[i].max_attempts = 1;
+        assert!(!s.jobs[i].restartable());
+        s.jobs[i].max_attempts = 2;
+        s.jobs[i].memory.carries_secrets = true;
+        assert!(!s.jobs[i].restartable());
+        s.jobs[i].memory.carries_secrets = false;
+        s.jobs[i].labels = vec!["no-restart".into()];
+        assert!(!s.jobs[i].restartable());
+        let policy = crate::env::EnvPolicy::new(&[], true);
+        let env =
+            |k: &str| BTreeMap::from([(k.to_string(), "sk-live-0123456789abcdef".to_string())]);
+        assert!(policy.carries_secrets(&env("API_KEY")));
+        assert!(!policy.carries_secrets(&BTreeMap::from([("LANG".to_string(), "C".to_string())])));
+    }
+
+    #[test]
+    fn history_is_recorded_only_from_samples_of_the_job_itself() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = server(tmp.path());
+        let i = queue(&mut s, "a", G);
+        s.jobs[i].host = Some("box".into());
+        assert!(s.sampled_the_job(i));
+        // On a remote host, the samples are the job's only when its result came back.
+        s.cfg.hosts[0].ssh = Some("box".into());
+        assert!(!s.sampled_the_job(i));
+        std::fs::create_dir_all(s.dir("a")).unwrap();
+        std::fs::write(s.dir("a").join(crate::remote::REMOTE_RESULT), "{}").unwrap();
+        assert!(s.sampled_the_job(i));
     }
 }

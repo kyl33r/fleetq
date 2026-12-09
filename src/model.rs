@@ -408,12 +408,28 @@ impl Job {
     pub fn shares_pool(&self) -> bool {
         self.memory.mode == Some(crate::memory::MemoryMode::Shared)
     }
-    /// The pool may kill this job and run it again.
+    /// The pool may kill this job and run it again: the submitter allowed a retry, the
+    /// job carries no credentials, and no label forbids it.
     pub fn restartable(&self) -> bool {
-        !self
-            .labels
-            .iter()
-            .any(|l| crate::memory::NO_RESTART_LABELS.contains(&l.as_str()))
+        self.max_attempts > 1
+            && !self.memory.carries_secrets
+            && !self
+                .labels
+                .iter()
+                .any(|l| crate::memory::NO_RESTART_LABELS.contains(&l.as_str()))
+    }
+    /// What the job holds against a reserving host's budget. A run that started in a
+    /// shared pool has no cap, so on a host that now reserves it counts at what it is
+    /// expected to reach, or already has.
+    pub fn reservation_bytes(&self) -> u64 {
+        if self.shares_pool() {
+            self.memory
+                .expected_bytes
+                .unwrap_or(self.max_memory_bytes)
+                .max(self.stats.footprint_bytes)
+        } else {
+            self.max_memory_bytes
+        }
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -445,6 +461,17 @@ pub struct RunSpec {
     /// pause and resume on to that host's supervisor and brings its samples back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub relay: bool,
+    /// The most pause time left out of the job's clocks; beyond it they run again.
+    /// None: a job no pool pauses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_budget_ms: Option<u64>,
+    /// How often a memory pool killed and requeued the job before this run. Each such
+    /// run has its own directory on a remote host.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub rerun: u32,
+}
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -458,6 +485,10 @@ pub enum RunnerEvent {
         stats: Stats,
         stdout_truncated: bool,
         stderr_truncated: bool,
+    },
+    /// The job's tree is stopped for a memory pool (true), or runs again (false).
+    Paused {
+        paused: bool,
     },
 }
 #[derive(Debug, Serialize, Deserialize)]

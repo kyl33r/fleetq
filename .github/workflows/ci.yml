@@ -72,6 +72,12 @@ jobs:
           python3 tests/hosts.py target/release/fleetq
           python3 tests/checks.py target/release/fleetq
           python3 tests/disk.py target/release/fleetq
+      - name: Memory pool integration tests
+        # Host memory and pressure are injected through FLEETQ_FACTS_OVERRIDE, which
+        # exists only in a build with the test-seams feature, never in a release build.
+        run: |
+          cargo +stable build --release --locked --features test-seams --target-dir target/seams
+          python3 tests/pool.py target/seams/release/fleetq
       - name: Linux-specific integration tests
         if: runner.os == 'Linux'
         run: |

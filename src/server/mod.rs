@@ -83,15 +83,12 @@ pub struct Server {
     pool_ticks: HashMap<String, pool::PoolTick>,
     prober_started: bool,
 }
-/// How often an unwatched host is probed.
-const PROBE_INTERVAL: Duration = Duration::from_secs(5);
 impl Server {
     /// Keep host facts fresh when placement or a shared pool reads them.
     fn start_prober(&mut self) {
         let wanted = self.cfg.probe_hosts || self.cfg.hosts.iter().any(|h| h.shared());
         if wanted && !self.prober_started {
-            self.facts
-                .spawn_prober(self.state.join("jobs"), PROBE_INTERVAL);
+            self.facts.spawn_prober(self.state.join("jobs"));
             self.prober_started = true;
         }
     }
@@ -1006,6 +1003,8 @@ mod maintenance_tests {
                 hook_env: Default::default(),
                 workspace: None,
                 relay: false,
+                pause_budget_ms: None,
+                rerun: 0,
             };
             native::atomic_json(&dir.join("spec.json"), &spec).unwrap();
             ids.push(id);

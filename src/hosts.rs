@@ -9,7 +9,7 @@ use std::{
     collections::{HashMap, HashSet},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// One `[[hosts]]` entry of the daemon configuration.
@@ -65,6 +65,10 @@ pub struct HostConfig {
     /// first. Default true; false only pauses.
     #[serde(default)]
     pub kill_requeue: Option<bool>,
+    /// Shared mode: the longest the pool holds one job stopped (`10m`). After it the job
+    /// runs again; paused again within that time, it is rerun or failed.
+    #[serde(default)]
+    pub max_pause: Option<String>,
     /// Start no job while the 1-minute load average is at or above this. Default: core count.
     #[serde(default)]
     pub max_load: Option<f64>,
@@ -117,6 +121,8 @@ fn default_bin() -> String {
 fn default_root() -> String {
     ".local/state/fleetq-remote".into()
 }
+/// The longest a shared pool holds one job stopped, unless the host sets `max_pause`.
+pub const DEFAULT_MAX_PAUSE_MS: u64 = 600_000;
 /// Concurrent jobs on a `reserved` host that sets no `runners`.
 pub const RESERVED_DEFAULT_RUNNERS: usize = 2;
 
@@ -139,6 +145,7 @@ impl HostConfig {
             high_water: None,
             critical: None,
             kill_requeue: None,
+            max_pause: None,
             max_load: None,
             max_load_high: None,
             setup_env_from: Default::default(),
@@ -171,6 +178,12 @@ impl HostConfig {
             self.high_water.unwrap_or(0.90),
             self.critical.unwrap_or(0.97),
         )
+    }
+    pub fn max_pause_ms(&self) -> u64 {
+        self.max_pause
+            .as_deref()
+            .and_then(|d| crate::config::duration(d).ok())
+            .unwrap_or(DEFAULT_MAX_PAUSE_MS)
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -213,6 +226,9 @@ impl HostConfig {
             self.name
         );
         self.disk_policy()?;
+        if let Some(d) = &self.max_pause {
+            crate::config::duration(d).with_context(|| format!("host {}: max_pause", self.name))?;
+        }
         for (field, value) in [
             ("memory_cap", &self.memory_cap),
             ("pool", &self.pool),
@@ -319,11 +335,14 @@ impl Facts {
     }
 }
 
-/// Names a JSON file whose fields replace the probed facts (`{"available_memory_bytes":
+/// Only in a build with the `test-seams` feature, never in a release build: names a JSON
+/// file whose fields replace the probed facts (`{"available_memory_bytes":
 /// 1073741824, "memory_pressure": "warn"}`), read at every probe. Tests use it to put a
 /// host under memory or disk pressure without allocating or filling anything.
+#[cfg(any(test, feature = "test-seams"))]
 pub const FACTS_OVERRIDE_ENV: &str = "FLEETQ_FACTS_OVERRIDE";
 
+#[cfg(any(test, feature = "test-seams"))]
 fn overridden(facts: Facts, file: Option<&std::path::Path>) -> Result<Facts> {
     let Some(path) = file else {
         return Ok(facts);
@@ -370,8 +389,14 @@ pub fn probe(dir: &std::path::Path) -> Result<Facts> {
         cgroup_room_bytes: cgroup_room(),
         memory_pressure: crate::watchdog::pressure_level(),
     };
-    let file = std::env::var_os(FACTS_OVERRIDE_ENV).map(std::path::PathBuf::from);
-    overridden(facts, file.as_deref())
+    #[cfg(feature = "test-seams")]
+    let facts = overridden(
+        facts,
+        std::env::var_os(FACTS_OVERRIDE_ENV)
+            .map(std::path::PathBuf::from)
+            .as_deref(),
+    )?;
+    Ok(facts)
 }
 
 #[cfg(target_os = "linux")]
@@ -432,10 +457,9 @@ fn cgroup_room() -> Option<u64> {
     None
 }
 
-/// Latest facts (or probe error) per host name, with the number of the probe that
-/// produced them.
-type FactMap = HashMap<String, (u64, Result<Facts, String>)>;
-/// Host facts kept fresh by a background thread, so dispatch never waits on ssh.
+/// The latest probe of a host: its number, when it finished, and its facts or error.
+type FactMap = HashMap<String, (u64, Instant, Result<Facts, String>)>;
+/// Host facts kept fresh by background threads, so dispatch never waits on ssh.
 #[derive(Clone, Default)]
 pub struct FactCache {
     facts: Arc<Mutex<FactMap>>,
@@ -443,21 +467,47 @@ pub struct FactCache {
     /// Hosts probed at the fast cadence: shared pools with work on or waiting for them.
     watched: Arc<Mutex<HashSet<String>>>,
 }
-/// The probe interval of a watched host.
+/// How often a host is probed, and a watched host.
+pub const PROBE: Duration = Duration::from_secs(5);
 const WATCHED_PROBE: Duration = Duration::from_secs(2);
+/// A probe of a remote host that takes longer than this is abandoned.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 impl FactCache {
     pub fn get(&self, host: &str) -> Option<Result<Facts, String>> {
-        self.facts.lock().ok()?.get(host).map(|(_, f)| f.clone())
+        self.facts.lock().ok()?.get(host).map(|(_, _, f)| f.clone())
+    }
+    fn interval(&self, host: &str) -> Duration {
+        let watched = self.watched.lock().is_ok_and(|w| w.contains(host));
+        if watched {
+            WATCHED_PROBE
+        } else {
+            PROBE
+        }
+    }
+    /// The facts, unless the probe is older than three probe intervals: a host whose
+    /// probe hangs or fails to finish must not be judged by what it was.
+    pub fn fresh(&self, host: &str) -> Option<Result<Facts, String>> {
+        let limit = self.interval(host) * 3;
+        let facts = self.facts.lock().ok()?;
+        let (_, at, f) = facts.get(host)?;
+        (at.elapsed() <= limit).then(|| f.clone())
     }
     /// Which probe of `host` the current facts are from; it changes with every probe.
     pub fn probe_number(&self, host: &str) -> Option<u64> {
-        self.facts.lock().ok()?.get(host).map(|(n, _)| *n)
+        self.facts.lock().ok()?.get(host).map(|(n, _, _)| *n)
     }
     pub fn set(&self, host: &str, facts: Result<Facts, String>) {
         if let Ok(mut m) = self.facts.lock() {
-            let n = m.get(host).map_or(0, |(n, _)| n + 1);
-            m.insert(host.into(), (n, facts));
+            let n = m.get(host).map_or(0, |(n, _, _)| n + 1);
+            m.insert(host.into(), (n, Instant::now(), facts));
         }
+    }
+    /// Make the current facts of `host` look `age` old.
+    #[cfg(test)]
+    pub fn backdate(&self, host: &str, age: Duration) {
+        let mut facts = self.facts.lock().unwrap();
+        let entry = facts.get_mut(host).unwrap();
+        entry.1 = Instant::now().checked_sub(age).unwrap();
     }
     pub fn set_watched(&self, hosts: HashSet<String>) {
         if let Ok(mut w) = self.watched.lock() {
@@ -470,33 +520,47 @@ impl FactCache {
             *h = hosts;
         }
     }
-    /// Probe every host every `every`, and a watched host every 2 s: the local one
+    /// Probe every host every 5 s, and a watched host every 2 s: the local one
     /// in-process, remotes over ssh.
-    pub fn spawn_prober(&self, local_dir: std::path::PathBuf, every: Duration) {
+    pub fn spawn_prober(&self, local_dir: std::path::PathBuf) {
+        self.spawn_prober_with(move |h| {
+            if h.is_local() {
+                probe(&local_dir).map_err(|e| format!("{e:#}"))
+            } else {
+                remote_probe(h)
+            }
+        });
+    }
+    /// Each probe runs on its own thread, so a host that answers slowly delays no
+    /// other host's facts. A host is not probed again while its probe is still out.
+    pub fn spawn_prober_with(
+        &self,
+        probe: impl Fn(&HostConfig) -> Result<Facts, String> + Send + Sync + 'static,
+    ) {
         let cache = self.clone();
+        let probe = Arc::new(probe);
         std::thread::spawn(move || {
-            let mut probed: HashMap<String, std::time::Instant> = HashMap::new();
+            let mut probed: HashMap<String, Instant> = HashMap::new();
+            let out: Arc<Mutex<HashSet<String>>> = Default::default();
             loop {
                 let hosts = cache.hosts.lock().map(|h| h.clone()).unwrap_or_default();
-                let watched = cache.watched.lock().map(|w| w.clone()).unwrap_or_default();
-                for h in &hosts {
-                    let interval = if watched.contains(&h.name) {
-                        WATCHED_PROBE.min(every)
-                    } else {
-                        every
-                    };
-                    if probed.get(&h.name).is_some_and(|t| t.elapsed() < interval) {
+                for h in hosts {
+                    let due = probed
+                        .get(&h.name)
+                        .is_none_or(|t| t.elapsed() >= cache.interval(&h.name));
+                    if !due || !out.lock().is_ok_and(|mut o| o.insert(h.name.clone())) {
                         continue;
                     }
-                    let facts = if h.is_local() {
-                        probe(&local_dir).map_err(|e| format!("{e:#}"))
-                    } else {
-                        remote_probe(h)
-                    };
-                    probed.insert(h.name.clone(), std::time::Instant::now());
-                    cache.set(&h.name, facts);
+                    probed.insert(h.name.clone(), Instant::now());
+                    let (cache, probe, out) = (cache.clone(), probe.clone(), out.clone());
+                    std::thread::spawn(move || {
+                        cache.set(&h.name, probe(&h));
+                        if let Ok(mut o) = out.lock() {
+                            o.remove(&h.name);
+                        }
+                    });
                 }
-                std::thread::sleep(Duration::from_millis(200).min(every));
+                std::thread::sleep(Duration::from_millis(200));
             }
         });
     }
@@ -595,16 +659,35 @@ fn remote_probe(h: &HostConfig) -> Result<Facts, String> {
         "{} __probe {}",
         shell_word(&h.bin),
         shell_word(&h.root)
-    ))
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-    let out = cmd.output().map_err(|e| format!("ssh: {e}"))?;
+    ));
+    let out = output_within(cmd, PROBE_TIMEOUT)?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!("probe failed ({}): {}", out.status, err.trim()));
     }
     serde_json::from_slice(&out.stdout).map_err(|e| format!("probe output: {e}"))
+}
+
+/// The command's output, or an error once it has run for `limit`: ssh's ConnectTimeout
+/// bounds the connection only, and a host can hang after it.
+fn output_within(mut cmd: Command, limit: Duration) -> Result<std::process::Output, String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("ssh: {e}"))?;
+    let started = Instant::now();
+    // A probe prints a few hundred bytes, far below a pipe's capacity.
+    while child.try_wait().map_err(|e| format!("ssh: {e}"))?.is_none() {
+        if started.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("no answer in {}s", limit.as_secs()));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    child.wait_with_output().map_err(|e| format!("ssh: {e}"))
 }
 
 /// Quote one word for a POSIX shell (the remote login shell runs ssh's command).
@@ -671,6 +754,12 @@ mod tests {
         assert!(h.validate().is_ok());
         h.pool = Some("lots".into());
         assert!(h.validate().unwrap_err().to_string().contains("pool"));
+        h.pool = None;
+        assert_eq!(h.max_pause_ms(), 600_000);
+        h.max_pause = Some("90s".into());
+        assert_eq!(h.max_pause_ms(), 90_000);
+        h.max_pause = Some("soon".into());
+        assert!(h.validate().unwrap_err().to_string().contains("max_pause"));
         let raw: crate::config::FileConfig = toml::from_str(
             "[[hosts]]\nname = \"r\"\n[[hosts]]\nname = \"s\"\nssh = \"s\"\nmemory_mode = \"shared\"\n",
         )
@@ -694,6 +783,48 @@ mod tests {
             3
         );
         assert_eq!(resolve("").hosts[0].runner_limit(), 8);
+    }
+
+    #[test]
+    fn facts_older_than_three_intervals_are_not_fresh() {
+        let cache = FactCache::default();
+        cache.set("box", Ok(Facts::default()));
+        assert!(cache.fresh("box").is_some());
+        cache.backdate("box", PROBE * 3 + Duration::from_secs(1));
+        assert!(cache.fresh("box").is_none() && cache.get("box").is_some());
+        // A watched host is probed every 2 s, so its facts age faster.
+        cache.set("box", Ok(Facts::default()));
+        cache.backdate("box", Duration::from_secs(7));
+        assert!(cache.fresh("box").is_some());
+        cache.set_watched(HashSet::from(["box".to_string()]));
+        assert!(cache.fresh("box").is_none());
+    }
+
+    #[test]
+    fn a_probe_that_hangs_is_abandoned_and_delays_no_other_host() {
+        let mut hang = Command::new("/bin/sleep");
+        hang.arg("30");
+        let started = Instant::now();
+        let error = output_within(hang, Duration::from_millis(200)).unwrap_err();
+        assert!(error.contains("no answer"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let cache = FactCache::default();
+        cache.set_hosts(vec![
+            HostConfig::local("slow", 1),
+            HostConfig::local("fast", 1),
+        ]);
+        cache.spawn_prober_with(|h| {
+            if h.name == "slow" {
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            Ok(Facts::default())
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cache.get("fast").is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(cache.get("fast").is_some() && cache.get("slow").is_none());
     }
 
     #[test]

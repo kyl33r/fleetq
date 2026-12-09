@@ -85,6 +85,8 @@ impl Executor for Ssh {
                 ..u.clone()
             }),
             relay: true,
+            pause_budget_ms: job.pause_budget_ms,
+            rerun: job.rerun,
         })
     }
     /// The outcome the host reported, when the helper fetched one.

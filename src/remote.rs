@@ -39,30 +39,50 @@ pub const REMOTE_STATS: &str = "remote-stats.json";
 /// Present in the local job directory while the memory pool wants the job paused.
 pub const PAUSE_REQUEST: &str = "pause-requested";
 
+/// Whether the host's supervisor holds the job stopped, as it last confirmed. Kept in
+/// the local job directory by the helper; absent until the first confirmation.
+pub const REMOTE_PAUSED: &str = "remote-paused.json";
+
+pub fn read_paused(local_dir: &Path) -> Option<bool> {
+    serde_json::from_slice(&std::fs::read(local_dir.join(REMOTE_PAUSED)).ok()?).ok()
+}
+
+/// A run's directory on its host, under the host's `root`. A run that follows a kill by
+/// the memory pool gets a directory of its own: the killed run's may still be there,
+/// with logs that never came back and a supervisor that is still cleaning up.
+pub fn remote_dir(root: &str, id: &str, rerun: u32) -> String {
+    match rerun {
+        0 => format!("{root}/jobs/{id}"),
+        n => format!("{root}/jobs/{id}.rerun-{n}"),
+    }
+}
+
 /// The latest sample the host's supervisor reported for the job in `local_dir`.
 pub fn read_stats(local_dir: &Path) -> Option<crate::model::Stats> {
     serde_json::from_slice(&std::fs::read(local_dir.join(REMOTE_STATS)).ok()?).ok()
 }
 
-/// Keep the host supervisor's samples where the local supervisor reads them. Draining
-/// the events also keeps the remote supervisor from blocking on a full pipe.
-fn relay_samples(events: impl Read, local_dir: &Path) {
-    let (stats, temp) = (
-        local_dir.join(REMOTE_STATS),
-        local_dir.join(format!("{REMOTE_STATS}.tmp")),
-    );
+/// Keep the host supervisor's samples and pause confirmations where the local
+/// supervisor reads them. Draining the events also keeps the remote supervisor from
+/// blocking on a full pipe.
+fn relay_events(events: impl Read, local_dir: &Path) {
+    // Replaced often and never needed after a crash: no fsync.
+    let keep = |name: &str, value: Vec<u8>| {
+        let temp = local_dir.join(format!("{name}.tmp"));
+        if std::fs::write(&temp, value).is_ok() {
+            let _ = std::fs::rename(&temp, local_dir.join(name));
+        }
+    };
     for line in std::io::BufRead::split(std::io::BufReader::new(events), b'\n') {
         let Ok(line) = line else { return };
-        if let Ok(crate::model::RunnerEvent::Sample { stats: sample, .. }) =
-            serde_json::from_slice(&line)
-        {
-            // Replaced twice a second and never needed after a crash: no fsync.
-            let written = serde_json::to_vec(&sample)
-                .ok()
-                .and_then(|bytes| std::fs::write(&temp, bytes).ok());
-            if written.is_some() {
-                let _ = std::fs::rename(&temp, &stats);
+        match serde_json::from_slice(&line) {
+            Ok(crate::model::RunnerEvent::Sample { stats, .. }) => {
+                keep(REMOTE_STATS, serde_json::to_vec(&stats).unwrap_or_default())
             }
+            Ok(crate::model::RunnerEvent::Paused { paused }) => {
+                keep(REMOTE_PAUSED, paused.to_string().into_bytes())
+            }
+            _ => {}
         }
     }
 }
@@ -149,13 +169,12 @@ pub fn run(host_json: &str, local_dir: &Path) -> Result<i32> {
 }
 
 fn run_job(host: &HostConfig, mut spec: RunSpec, local_dir: &Path) -> Result<i32> {
-    let rdir = format!("{}/jobs/{}", host.root, spec.id);
-    // One round trip: create the job directory and learn the remote's own basics. A run
-    // the memory pool killed left its directory behind; this run starts from a fresh one.
+    let rdir = remote_dir(&host.root, &spec.id, spec.rerun);
+    // One round trip: create the job directory and learn the remote's own basics.
     let probe = String::from_utf8(ssh_output(
         host,
         &format!(
-            "umask 077 && rm -rf {d} && mkdir -p {d}/work && cd {d} && pwd && printf '%s\\n' \"$HOME\" \"$PATH\" \"${{USER:-}}\" \"${{SHELL:-/bin/sh}}\"",
+            "umask 077 && mkdir -p {d}/work && cd {d} && pwd && printf '%s\\n' \"$HOME\" \"$PATH\" \"${{USER:-}}\" \"${{SHELL:-/bin/sh}}\"",
             d = shell_word(&rdir)
         ),
         None,
@@ -447,7 +466,7 @@ fn supervise(host: &HostConfig, rdir: &str, local_dir: &Path) -> Result<()> {
     let events = child.stdout.take().context("event pipe")?;
     control.write_all(b"G")?;
     let stats_dir = local_dir.to_path_buf();
-    std::thread::spawn(move || relay_samples(events, &stats_dir));
+    std::thread::spawn(move || relay_events(events, &stats_dir));
     let pause_request = local_dir.join(PAUSE_REQUEST);
     let mut paused = false;
     let mut cancelled_at: Option<Instant> = None;
@@ -627,7 +646,20 @@ mod tests {
             sample(100),
             sample(700)
         );
-        relay_samples(events.as_bytes(), dir.path());
+        assert_eq!(read_paused(dir.path()), None);
+        relay_events(events.as_bytes(), dir.path());
         assert_eq!(read_stats(dir.path()).unwrap().footprint_bytes, 700);
+        assert_eq!(read_paused(dir.path()), None);
+        relay_events(
+            "{\"event\":\"paused\",\"paused\":true}\n".as_bytes(),
+            dir.path(),
+        );
+        assert_eq!(read_paused(dir.path()), Some(true));
+    }
+
+    #[test]
+    fn only_a_run_after_a_pool_kill_gets_a_directory_of_its_own() {
+        assert_eq!(remote_dir("root", "id", 0), "root/jobs/id");
+        assert_eq!(remote_dir("root", "id", 2), "root/jobs/id.rerun-2");
     }
 }
