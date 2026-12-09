@@ -462,17 +462,23 @@ fleetq adopt om-offload/lanes --repo om --host mini
 
 `adopt` registers each git checkout directly under the directory (relative to the host's
 home, or absolute) that the registry lacks, as kind `adopted` with owner `unknown`. Its
-last use is the newest change time of the directory, `.git/HEAD` and `.git/index`. From
-then on `clean` and GC treat it like any lane, with the repo's `stash` paths and setup
-steps for its archive.
+last use is the newest change time of the directory, `.git/HEAD`, `.git/index` and the
+files in the lane. From then on `clean` and GC treat it like a lane, with the repo's
+`stash` paths and setup steps for its archive, except that GC waits `adopted_min_age`
+(default `14d`) instead of `min_age`.
+
+- The directory must be the `lanes.root` of the `--repo` repo. `adopt` refuses any other
+  directory, and any directory that is or holds the home directory or the fleetq root:
+  those hold checkouts people work in. `--force` overrides both.
 
 - Nothing is deleted, moved or changed in the lanes.
 - A lane the registry already has keeps its record and owner, so adopting again changes
   nothing.
 - A lane something is using (a job, or a process working inside it) is registered
   pinned, and the output says why. `fleetq unpin` releases it later.
-- Only the directory's own entries are looked at. A symlink is not followed, and a
-  directory without `.git` is skipped.
+- Only the directory's own entries are listed. A symlink is not followed, a directory
+  without `.git` is skipped, and of two directories whose names make the same workspace
+  name only the first is adopted.
 
 ## Safety
 

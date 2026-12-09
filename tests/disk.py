@@ -250,16 +250,21 @@ def test_adopt(f, repo, remote_home):
     subprocess.run(["git", "clone", "-q", str(repo), str(legacy / "old-1")], check=True)
     (legacy / "old-1" / "wip.txt").write_text("work in progress\n")
     (legacy / "notes").mkdir()
-    would = json.loads(cli(f, "adopt", "legacy", "--repo", "demo", "--host", "far", "--dry-run").stdout)["done"][0]
+    # Only a repo's own lane root is adopted without --force.
+    refused = cli(f, "adopt", "legacy", "--repo", "demo", "--host", "far", code=2, json_out=False).stderr
+    assert "legacy is not the lanes.root of repo demo (lanes/demo); --force adopts it anyway" in refused, refused
+    lane_root = json.loads(cli(f, "adopt", "lanes/demo", "--repo", "demo", "--host", "far").stdout)["done"][0]
+    assert lane_root["adopted"] == [] and [k["name"] for k in lane_root["kept"]] == ["demo/l1"], lane_root
+    would = json.loads(cli(f, "adopt", "legacy", "--repo", "demo", "--host", "far", "--force", "--dry-run").stdout)["done"][0]
     assert [a["name"] for a in would["adopted"]] == ["demo/old-1"] and would["dry_run"] is True, would
     assert "demo/old-1" not in {w["name"] for w in workspaces(f, "--host", "far")}
-    adopted = json.loads(cli(f, "adopt", "legacy", "--repo", "demo", "--host", "far").stdout)["done"][0]
+    adopted = json.loads(cli(f, "adopt", "legacy", "--repo", "demo", "--host", "far", "--force").stdout)["done"][0]
     assert [a["name"] for a in adopted["adopted"]] == ["demo/old-1"], adopted
     assert [s["reason"] for s in adopted["skipped"]] == ["not a git checkout"], adopted
     row = one(workspaces(f), "far", "demo/old-1")
     assert row["kind"] == "adopted" and row["owner"] == "unknown" and row["state"] == "live", row
     assert one(workspaces(f), "far", "demo/l1")["owner"] == "pane=alpha", "a lane fleetq tracks keeps its record"
-    again = json.loads(cli(f, "adopt", "legacy", "--repo", "demo", "--host", "far").stdout)["done"][0]
+    again = json.loads(cli(f, "adopt", "legacy", "--repo", "demo", "--host", "far", "--force").stdout)["done"][0]
     assert again["adopted"] == [] and again["kept"][0]["name"] == "demo/old-1", again
     assert "no repo named nope" in cli(f, "adopt", "legacy", "--repo", "nope", code=2, json_out=False).stderr
     print("PASS: adopt registers a legacy lane once, as adopted and unowned, and keeps what fleetq already tracks", flush=True)

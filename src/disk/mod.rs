@@ -797,6 +797,10 @@ pub enum Op {
         results: Vec<String>,
         #[serde(default)]
         dry_run: bool,
+        /// Adopt a directory that is not a repo's lane root, or that holds the home
+        /// directory or the fleetq root.
+        #[serde(default)]
+        force: bool,
     },
 }
 impl Op {
@@ -947,17 +951,21 @@ pub fn run(root: &Path, call: &Call) -> Result<Value> {
             setup,
             results,
             dry_run,
+            force,
         } => {
             let home = std::env::var_os("HOME").context("no HOME to find the directory under")?;
             gc::adopt(
                 &store,
                 &call.held,
-                Path::new(&home),
-                dir,
-                repo,
-                setup,
-                results,
-                *dry_run,
+                &gc::Adoption {
+                    home: Path::new(&home),
+                    dir,
+                    repo,
+                    setup,
+                    results,
+                    dry_run: *dry_run,
+                    force: *force,
+                },
             )
         }
     }

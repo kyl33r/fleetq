@@ -554,20 +554,31 @@ fn modified(path: &Path) -> Option<u64> {
     Some(at.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64)
 }
 
-/// Register the lane directories directly under `dir` that the registry lacks. Only the
-/// entries of `dir` and each one's `.git/HEAD` and `.git/index` are looked at; a symlink
-/// is never followed. A lane something is using is registered pinned.
-#[allow(clippy::too_many_arguments)]
-pub fn adopt(
-    store: &Store,
-    held: &[String],
-    home: &Path,
-    dir: &str,
-    repo: &str,
-    setup: &[String],
-    results: &[String],
-    dry_run: bool,
-) -> Result<Value> {
+/// One `fleetq adopt`: the directory to look under and what its lanes get.
+pub struct Adoption<'a> {
+    /// The host user's home, which a relative `dir` is under.
+    pub home: &'a Path,
+    pub dir: &'a str,
+    pub repo: &'a str,
+    pub setup: &'a [String],
+    pub results: &'a [String],
+    pub dry_run: bool,
+    pub force: bool,
+}
+
+/// Register the lane directories directly under the directory that the registry lacks.
+/// Only its own entries are listed, and a symlink is never followed; inside a lane only
+/// file times are read. A lane something is using is registered pinned.
+pub fn adopt(store: &Store, held: &[String], adoption: &Adoption) -> Result<Value> {
+    let Adoption {
+        home,
+        dir,
+        repo,
+        setup,
+        results,
+        dry_run,
+        force,
+    } = *adoption;
     let asked = match dir.strip_prefix("~/") {
         Some(rest) => home.join(rest),
         None => home.join(dir),
@@ -577,6 +588,19 @@ pub fn adopt(
     };
     if !base.is_dir() {
         return Ok(json!({"not_found": dir}));
+    }
+    // A directory that holds the home directory or fleetq's own root holds far more than
+    // lanes: people's checkouts would be registered for GC to archive.
+    for (what, inside) in [
+        ("the home directory", home),
+        ("the fleetq root", store.root()),
+    ] {
+        let inside = std::fs::canonicalize(inside).unwrap_or_else(|_| inside.to_path_buf());
+        ensure!(
+            force || !inside.starts_with(&base),
+            "{} is or holds {what}, so it is not a lane root; --force adopts it anyway",
+            base.display()
+        );
     }
     let registry = store.load()?;
     let known: Vec<PathBuf> = registry
@@ -613,18 +637,21 @@ pub fn adopt(
             kept.push(json!({"name": name, "path": path, "reason": "already registered"}));
             continue;
         }
-        let last_used_ms = [
-            path.clone(),
-            path.join(".git/HEAD"),
-            path.join(".git/index"),
-        ]
-        .iter()
-        .filter_map(|p| modified(p))
-        .max()
-        .unwrap_or_else(wall_ms);
+        // Two directory names can make one workspace name (`a b` and `a_b`).
+        if let Some(first) = new.iter().find(|w: &&Workspace| w.name == name) {
+            skipped.push(json!({"path": path, "reason":
+                format!("its name {name} is already taken by {}", first.path)}));
+            continue;
+        }
+        // The newest of the directory, HEAD, the index and the files in the lane: an
+        // edit in a subdirectory changes none of the first three.
+        let last_used_ms = match newest_change(&path) {
+            0 => wall_ms(),
+            newest => newest,
+        };
         let busy = if held.contains(&name) {
             Some(InUse::Daemon.to_string())
-        } else if store.hold_exclusive(&name)?.is_none() {
+        } else if store.cleaning(&name)? {
             Some(InUse::Held.to_string())
         } else {
             cwds.iter()
@@ -1516,9 +1543,11 @@ this file when it is.
     fn legacy(f: &Fixture) -> PathBuf {
         let root = f.top.join("home/legacy");
         for lane in ["a", "b"] {
-            std::fs::create_dir_all(root.join(lane).join(".git")).unwrap();
-            std::fs::write(root.join(lane).join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-            std::fs::write(root.join(lane).join(".git/index"), "").unwrap();
+            std::fs::create_dir_all(root.join(lane)).unwrap();
+            sh(
+                &root.join(lane),
+                "git init -q -b main . && echo x > tracked && git add -A && git commit -qm base",
+            );
         }
         std::fs::create_dir_all(root.join("c")).unwrap();
         std::fs::create_dir_all(f.top.join("outside/secret/.git")).unwrap();
@@ -1531,18 +1560,29 @@ this file when it is.
             .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms))
             .unwrap();
     }
-    fn adopt_in(f: &Fixture, held: &[String], dry_run: bool) -> Value {
+    fn adopt_dir(
+        f: &Fixture,
+        dir: &str,
+        held: &[String],
+        dry_run: bool,
+        force: bool,
+    ) -> Result<Value> {
         adopt(
             &f.store,
             held,
-            &f.top.join("home"),
-            "legacy",
-            "om",
-            &["bun install".to_string()],
-            &[".eval-artifacts".to_string()],
-            dry_run,
+            &Adoption {
+                home: &f.top.join("home"),
+                dir,
+                repo: "om",
+                setup: &["bun install".to_string()],
+                results: &[".eval-artifacts".to_string()],
+                dry_run,
+                force,
+            },
         )
-        .unwrap()
+    }
+    fn adopt_in(f: &Fixture, held: &[String], dry_run: bool) -> Value {
+        adopt_dir(f, "legacy", held, dry_run, false).unwrap()
     }
 
     #[test]
@@ -1550,9 +1590,13 @@ this file when it is.
         let f = Fixture::new();
         let root = legacy(&f);
         let day_ago = wall_ms() / 1000 * 1000 - DAY;
-        set_modified(&root.join("a"), day_ago - 9 * DAY);
+        // An edit deep in the lane is newer than the directory, HEAD and the index.
+        std::fs::create_dir_all(root.join("a/src/deep")).unwrap();
+        std::fs::write(root.join("a/src/deep/wip.rs"), "").unwrap();
+        backdate(&root.join("a"), day_ago - 9 * DAY);
         set_modified(&root.join("a/.git/HEAD"), day_ago - 5 * DAY);
-        set_modified(&root.join("a/.git/index"), day_ago);
+        set_modified(&root.join("a/.git/index"), day_ago - 2 * DAY);
+        set_modified(&root.join("a/src/deep/wip.rs"), day_ago);
         // fleetq already tracks `b`, under its own name and owner.
         let tracked = Workspace {
             name: "om/night".into(),
@@ -1607,7 +1651,7 @@ this file when it is.
         );
         assert_eq!(
             a.last_used_ms, day_ago,
-            "the newest of the dir, HEAD and index"
+            "the newest of the dir, HEAD, the index and the lane's files"
         );
         assert_eq!(a.results, [".eval-artifacts"]);
         assert_eq!(registry.workspaces["om/night"], tracked);
@@ -1627,11 +1671,13 @@ this file when it is.
     fn adopt_pins_a_lane_that_is_in_use_and_gc_then_leaves_it() {
         let f = Fixture::new();
         let root = legacy(&f);
-        for lane in ["a", "b"] {
-            set_modified(&root.join(lane).join(".git/index"), wall_ms() - 10 * DAY);
-            set_modified(&root.join(lane).join(".git/HEAD"), wall_ms() - 10 * DAY);
-            set_modified(&root.join(lane), wall_ms() - 10 * DAY);
-        }
+        // A third lane nothing uses: GC is able to archive these lanes, and does this one.
+        std::fs::create_dir_all(root.join("idle")).unwrap();
+        sh(
+            &root.join("idle"),
+            "git init -q -b main . && echo x > tracked && git add -A && git commit -qm base",
+        );
+        backdate(&root, wall_ms() - 20 * DAY);
         let mut sleeper = std::process::Command::new("sleep")
             .arg("30")
             .current_dir(root.join("a"))
@@ -1641,7 +1687,11 @@ this file when it is.
         let done = adopt_in(&f, &["om/b".to_string()], false);
         sleeper.kill().unwrap();
         sleeper.wait().unwrap();
-        assert_eq!(names(&done["adopted"]), ["om/a", "om/b"], "{done}");
+        assert_eq!(
+            names(&done["adopted"]),
+            ["om/a", "om/b", "om/idle"],
+            "{done}"
+        );
         assert!(done["adopted"][0]["pinned_because"]
             .as_str()
             .unwrap()
@@ -1650,11 +1700,49 @@ this file when it is.
             done["adopted"][1]["pinned_because"],
             "in use: a job the daemon keeps uses it"
         );
-        let registry = f.store.load().unwrap();
-        assert!(registry.workspaces["om/a"].pinned && registry.workspaces["om/b"].pinned);
+        assert_eq!(done["adopted"][2]["pinned"], false);
         f.free.store(0, Ordering::SeqCst);
         let run = f.gc(&policy(), &[], false);
-        assert_eq!(run["evicted"], json!([]));
-        assert!(root.join("a").exists() && root.join("b").exists());
+        assert_eq!(names(&run["evicted"]), ["om/idle"], "{run}");
+        assert_eq!(reason(&run, "om/a"), "pinned");
+        assert_eq!(reason(&run, "om/b"), "pinned");
+        assert!(root.join("a").exists() && root.join("b").exists() && !root.join("idle").exists());
+    }
+
+    #[test]
+    fn adopt_refuses_a_directory_that_holds_the_home_or_the_fleetq_root() {
+        let f = Fixture::new();
+        legacy(&f);
+        // The home itself, the fleetq root, and their common parent.
+        for dir in [".", "../root", ".."] {
+            let refused = adopt_dir(&f, dir, &[], false, false)
+                .unwrap_err()
+                .to_string();
+            assert!(refused.contains("is not a lane root"), "{dir}: {refused}");
+        }
+        assert!(f.store.load().unwrap().workspaces.is_empty());
+        let forced = adopt_dir(&f, ".", &[], true, true).unwrap();
+        assert_eq!(forced["dry_run"], true);
+    }
+
+    #[test]
+    fn two_directories_that_make_one_name_are_not_both_adopted() {
+        let f = Fixture::new();
+        let root = f.top.join("home/legacy");
+        for lane in ["a b", "a_b"] {
+            std::fs::create_dir_all(root.join(lane).join(".git")).unwrap();
+        }
+        let done = adopt_in(&f, &[], false);
+        assert_eq!(names(&done["adopted"]), ["om/a_b"], "{done}");
+        assert!(
+            done["skipped"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("already taken"),
+            "{done}"
+        );
+        assert!(f.store.load().unwrap().workspaces["om/a_b"]
+            .path
+            .ends_with("a b"));
     }
 }

@@ -9,6 +9,46 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     real(a) == real(b)
 }
 
+/// The repo `dir` may be adopted for. Without `force` only the repo's own `lanes.root` is
+/// adopted: any other directory may hold checkouts people work in.
+fn adoptable<'a>(
+    repos: &'a [crate::checks::RepoConfig],
+    repo: &str,
+    dir: &str,
+    force: bool,
+) -> Result<&'a crate::checks::RepoConfig> {
+    let known = repos
+        .iter()
+        .find(|r| r.name == repo)
+        .with_context(|| format!("no repo named {repo} in the configuration"))?;
+    let lane_root = |r: &crate::checks::RepoConfig| {
+        r.lanes.as_ref().map(|l| {
+            l.root
+                .trim_start_matches("~/")
+                .trim_end_matches('/')
+                .to_string()
+        })
+    };
+    let asked = dir.trim_start_matches("~/").trim_end_matches('/');
+    if force || lane_root(known).as_deref() == Some(asked) {
+        return Ok(known);
+    }
+    match repos
+        .iter()
+        .find(|r| lane_root(r).as_deref() == Some(asked))
+    {
+        Some(other) => anyhow::bail!(
+            "{dir} is the lanes.root of repo {}, not {repo}: adopt it with --repo {}",
+            other.name,
+            other.name
+        ),
+        None => anyhow::bail!(
+            "{dir} is not the lanes.root of repo {repo} ({}); --force adopts it anyway",
+            lane_root(known).unwrap_or_else(|| "it has none".into())
+        ),
+    }
+}
+
 /// The answer to the daemon's periodic GC while `disk_gc = false`.
 pub const GC_OFF: &str = "disk_gc is off: GC runs only when asked (fleetq gc)";
 
@@ -69,19 +109,16 @@ impl Server {
             "{GC_OFF}"
         );
         if let Op::Adopt {
+            dir,
             repo,
             setup,
             results,
+            force,
             ..
         } = &mut op
         {
             // What an archive of an adopted lane keeps, and the setup a restore reruns.
-            let known = self
-                .cfg
-                .repos
-                .iter()
-                .find(|r| r.name == *repo)
-                .with_context(|| format!("no repo named {repo} in the configuration"))?;
+            let known = adoptable(&self.cfg.repos, repo, dir, *force)?;
             *setup = known.setup.clone();
             *results = known
                 .lanes
@@ -370,6 +407,43 @@ mod tests {
         // This machine also keeps the directory of every job it still serves.
         let here = crate::hosts::HostConfig::local("here", 1);
         assert_eq!(held_on(&jobs, &here), ["job/run", "job/done", "job/wait"]);
+    }
+
+    #[test]
+    fn only_a_repos_own_lane_root_is_adopted_without_force() {
+        let repos: Vec<crate::checks::RepoConfig> = ["om", "eval"]
+            .iter()
+            .map(|name| {
+                toml::from_str(&format!(
+                    "name = \"{name}\"\nmatch = \"x/{name}\"\nlanes = {{ root = \"{name}-offload/lanes\" }}"
+                ))
+                .unwrap()
+            })
+            .collect();
+        let refused =
+            |repo: &str, dir: &str| adoptable(&repos, repo, dir, false).unwrap_err().to_string();
+        assert_eq!(
+            adoptable(&repos, "om", "~/om-offload/lanes/", false)
+                .unwrap()
+                .name,
+            "om"
+        );
+        assert_eq!(
+            refused("om", "eval-offload/lanes"),
+            "eval-offload/lanes is the lanes.root of repo eval, not om: adopt it with --repo eval"
+        );
+        assert_eq!(
+            refused("om", "projects"),
+            "projects is not the lanes.root of repo om (om-offload/lanes); --force adopts it anyway"
+        );
+        assert_eq!(
+            refused("nope", "x"),
+            "no repo named nope in the configuration"
+        );
+        assert_eq!(
+            adoptable(&repos, "om", "projects", true).unwrap().name,
+            "om"
+        );
     }
 
     #[test]

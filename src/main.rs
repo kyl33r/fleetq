@@ -311,6 +311,10 @@ enum Commands {
         /// Register nothing: report what would be adopted.
         #[arg(long)]
         dry_run: bool,
+        /// Adopt a directory that is not the repo's `lanes.root`, or that holds the
+        /// home directory or the fleetq root.
+        #[arg(long)]
+        force: bool,
     },
     #[command(name = "__remote", hide = true)]
     Remote {
@@ -830,6 +834,7 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
             repo,
             host,
             dry_run,
+            force,
         } => {
             let action = fleetq::disk::Op::Adopt {
                 dir,
@@ -837,6 +842,7 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
                 setup: Vec::new(),
                 results: Vec::new(),
                 dry_run,
+                force,
             };
             let v = client::rpc_within(&socket, Request::Disk { host, action }, SLOW_DISK)?;
             warn_unreached(&v);
