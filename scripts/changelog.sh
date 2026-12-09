@@ -3,7 +3,8 @@
 #   scripts/changelog.sh check BASE HEAD   CI: a change adds a fragment, or opts out
 #   scripts/changelog.sh lint              every fragment in changelog.d is well formed
 #   scripts/changelog.sh render            the fragments as CHANGELOG.md bullets under ### headings
-#   scripts/changelog.sh section vX.Y.Z    that version's section of CHANGELOG.md, header excluded
+#   scripts/changelog.sh section vX.Y.Z    that version's section of $CHANGELOG (CHANGELOG.md), header excluded
+#   scripts/changelog.sh fragments         the fragment paths, one per line
 set -euo pipefail
 
 root=$(git rev-parse --show-toplevel)
@@ -61,7 +62,7 @@ section() {
   local body
   body=$(awk -v tag="$1" '
     /^## / { if (found) exit; found = ($2 == tag); next }
-    found && (started || NF) { started = 1; print }' "$root/CHANGELOG.md")
+    found && (started || NF) { started = 1; print }' "${CHANGELOG:-$root/CHANGELOG.md}")
   [[ -n $body ]] || die "CHANGELOG.md has no section for $1"
   printf '%s\n' "$body" # $(...) already dropped the trailing blank lines
 }
@@ -91,6 +92,7 @@ case ${1:-} in
     [[ -z $all ]] || lint $all
     echo "changelog: $(grep -c . <<<"$all") fragments ok" ;;
   render) render ;;
+  fragments) fragments ;;
   section) (($# == 2)) || die "usage: section vX.Y.Z"; section "$2" ;;
-  *) sed -n '2,6p' "$0" >&2; exit 2 ;;
+  *) sed -n '2,7p' "$0" >&2; exit 2 ;;
 esac
