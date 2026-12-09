@@ -74,6 +74,10 @@ pub fn run(dir: &Path) -> Result<()> {
     });
     let outcome = match result {
         Ok(o) => o,
+        Err(e) if crate::disk::is_busy(&e) => Outcome {
+            requeue: true,
+            ..Outcome::interrupted(&format!("{e:#}; the job goes back to the queue"))
+        },
         Err(e) => {
             let mut o = Outcome::interrupted(&format!("supervisor failure: {e:#}"));
             o.state = JobState::MonitoringFailed;
@@ -397,6 +401,7 @@ fn execute(dir: &Path, spec: &RunSpec) -> Result<Outcome> {
         stdout_truncated: out.truncated,
         stderr_truncated: err.truncated,
         stats,
+        requeue: false,
     })
 }
 

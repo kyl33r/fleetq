@@ -202,6 +202,9 @@ pub struct Outcome {
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
     pub stats: Stats,
+    /// The job never started (a clean or restore held its workspace): queue it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requeue: bool,
 }
 impl Outcome {
     pub fn interrupted(message: &str) -> Self {
@@ -218,6 +221,7 @@ impl Outcome {
             stdout_truncated: false,
             stderr_truncated: false,
             stats: Stats::default(),
+            requeue: false,
         }
     }
 }

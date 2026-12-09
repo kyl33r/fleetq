@@ -83,6 +83,17 @@ impl Server {
                     }
                 };
                 let mut outcome = outcome;
+                if outcome.requeue && !quarantine && !self.jobs[i].cancellation_requested {
+                    // The job never started, so this is no attempt: it waits in the queue
+                    // for the clean or restore that holds its workspace.
+                    eprintln!(
+                        "job {id}: {}",
+                        outcome.message.as_deref().unwrap_or("requeued")
+                    );
+                    self.requeue_unstarted(i)?;
+                    self.runners.remove(&id);
+                    continue;
+                }
                 if outcome.state.is_watchdog_kill() {
                     let j = &self.jobs[i];
                     let mut retry =
@@ -125,6 +136,32 @@ impl Server {
                 }
             }
         }
+        Ok(())
+    }
+    /// Put a job that never started back in the queue as it was: same attempt and priority.
+    fn requeue_unstarted(&mut self, i: usize) -> Result<()> {
+        let mut j = self.jobs[i].clone();
+        // Only what this launch wrote; a check's `work` directory is made at submission.
+        let dir = self.dir(&j.id);
+        for file in [
+            "spec.json",
+            "result.json",
+            "stdout",
+            "stderr",
+            crate::remote::REMOTE_SPEC,
+            crate::remote::REMOTE_RESULT,
+        ] {
+            let _ = std::fs::remove_file(dir.join(file));
+        }
+        j.host = None;
+        j.state = JobState::Queued;
+        j.started_at_ms = None;
+        j.stats = Stats::default();
+        j.outcome = None;
+        j.helper_pid = None;
+        j.helper_token = None;
+        self.store.save(&j)?;
+        self.jobs[i] = j;
         Ok(())
     }
     /// Put a watchdog-killed job back in the queue for its next attempt, at low priority.

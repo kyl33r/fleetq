@@ -362,6 +362,9 @@ workspace named on the command line that stays makes the command exit 1.
   archive builds on is refused until that archive is restored or purged.
 - `--purge` deletes a lane and every archive of it. `fleetq clean <repo>/<lane>@<time>
   --purge` deletes one archive.
+- A job whose lane a clean or restore holds waits for it (10 minutes, or
+  `FLEETQ_HOLD_WAIT` on the host), then goes back to the queue without using up an
+  attempt.
 
 ## Safety
 

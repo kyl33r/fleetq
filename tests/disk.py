@@ -5,7 +5,7 @@ with their owner and a size measured in the background; `pin` marks a workspace;
 `clean` refuses what is in use or pinned, archives a lane without its ignored bulk and
 reports what it freed; `restore` rebuilds the lane byte for byte and reruns setup.
 Run: python3 tests/disk.py [target/release/fleetq]"""
-import json, os, subprocess, sys, tempfile, time
+import fcntl, json, os, subprocess, sys, tempfile, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -149,6 +149,23 @@ def test_registry(f, repo, far_lane, here_lane):
     return local
 
 
+def test_held_lane_requeues(f, repo):
+    # A clean or restore holds the lane for longer than a job waits (FLEETQ_HOLD_WAIT):
+    # the job goes back to the queue, and runs once the lane is free.
+    with open(f.state / "locks/demo/l1.lock", "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        job = lane_job(f, repo, "true", labels=["here"], session="sess-b")
+        deadline = time.monotonic() + 15
+        while "goes back to the queue" not in (f.root / "server.log").read_text():
+            assert time.monotonic() < deadline, f.status(job)
+            assert f.status(job)["state"] in ("queued", "starting", "running"), f.status(job)
+            time.sleep(.1)
+        fcntl.flock(lock, fcntl.LOCK_UN)
+    finished(f, job)
+    assert f.status(job)["attempt"] == 1, f.status(job)
+    print("PASS: a job whose lane stays held goes back to the queue and runs when the lane is free", flush=True)
+
+
 def test_clean_and_restore(f, repo, far_lane, here_lane, remote_home, local):
     cli(f, "pin", "demo/l1", "--host", "far")
     refused = json.loads(cli(f, "clean", "demo/l1", "--host", "far", code=1).stdout)
@@ -224,6 +241,7 @@ if __name__ == "__main__":
     # Lanes live under the home directory: give this machine's daemon a scratch one.
     (tmp / "home").mkdir()
     os.environ["HOME"] = str(tmp / "home")
+    os.environ["FLEETQ_HOLD_WAIT"] = "300ms"
     repo = make_repo(tmp)
     fixture = Fixture()
     try:
@@ -233,6 +251,7 @@ if __name__ == "__main__":
         far_lane = tmp / "remote/far-host/lanes/demo/l1"
         here_lane = tmp / "home/lanes/demo/l1"
         local = test_registry(fixture, repo, far_lane, here_lane)
+        test_held_lane_requeues(fixture, repo)
         test_clean_and_restore(fixture, repo, far_lane, here_lane, tmp / "remote/far-host", local)
     except BaseException:
         print((fixture.root / "server.log").read_text(), file=sys.stderr)
