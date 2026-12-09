@@ -4,6 +4,11 @@
 use super::*;
 use crate::disk::{Call, LaneUse, Op, Usage};
 
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    real(a) == real(b)
+}
+
 /// The answer to the daemon's periodic GC while `disk_gc = false`.
 pub const GC_OFF: &str = "disk_gc is off: GC runs only when asked (fleetq gc)";
 
@@ -38,6 +43,13 @@ impl Server {
     fn held_on(&self, h: &crate::hosts::HostConfig) -> Vec<String> {
         held_on(&self.jobs, h)
     }
+    /// Whether the daemon runs GC on its own: `disk_gc`, or by default only the daemon
+    /// on the standard state directory.
+    fn gc_scheduled(&self) -> bool {
+        self.cfg
+            .disk_gc
+            .unwrap_or_else(|| same_dir(&self.state, &native::state_dir()))
+    }
     /// The in-loop half of a registry request: validate it and choose its hosts.
     pub(super) fn begin_disk(&self, host: Option<String>, mut op: Op) -> Result<DiskCall> {
         op.validate()?;
@@ -46,7 +58,7 @@ impl Server {
             "workspaces are scanned in the background"
         );
         ensure!(
-            self.cfg.disk_gc
+            self.gc_scheduled()
                 || !matches!(
                     op,
                     Op::Gc {
@@ -117,7 +129,10 @@ fn held_on(jobs: &[Job], h: &crate::hosts::HostConfig) -> Vec<String> {
             let lane =
                 check.and_then(|c| Some(crate::disk::lane_name(&c.repo_name, c.lane.as_ref()?)));
             let cache = check.map(|c| crate::disk::cache_name(crate::checks::cache_stem(&c.key)));
-            let dir = (here || h.is_local()).then(|| crate::disk::job_name(&j.id));
+            // A finished job's directory on its host is kept on purpose when its logs
+            // could not be fetched: it stays as long as the daemon knows the job.
+            let ran_here = j.host.as_ref() == Some(&h.name);
+            let dir = (ran_here || h.is_local()).then(|| crate::disk::job_name(&j.id));
             lane.into_iter().chain(cache).chain(dir)
         })
         .collect()
@@ -346,13 +361,25 @@ mod tests {
         ];
         let mut mini = crate::hosts::HostConfig::local("mini", 1);
         mini.ssh = Some("mini-host".into());
+        // A finished job's directory stays too: it is kept on the host when its logs
+        // could not be fetched.
         assert_eq!(
             held_on(&jobs, &mini),
-            ["om/arena", "cache/0123456789abcdef", "job/run"]
+            ["om/arena", "cache/0123456789abcdef", "job/run", "job/done"]
         );
         // This machine also keeps the directory of every job it still serves.
         let here = crate::hosts::HostConfig::local("here", 1);
         assert_eq!(held_on(&jobs, &here), ["job/run", "job/done", "job/wait"]);
+    }
+
+    #[test]
+    fn only_the_daemon_on_the_standard_state_directory_runs_gc_by_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (standard, other) = (tmp.path().join("state"), tmp.path().join("dev"));
+        std::fs::create_dir_all(&standard).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(same_dir(&standard.join("../state"), &standard));
+        assert!(!same_dir(&other, &standard));
     }
 
     #[test]

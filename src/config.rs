@@ -73,7 +73,10 @@ pub struct FileConfig {
     /// its GC runs.
     pub disk_scan_interval: String,
     /// Run GC on every host each `disk_scan_interval`. False: only `fleetq gc` runs it.
-    pub disk_gc: bool,
+    /// Default: true for the daemon on its standard state directory, false for one
+    /// started with another `--state-dir` (a development or test daemon shares the
+    /// machine's lanes but not the standard daemon's locks).
+    pub disk_gc: Option<bool>,
     /// Execution hosts. Empty: the local machine only, with `runners`.
     pub hosts: Vec<HostConfig>,
     /// Placement rules, evaluated as pipeline stages.
@@ -107,7 +110,7 @@ impl Default for FileConfig {
             stall_requires_pressure: true,
             max_attempts: 2,
             disk_scan_interval: "5m".into(),
-            disk_gc: true,
+            disk_gc: None,
             hosts: Vec::new(),
             rules: Vec::new(),
             repos: Vec::new(),
@@ -139,7 +142,7 @@ pub struct Config {
     pub stall_requires_pressure: bool,
     pub max_attempts: u32,
     pub disk_scan_ms: u64,
-    pub disk_gc: bool,
+    pub disk_gc: Option<bool>,
     pub hosts: Vec<HostConfig>,
     /// Hosts were configured explicitly, so their live room is probed and enforced.
     pub probe_hosts: bool,

@@ -57,6 +57,9 @@ pub struct HostConfig {
     /// GC leaves a workspace alone until it has been unused this long. Default `3d`.
     #[serde(default)]
     pub min_age: Option<String>,
+    /// The same for an adopted lane, whose use fleetq cannot see. Default `14d`.
+    #[serde(default)]
+    pub adopted_min_age: Option<String>,
     /// The most this host's archives may take; the oldest are purged first. Default `20GiB`.
     #[serde(default)]
     pub archive_budget: Option<String>,
@@ -107,6 +110,7 @@ impl HostConfig {
             min_free_disk: None,
             disk_high_water: None,
             min_age: None,
+            adopted_min_age: None,
             archive_budget: None,
             archive_max_age: None,
             archive_untracked_cap: None,
@@ -199,6 +203,9 @@ impl HostConfig {
         }
         if let Some(v) = span("min_age", &self.min_age)? {
             policy.min_age_ms = v;
+        }
+        if let Some(v) = span("adopted_min_age", &self.adopted_min_age)? {
+            policy.adopted_min_age_ms = v;
         }
         if let Some(v) = span("archive_max_age", &self.archive_max_age)? {
             policy.archive_max_age_ms = v;

@@ -904,6 +904,7 @@ mod tests {
                         last_used_ms: wall_ms(),
                         pinned: false,
                         state: State::Live,
+                        removing: false,
                         setup: vec!["echo again > .setup-ran".into()],
                         results: vec![".eval-artifacts".into()],
                     },
@@ -1321,6 +1322,25 @@ mod tests {
                 .all(|w| w["kind"] != "archive"),
             "{listing}"
         );
+    }
+
+    #[test]
+    fn a_job_sent_to_an_archived_lane_gets_the_lane_back_first() {
+        let h = host();
+        dirty(&h.lane);
+        let before = snapshot(&h.lane);
+        archive(&h);
+        assert!(!h.lane.exists());
+        job_uses_the_lane(&h);
+        assert_eq!(
+            snapshot(&h.lane),
+            before,
+            "the job found the lane as it was"
+        );
+        let registry = Store::new(&h.root).unwrap().load().unwrap();
+        assert_eq!(registry.workspaces["demo/l1"].state, State::Live);
+        assert!(registry.archives.is_empty(), "no archive is left behind");
+        assert_eq!(archive_refs(&h), "");
     }
 
     #[test]

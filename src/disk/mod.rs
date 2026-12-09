@@ -54,6 +54,9 @@ pub enum Kind {
     Cache,
     Job,
     Adopted,
+    /// A kind a newer fleetq wrote. This one keeps the record and never evicts it.
+    #[serde(other)]
+    Unknown,
 }
 impl Kind {
     /// Caches and job directories can be made again, so eviction deletes them. A lane
@@ -94,6 +97,10 @@ pub struct Workspace {
     pub pinned: bool,
     #[serde(flatten)]
     pub state: State,
+    /// Archived, but its working copy is still being removed: an eviction that was
+    /// interrupted is finished by the next GC run or restore.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removing: bool,
     /// The repo's setup steps, rerun after a restore.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub setup: Vec<String>,
@@ -278,6 +285,22 @@ fn flock(path: &Path, operation: libc::c_int) -> Result<Option<File>> {
     }
 }
 
+/// Try for the lock on `path` for up to `patience`, without blocking on a real holder.
+pub(crate) fn try_flock(
+    path: &Path,
+    mode: libc::c_int,
+    patience: Duration,
+) -> Result<Option<File>> {
+    let deadline = Instant::now() + patience;
+    loop {
+        let got = flock(path, mode | libc::LOCK_NB)?;
+        if got.is_some() || Instant::now() >= deadline {
+            return Ok(got);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// The registry of one host root.
 #[derive(Debug, Clone)]
 pub struct Store {
@@ -331,14 +354,7 @@ impl Store {
     /// held for a moment: a child process forked while it was held keeps the descriptor
     /// until it execs.
     fn try_lock(&self, name: &str, mode: libc::c_int, patience: Duration) -> Result<Option<File>> {
-        let deadline = Instant::now() + patience;
-        loop {
-            let got = flock(&self.lock_path(name), mode | libc::LOCK_NB)?;
-            if got.is_some() || Instant::now() >= deadline {
-                return Ok(got);
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        try_flock(&self.lock_path(name), mode, patience)
     }
     /// Probe or take `name` exclusively; `None` while anyone holds it. A caller that
     /// does not hold the registry lock can lose to a listing's probe: see `take`.
@@ -350,6 +366,19 @@ impl Store {
     fn take(&self, name: &str) -> Result<Option<File>> {
         let _registry = flock(&self.root.join(REGISTRY_LOCK), libc::LOCK_EX)?;
         self.try_lock(name, libc::LOCK_EX, TAKE_PATIENCE)
+    }
+    /// Whether a clean or restore holds `name`, without creating its lock file or
+    /// keeping anyone out: what a dry run may do. A job's own hold does not show here;
+    /// the daemon's list of placed jobs covers those.
+    pub(crate) fn cleaning(&self, name: &str) -> Result<bool> {
+        use std::os::fd::AsRawFd;
+        let file = match File::open(self.lock_path(name)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e).with_context(|| format!("open the lock of {name}")),
+        };
+        // SAFETY: the descriptor is open in `file` for the call.
+        Ok(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0)
     }
     /// Hold `name` against clean without waiting; `None` while a clean or restore has it.
     pub(crate) fn share(&self, name: &str) -> Result<Option<File>> {
@@ -423,6 +452,7 @@ fn claim_for_job(job_dir: &Path, spec: &RunSpec) -> Result<Option<Held>> {
         last_used_ms: now,
         pinned: false,
         state: State::Live,
+        removing: false,
         setup: Vec::new(),
         results: Vec::new(),
     };
@@ -453,6 +483,24 @@ fn claim_for_job(job_dir: &Path, spec: &RunSpec) -> Result<Option<Held>> {
         ensure!(valid_name(&w.name), "lane workspace name {:?}", w.name);
         used.push(w);
     }
+    // A job sent to an archived lane gets the lane back first: an eviction is never the
+    // reason work is missing, and no archive is left behind unreachable.
+    for w in used.iter().filter(|w| w.kind == Kind::Lane) {
+        let archived = store
+            .load()?
+            .workspaces
+            .get(&w.name)
+            .is_some_and(|known| matches!(known.state, State::Archived { .. }));
+        if archived {
+            match restore(&store, &w.name, false, &BTreeMap::new()) {
+                Ok(_) => eprintln!("fleetq: restored the archived lane {} for this job", w.name),
+                Err(e) => eprintln!(
+                    "fleetq: could not restore the archived lane {}: {e:#}; the job starts it fresh",
+                    w.name
+                ),
+            }
+        }
+    }
     let mut locks = Vec::new();
     for w in &used {
         locks.push(store.hold_shared(&w.name)?);
@@ -469,6 +517,7 @@ fn claim_for_job(job_dir: &Path, spec: &RunSpec) -> Result<Option<Held>> {
                     old.path = w.path;
                     old.last_used_ms = now;
                     old.state = State::Live;
+                    old.removing = false;
                     if w.owner != UNKNOWN_OWNER {
                         old.owner = w.owner;
                     }
@@ -544,6 +593,7 @@ pub enum InUse {
     LockFile(String),
     Cwd(i32),
     Archive(String),
+    Worktrees,
 }
 impl std::fmt::Display for InUse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -553,6 +603,7 @@ impl std::fmt::Display for InUse {
             Self::LockFile(p) => write!(f, "in use: lock file {p}"),
             Self::Cwd(pid) => write!(f, "in use: process {pid} has its working directory inside"),
             Self::Archive(a) => write!(f, "in use: archive {a} restores from it"),
+            Self::Worktrees => f.write_str("in use: it has linked git worktrees"),
         }
     }
 }
@@ -589,6 +640,12 @@ fn used_by(
     let path = Path::new(&w.path);
     if let Some(found) = lock_file(path, w.kind) {
         return Some(InUse::LockFile(found));
+    }
+    // Other checkouts hang off this one's git directory: removing it would break them.
+    if !w.kind.reproducible()
+        && std::fs::read_dir(path.join(".git/worktrees")).is_ok_and(|mut d| d.next().is_some())
+    {
+        return Some(InUse::Worktrees);
     }
     let real = std::fs::canonicalize(path).ok()?;
     if let Some((pid, _)) = cwds.iter().find(|(_, cwd)| cwd.starts_with(&real)) {
@@ -818,6 +875,8 @@ pub struct Policy {
     pub floor: Option<u64>,
     /// GC leaves a workspace alone until it has been unused this long (`min_age`).
     pub min_age_ms: u64,
+    /// The same for an adopted lane, whose use fleetq cannot see (`adopted_min_age`).
+    pub adopted_min_age_ms: u64,
     /// The archives may take this much in total (`archive_budget`); the oldest go first.
     pub archive_budget: u64,
     /// An archive older than this is purged (`archive_max_age`).
@@ -833,6 +892,7 @@ impl Default for Policy {
             high_water: 50 << 30,
             floor: None,
             min_age_ms: 3 * 24 * 3_600_000,
+            adopted_min_age_ms: 14 * 24 * 3_600_000,
             archive_budget: 20 << 30,
             archive_max_age_ms: 30 * 24 * 3_600_000,
             untracked_cap: archive::UNTRACKED_CAP,
@@ -984,6 +1044,7 @@ fn scan(store: &Store) -> Result<Value> {
                     measured_at_ms: None,
                     pinned: false,
                     state: State::Live,
+                    removing: false,
                     setup: Vec::new(),
                     results: Vec::new(),
                 })
@@ -1071,18 +1132,52 @@ pub fn archive_lane(store: &Store, w: &Workspace, untracked_cap: u64) -> Result<
     }
     // From here the registry keeps the cache: a clean of it sees the archive.
     drop(made.cache_hold);
-    remove_tree(path)?;
+    // Archived before the working copy goes, so an interrupted removal is never taken
+    // for a live lane: `removing` has the next GC run or restore finish it.
     store.update(|r| {
         if let Some(w) = r.workspaces.get_mut(&w.name) {
             w.state = State::Archived {
                 archive: key.clone(),
             };
+            w.removing = true;
             w.size_bytes = None;
+        }
+        Ok(())
+    })?;
+    remove_tree(path)?;
+    store.update(|r| {
+        if let Some(w) = r.workspaces.get_mut(&w.name) {
+            w.removing = false;
         }
         Ok(())
     })?;
     Ok(json!({"name": w.name, "action": "archived", "archive": key,
         "archive_bytes": record.bytes, "freed_bytes": size.saturating_sub(record.bytes)}))
+}
+
+/// Finish the removal of every archived workspace whose eviction was interrupted.
+pub(crate) fn finish_removals(store: &Store) -> Result<()> {
+    for w in store.load()?.workspaces.values().filter(|w| w.removing) {
+        let Some(_lock) = store.take(&w.name)? else {
+            continue;
+        };
+        // Read again now it is held: a restore may have finished the job already.
+        let still = store
+            .load()?
+            .workspaces
+            .get(&w.name)
+            .is_some_and(|now| now.removing && matches!(now.state, State::Archived { .. }));
+        if still {
+            remove_tree(Path::new(&w.path))?;
+            store.update(|r| {
+                if let Some(w) = r.workspaces.get_mut(&w.name) {
+                    w.removing = false;
+                }
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn remove_tree(path: &Path) -> Result<()> {
@@ -1148,6 +1243,7 @@ fn clean(
                 purge,
                 call.policy.untracked_cap,
                 true,
+                None,
             ),
         };
         match evicted {
@@ -1164,6 +1260,9 @@ fn clean(
     )
 }
 
+/// Extra rules an eviction applies once the workspace is held: why it must stay, if it must.
+pub(crate) type Rules<'a> = dyn Fn(&Registry, &Workspace) -> Option<String> + 'a;
+
 /// Evict the workspace `name`, or say why not. Everything that decides is read after the
 /// workspace is held: its record (a pin may have landed since the sweep began), the
 /// host's archives and the processes' working directories. With `act` false nothing is
@@ -1175,12 +1274,19 @@ fn evict(
     purge: bool,
     untracked_cap: u64,
     act: bool,
+    policy: Option<&Rules>,
 ) -> Result<std::result::Result<Value, String>> {
     if held.iter().any(|h| h == name) {
         return Ok(Err(InUse::Daemon.to_string()));
     }
-    let Some(_lock) = store.take(name)? else {
-        return Ok(Err(InUse::Held.to_string()));
+    // A dry run takes no lock and creates no lock file: it only looks.
+    let _lock = match act {
+        true => match store.take(name)? {
+            Some(lock) => Some(lock),
+            None => return Ok(Err(InUse::Held.to_string())),
+        },
+        false if store.cleaning(name)? => return Ok(Err(InUse::Held.to_string())),
+        false => None,
     };
     let registry = store.load()?;
     let Some(w) = registry.workspaces.get(name) else {
@@ -1188,6 +1294,10 @@ fn evict(
     };
     if w.pinned {
         return Ok(Err("pinned".into()));
+    }
+    // GC's own rules, on the record as it is now that the workspace is held.
+    if let Some(reason) = policy.and_then(|spares| spares(&registry, w)) {
+        return Ok(Err(reason));
     }
     let path = Path::new(&w.path);
     let purged = |freed: u64| json!({"name": name, "action": "purged", "freed_bytes": freed});
@@ -1329,6 +1439,10 @@ fn restore(
         return Ok(json!({"not_found": target}));
     };
     let dest = PathBuf::from(&record.path);
+    if registry.workspaces.get(name).is_some_and(|w| w.removing) {
+        // What an interrupted eviction left is in the archive: clear it first.
+        remove_tree(&dest)?;
+    }
     let restored = archive::restore(&store.archive_file(&key), &dest, setup, env)?;
     let now = wall_ms();
     store.update(|r| {
@@ -1336,6 +1450,7 @@ fn restore(
         match r.workspaces.get_mut(name) {
             Some(w) => {
                 w.state = State::Live;
+                w.removing = false;
                 w.last_used_ms = now;
                 w.size_bytes = None;
                 w.measured_at_ms = None;
@@ -1354,6 +1469,7 @@ fn restore(
                         last_used_ms: now,
                         pinned: false,
                         state: State::Live,
+                        removing: false,
                         setup: restored.manifest.setup.clone(),
                         results: restored.manifest.results.clone(),
                     },

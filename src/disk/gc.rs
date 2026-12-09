@@ -12,22 +12,34 @@ const NOTICE: &str = "fleetq/NEEDS-DISK";
 /// Workspaces named in the notice, largest first.
 const NOTICE_TOP: usize = 10;
 
+/// Tells the device a path is on.
+pub type DeviceOf = dyn Fn(&Path) -> Option<u64>;
+
 /// What GC needs from the machine. Tests supply their own.
 pub struct Host {
     /// Free bytes on the file system the workspaces are on.
     pub free: Box<dyn Fn() -> Result<u64>>,
+    /// The device a path is on; `None` when it cannot be read.
+    pub device: Box<DeviceOf>,
     pub notice: PathBuf,
 }
 impl Host {
     pub fn real(store: &Store) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
         let root = store.root().to_path_buf();
         let home = std::env::var_os("HOME").context("no HOME for the NEEDS-DISK notice")?;
         Ok(Self {
             free: Box::new(move || free_disk(&root)),
+            device: Box::new(|path| std::fs::metadata(path).ok().map(|m| m.dev())),
             notice: PathBuf::from(home).join(NOTICE),
         })
     }
 }
+
+/// The lock that keeps a host root to one GC run at a time.
+const GC_LOCK: &str = "gc.lock";
+/// How many entries a look for recent changes in an adopted lane may visit.
+const WALK_LIMIT: usize = 50_000;
 
 fn size(bytes: u64) -> String {
     match bytes {
@@ -52,137 +64,332 @@ fn rank(w: &Workspace) -> u8 {
         Kind::Adopted => 2,
         Kind::Lane if w.owner == UNKNOWN_OWNER => 2,
         Kind::Lane => 3,
+        Kind::Unknown => 4,
     }
+}
+
+/// Bytes of the archives that count against the budget: a pinned workspace's archives
+/// are kept whatever they take, so they are not GC's to weigh.
+fn budgeted(registry: &Registry, gone: &[String]) -> u64 {
+    registry
+        .archives
+        .iter()
+        .filter(|(key, a)| {
+            !gone.contains(key)
+                && !registry
+                    .workspaces
+                    .get(&a.workspace)
+                    .is_some_and(|w| w.pinned)
+        })
+        .map(|(_, a)| a.bytes)
+        .sum()
+}
+
+/// The invariant, in one place: unattended GC never destroys the only copy of uncommitted
+/// work. Why GC must keep the archive `key`, or `None` when it is superseded (its
+/// workspace is live again, or archived as a newer archive), unpinned and past `min_age`.
+/// An archive a workspace would restore from is only ever purged by an operator, by name.
+fn keeps_archive(registry: &Registry, key: &str, policy: &Policy, now: u64) -> Option<String> {
+    let a = registry.archives.get(key)?;
+    let workspace = registry.workspaces.get(&a.workspace);
+    let superseded = workspace
+        .is_some_and(|w| !matches!(&w.state, State::Archived { archive } if archive == key));
+    if !superseded {
+        return Some(format!(
+            "the only copy of {}: restore it, or purge it by name",
+            a.workspace
+        ));
+    }
+    if workspace.is_some_and(|w| w.pinned) {
+        return Some("pinned".into());
+    }
+    let made = now.saturating_sub(a.created_ms);
+    (made < policy.min_age_ms).then(|| {
+        format!(
+            "made {} ago, inside min_age {}",
+            age(made),
+            age(policy.min_age_ms)
+        )
+    })
+}
+
+/// The newest change under `path`, looking at no more than `WALK_LIMIT` entries and not
+/// inside `.git` or `node_modules`. fleetq sees no use of an adopted lane, so its files
+/// say whether someone still works in it.
+fn newest_change(path: &Path) -> u64 {
+    let mut newest = [
+        path.to_path_buf(),
+        path.join(".git/HEAD"),
+        path.join(".git/index"),
+    ]
+    .iter()
+    .filter_map(|p| modified(p))
+    .max()
+    .unwrap_or(0);
+    let mut dirs = vec![path.to_path_buf()];
+    let mut seen = 0;
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            seen += 1;
+            if seen > WALK_LIMIT {
+                return newest;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            let name = entry.file_name();
+            if meta.is_dir() {
+                if name != ".git" && name != "node_modules" {
+                    dirs.push(entry.path());
+                }
+                continue;
+            }
+            newest = newest.max(modified(&entry.path()).unwrap_or(0));
+        }
+    }
+    newest
+}
+
+/// Why GC leaves the live workspace `w` alone, by its own rules (clean's rules come on
+/// top). `registry` is the registry as it is now.
+fn spares(
+    store: &Store,
+    registry: &Registry,
+    w: &Workspace,
+    policy: &Policy,
+    host: &Host,
+    now: u64,
+) -> Option<String> {
+    let (min_age, key) = match w.kind {
+        Kind::Unknown => return Some("a kind this fleetq does not know".into()),
+        Kind::Adopted => (policy.adopted_min_age_ms, "adopted_min_age"),
+        _ => (policy.min_age_ms, "min_age"),
+    };
+    let idle = now.saturating_sub(w.last_used_ms);
+    if idle < min_age {
+        return Some(format!(
+            "used {} ago, inside {key} {}",
+            age(idle),
+            age(min_age)
+        ));
+    }
+    let path = Path::new(&w.path);
+    if (host.device)(path) != (host.device)(store.root()) {
+        return Some(
+            "on another volume than the fleetq root: evicting it frees nothing here".into(),
+        );
+    }
+    if w.kind == Kind::Adopted {
+        let changed = now.saturating_sub(newest_change(path));
+        if changed < min_age {
+            return Some(format!(
+                "a file in it changed {} ago, inside {key} {}",
+                age(changed),
+                age(min_age)
+            ));
+        }
+    }
+    if w.kind == Kind::Cache {
+        // Purged first, a cache would make the archive of a lane cloned from it carry
+        // the whole history.
+        let real = std::fs::canonicalize(path).ok();
+        let base_of_a_lane = registry
+            .workspaces
+            .values()
+            .filter(|l| l.state == State::Live && !l.kind.reproducible())
+            .filter_map(|l| archive::cache_of(store, Path::new(&l.path)))
+            .any(|base| Some(&base) == real.as_ref());
+        if base_of_a_lane {
+            return Some("a lane on this host was cloned from it".into());
+        }
+    }
+    if !w.kind.reproducible() && budgeted(registry, &[]) >= policy.archive_budget {
+        return Some(format!(
+            "the {} archive budget is full, and every archive left is the only copy of its \
+             workspace: restore or purge some, or raise archive_budget",
+            size(policy.archive_budget)
+        ));
+    }
+    None
 }
 
 pub fn run(store: &Store, call: &Call, dry_run: bool, host: &Host) -> Result<Value> {
     let policy = &call.policy;
     let now = wall_ms();
+    // One run per root: a second one would race the first for the same workspaces.
+    let _running = match dry_run {
+        true => None,
+        false => match try_flock(&store.root().join(GC_LOCK), libc::LOCK_EX, TAKE_PATIENCE)? {
+            Some(lock) => Some(lock),
+            None => bail!("GC is already running on this host"),
+        },
+    };
     let before = (host.free)()?;
     let mut free = before;
-    // After an eviction: the real figure, or in a dry run the last measured size as the gain.
-    let after = |free: u64, done: &Value| -> Result<u64> {
-        match dry_run {
-            true => Ok(free + done["freed_bytes"].as_u64().unwrap_or(0)),
-            false => (host.free)(),
+    // What went wrong on the way. A run reports what it did even when a step failed.
+    let mut errors: Vec<String> = Vec::new();
+    let (mut evicted, mut spared, mut purged) = (Vec::new(), Vec::new(), Vec::new());
+    if !dry_run {
+        if let Err(e) = finish_removals(store) {
+            errors.push(format!("finishing an interrupted eviction: {e:#}"));
         }
-    };
-    let (mut evicted, mut spared) = (Vec::new(), Vec::new());
-    if free < policy.high_water {
+    }
+
+    // The archives first, so a lane evicted below has the room they leave. Only
+    // superseded archives go: past their age, or the oldest while over the budget.
+    let mut keys: Vec<(u64, String)> = store
+        .load()?
+        .archives
+        .iter()
+        .map(|(key, a)| (a.created_ms, key.clone()))
+        .collect();
+    keys.sort();
+    let mut gone: Vec<String> = Vec::new();
+    for (_, key) in keys {
+        // Decided on the registry as it is now, and again once the workspace is held.
+        let due =
+            |registry: &Registry, gone: &[String]| -> Option<std::result::Result<String, String>> {
+                let a = registry.archives.get(&key)?;
+                let old = now.saturating_sub(a.created_ms) > policy.archive_max_age_ms;
+                let over = budgeted(registry, gone) > policy.archive_budget;
+                let why = match (old, over) {
+                    (true, _) => format!("older than {}", age(policy.archive_max_age_ms)),
+                    (false, true) => {
+                        format!("archives over the {} budget", size(policy.archive_budget))
+                    }
+                    (false, false) => return None,
+                };
+                Some(match keeps_archive(registry, &key, policy, now) {
+                    Some(kept) => Err(kept),
+                    None => Ok(why),
+                })
+            };
         let registry = store.load()?;
-        // A cache a live lane was cloned from stays until the lane is archived: purged
-        // first, it would make that archive carry the whole history.
-        let bases: Vec<PathBuf> = registry
-            .workspaces
-            .values()
-            .filter(|w| w.state == State::Live && !w.kind.reproducible())
-            .filter_map(|w| archive::cache_of(store, Path::new(&w.path)))
-            .collect();
+        let Some(a) = registry.archives.get(&key).cloned() else {
+            continue;
+        };
+        let name = archive_ref(&a.workspace, &key);
+        let why = match due(&registry, &gone) {
+            None => continue,
+            Some(Err(kept)) => {
+                spared.push(json!({"name": name, "reason": kept}));
+                continue;
+            }
+            Some(Ok(why)) => why,
+        };
+        if !dry_run {
+            let Some(_lock) = store.take(&a.workspace)? else {
+                spared.push(json!({"name": name, "reason": InUse::Held.to_string()}));
+                continue;
+            };
+            // A pin or a restore may have landed since the run began.
+            match due(&store.load()?, &gone) {
+                Some(Ok(_)) => {}
+                Some(Err(kept)) => {
+                    spared.push(json!({"name": name, "reason": kept}));
+                    continue;
+                }
+                None => continue,
+            }
+            if let Err(e) = drop_archive(store, &key, &a) {
+                errors.push(format!("purging {name}: {e:#}"));
+                continue;
+            }
+        }
+        gone.push(key);
+        purged.push(json!({"name": name, "freed_bytes": a.bytes, "reason": why,
+            "action": if dry_run { "would purge" } else { "purged" }}));
+    }
+    let purged_bytes: u64 = purged
+        .iter()
+        .filter_map(|p| p["freed_bytes"].as_u64())
+        .sum();
+    // The free space after a step: probed, or in a dry run reckoned from the gain. A
+    // probe that fails keeps the last figure, so the run goes on to report.
+    let probe = |free: u64, gain: u64, errors: &mut Vec<String>| -> u64 {
+        if dry_run {
+            return free + gain;
+        }
+        (host.free)().unwrap_or_else(|e| {
+            errors.push(format!("reading free disk: {e:#}"));
+            free
+        })
+    };
+    free = probe(free, purged_bytes, &mut errors);
+
+    // Below the high water: evict until free disk is back above it, or until what was
+    // freed covers the shortfall. The second bound holds where free space does not rise
+    // when files go (a volume snapshot keeps their blocks).
+    let shortfall = policy.high_water.saturating_sub(free);
+    let mut gained = 0u64;
+    if shortfall > 0 {
+        let registry = store.load()?;
         let mut candidates: Vec<&Workspace> = registry
             .workspaces
             .values()
             .filter(|w| w.state == State::Live)
             .collect();
         candidates.sort_by_key(|w| (rank(w), w.last_used_ms, w.name.clone()));
+        let rules =
+            |registry: &Registry, w: &Workspace| spares(store, registry, w, policy, host, now);
         for w in candidates {
-            if free >= policy.high_water {
+            if free >= policy.high_water || gained >= shortfall {
                 break;
             }
-            let idle = now.saturating_sub(w.last_used_ms);
-            let reason = if idle < policy.min_age_ms {
-                Some(format!(
-                    "used {} ago, inside min_age {}",
-                    age(idle),
-                    age(policy.min_age_ms)
-                ))
-            } else if w.kind == Kind::Cache
-                && std::fs::canonicalize(&w.path).is_ok_and(|p| bases.contains(&p))
-            {
-                Some("a lane on this host was cloned from it".to_string())
-            } else {
-                match evict(
+            // Checked here to spare the lock, and again inside `evict` once it is held.
+            let outcome = match rules(&registry, w) {
+                Some(reason) if !w.pinned => Ok(Err(reason)),
+                _ => evict(
                     store,
                     &call.held,
                     &w.name,
                     false,
                     policy.untracked_cap,
                     !dry_run,
-                ) {
-                    Ok(Ok(done)) => {
-                        free = after(free, &done)?;
-                        evicted.push(done);
-                        None
-                    }
-                    Ok(Err(reason)) => Some(reason),
-                    Err(e) => Some(format!("{e:#}")),
-                }
+                    Some(&rules),
+                ),
             };
-            if let Some(reason) = reason {
-                spared.push(json!({"name": w.name, "reason": reason}));
+            match outcome {
+                Ok(Ok(done)) => {
+                    let gain = done["freed_bytes"].as_u64().unwrap_or(0);
+                    gained += gain;
+                    free = probe(free, gain, &mut errors);
+                    evicted.push(done);
+                }
+                Ok(Err(reason)) => spared.push(json!({"name": w.name, "reason": reason})),
+                Err(e) => spared.push(json!({"name": w.name, "reason": format!("{e:#}")})),
             }
         }
     }
 
-    // The archives: past their age, or over the budget, the oldest go first.
-    let registry = store.load()?;
-    let mut archives: Vec<(&String, &Archive)> = registry.archives.iter().collect();
-    archives.sort_by_key(|(key, a)| (a.created_ms, key.as_str()));
-    let mut total: u64 = archives.iter().map(|(_, a)| a.bytes).sum();
-    let mut purged = Vec::new();
-    for (key, a) in archives {
-        let old = now.saturating_sub(a.created_ms) > policy.archive_max_age_ms;
-        if !old && total <= policy.archive_budget {
-            continue;
-        }
-        let why = match old {
-            true => format!("older than {}", age(policy.archive_max_age_ms)),
-            false => format!("archives over the {} budget", size(policy.archive_budget)),
-        };
-        let name = archive_ref(&a.workspace, key);
-        if registry
-            .workspaces
-            .get(&a.workspace)
-            .is_some_and(|w| w.pinned)
-        {
-            spared.push(json!({"name": name, "reason": "pinned"}));
-            continue;
-        }
-        if !dry_run {
-            let Some(_lock) = store.take(&a.workspace)? else {
-                spared.push(json!({"name": name, "reason": InUse::Held.to_string()}));
-                continue;
-            };
-            drop_archive(store, key, a)?;
-        }
-        total -= a.bytes;
-        let done = json!({"name": name, "freed_bytes": a.bytes, "reason": why,
-            "action": if dry_run { "would purge" } else { "purged" }});
-        free = after(free, &done)?;
-        purged.push(done);
-    }
-
     let short = policy.floor.is_some_and(|floor| free < floor);
-    let text = notice_text(
-        policy,
-        store,
-        free,
-        &store.load()?,
-        &evicted,
-        &purged,
-        &spared,
-        now,
-    );
     let notice = match (dry_run, short) {
-        (true, true) => "would write",
-        (true, false) => "none",
-        (false, true) => write_notice(&host.notice, store, &text)?,
-        (false, false) => clear_notice(&host.notice, store)?,
+        (true, true) => "would write".to_string(),
+        (true, false) => "none".to_string(),
+        (false, short) => {
+            // Best effort: on a full disk the notice itself may not fit, and the run
+            // still has its evictions to report.
+            let done = match short {
+                true => store.load().and_then(|registry| {
+                    let text = notice_text(
+                        policy, store, free, &registry, &evicted, &purged, &spared, now,
+                    );
+                    write_notice(&host.notice, store, &text)
+                }),
+                false => clear_notice(&host.notice, store),
+            };
+            match done {
+                Ok(state) => state.to_string(),
+                Err(e) => {
+                    errors.push(format!("the NEEDS-DISK notice: {e:#}"));
+                    "failed".to_string()
+                }
+            }
+        }
     };
     Ok(
         json!({"host": policy.host, "dry_run": dry_run, "free_bytes_before": before,
         "free_bytes": free, "high_water_bytes": policy.high_water, "floor_bytes": policy.floor,
         "evicted": evicted, "archives_purged": purged, "spared": spared, "notice": notice,
-        "notice_path": host.notice}),
+        "notice_path": host.notice, "errors": errors}),
     )
 }
 
@@ -193,8 +400,14 @@ fn root_line(store: &Store) -> String {
 /// Whether the notice at `path` is another root's: a second fleetq on the machine (a test
 /// daemon, say) must not overwrite or remove the real one.
 fn foreign(path: &Path, store: &Store) -> bool {
-    std::fs::read_to_string(path)
-        .is_ok_and(|text| !text.lines().any(|line| line == root_line(store)))
+    match std::fs::read_to_string(path) {
+        Ok(text) => !text.lines().any(|line| line == root_line(store)),
+        // No notice is nobody's. One that cannot be read is not known to be ours.
+        Err(e) => !matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ),
+    }
 }
 fn write_notice(path: &Path, store: &Store, text: &str) -> Result<&'static str> {
     if foreign(path, store) {
@@ -211,7 +424,7 @@ fn write_notice(path: &Path, store: &Store, text: &str) -> Result<&'static str> 
     Ok("written")
 }
 fn clear_notice(path: &Path, store: &Store) -> Result<&'static str> {
-    if !path.exists() {
+    if std::fs::symlink_metadata(path).is_err() {
         return Ok("none");
     }
     if foreign(path, store) {
@@ -433,6 +646,7 @@ pub fn adopt(
             last_used_ms,
             pinned: busy.is_some(),
             state: State::Live,
+            removing: false,
             setup: setup.to_vec(),
             results: results.to_vec(),
         });
@@ -453,6 +667,7 @@ pub fn adopt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -497,6 +712,7 @@ mod tests {
             let reported = free.clone();
             let host = Host {
                 free: Box::new(move || Ok(reported.load(Ordering::SeqCst))),
+                device: Box::new(|_| Some(1)),
                 notice: top.join("home/fleetq/NEEDS-DISK"),
             };
             Self {
@@ -532,6 +748,8 @@ mod tests {
             } else {
                 std::fs::write(path.join("data"), vec![7u8; 2 * MIB as usize]).unwrap();
             }
+            // Nothing in it changed since it was last used.
+            backdate(&path, wall_ms() - idle_days * DAY);
             let w = Workspace {
                 name: name.into(),
                 kind,
@@ -543,6 +761,7 @@ mod tests {
                 last_used_ms: wall_ms() - idle_days * DAY,
                 pinned: false,
                 state: State::Live,
+                removing: false,
                 setup: Vec::new(),
                 results: Vec::new(),
             };
@@ -566,6 +785,63 @@ mod tests {
             };
             run(&self.store, &call, dry_run, &self.host).unwrap()
         }
+    }
+    /// Set the change time of `path` and everything under it.
+    fn backdate(path: &Path, ms: u64) {
+        if path.is_dir() && !path.is_symlink() {
+            for entry in std::fs::read_dir(path).unwrap().flatten() {
+                backdate(&entry.path(), ms);
+            }
+        }
+        if !path.is_symlink() {
+            set_modified(path, ms);
+        }
+    }
+    /// Every path under `dir`, for "nothing was created or removed".
+    fn tree(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            out.push(entry.path());
+            if entry.path().is_dir() && !entry.path().is_symlink() {
+                out.extend(tree(&entry.path()));
+            }
+        }
+        out.sort();
+        out
+    }
+    /// Record a 1 MiB archive of `workspace` made `age_days` ago.
+    fn add_archive(f: &Fixture, workspace: &str, stamp: &str, age_days: u64) -> PathBuf {
+        let key = format!("{workspace}-{stamp}.tar.zst");
+        let file = f.store.archive_file(&key);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, vec![0u8; MIB as usize]).unwrap();
+        f.store
+            .update(|r| {
+                r.archives.insert(
+                    key.clone(),
+                    Archive {
+                        workspace: workspace.into(),
+                        path: format!("/gone/{workspace}"),
+                        bytes: MIB,
+                        created_ms: wall_ms() - age_days * DAY,
+                        owner: "pane=a".into(),
+                        base: None,
+                        anchor: None,
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+        file
+    }
+    /// Change the registered workspace `name`.
+    fn set(f: &Fixture, name: &str, change: impl FnOnce(&mut Workspace)) {
+        f.store
+            .update(|r| {
+                change(r.workspaces.get_mut(name).unwrap());
+                Ok(())
+            })
+            .unwrap();
     }
     fn policy() -> Policy {
         Policy {
@@ -600,13 +876,12 @@ mod tests {
         let serving = f.add("job/serving", Kind::Job, "pane=a", 10);
         let recent = f.add("demo/recent", Kind::Lane, "pane=a", 1);
         let locked = f.add("demo/locked", Kind::Lane, "pane=a", 10);
-        let entered = f.add("demo/entered", Kind::Adopted, UNKNOWN_OWNER, 10);
-        f.store
-            .update(|r| {
-                r.workspaces.get_mut("cache/pinned").unwrap().pinned = true;
-                Ok(())
-            })
-            .unwrap();
+        let entered = f.add("demo/entered", Kind::Adopted, UNKNOWN_OWNER, 20);
+        // Adopted lanes wait longer: fleetq cannot see their use.
+        let adopted = f.add("demo/adopted", Kind::Adopted, UNKNOWN_OWNER, 10);
+        // And one thing nothing protects, so the run is known to evict at all.
+        let free_to_go = f.add("cache/idle", Kind::Cache, "pane=a", 10);
+        set(&f, "cache/pinned", |w| w.pinned = true);
         std::fs::write(locked.join(".fleetq-lock"), "").unwrap();
         let mut sleeper = std::process::Command::new("sleep")
             .arg("30")
@@ -617,10 +892,15 @@ mod tests {
         let run = f.gc(&policy(), &["job/serving"], false);
         sleeper.kill().unwrap();
         sleeper.wait().unwrap();
-        assert_eq!(run["evicted"], json!([]), "{run}");
-        for path in [&pinned, &serving, &recent, &locked, &entered] {
+        assert_eq!(names(&run["evicted"]), ["cache/idle"], "{run}");
+        assert!(!free_to_go.exists());
+        for path in [&pinned, &serving, &recent, &locked, &entered, &adopted] {
             assert!(path.exists(), "{} was evicted", path.display());
         }
+        assert_eq!(
+            reason(&run, "demo/adopted"),
+            "used 10d ago, inside adopted_min_age 14d"
+        );
         assert_eq!(reason(&run, "cache/pinned"), "pinned");
         assert_eq!(
             reason(&run, "job/serving"),
@@ -642,7 +922,7 @@ mod tests {
         let mut f = Fixture::new();
         // Registered newest first, so the order is not the order of arrival.
         let owned = f.add("demo/owned", Kind::Lane, "pane=a", 30);
-        let legacy = f.add("demo/legacy", Kind::Adopted, UNKNOWN_OWNER, 10);
+        let legacy = f.add("demo/legacy", Kind::Adopted, UNKNOWN_OWNER, 20);
         let job = f.add("job/left", Kind::Job, "pane=a", 40);
         let newer = f.add("cache/newer", Kind::Cache, "pane=a", 5);
         let older = f.add("cache/older", Kind::Cache, "pane=a", 9);
@@ -682,13 +962,20 @@ mod tests {
         p.high_water = 100 * MIB;
         p.floor = Some(50 * MIB);
         f.free.store(MIB, Ordering::SeqCst);
+        // An archive GC would purge: superseded (its lane is live again) and past its age.
+        let old = add_archive(&f, "demo/idle", "old", 40);
         let before = std::fs::read(f.store.root().join(REGISTRY)).unwrap();
+        let files = tree(&f.top);
         let run = f.gc(&p, &[], true);
+        assert_eq!(names(&run["archives_purged"]), ["demo/idle@old"], "{run}");
+        assert_eq!(run["archives_purged"][0]["action"], "would purge");
+        assert!(old.exists(), "a dry run purged an archive");
+        assert_eq!(tree(&f.top), files, "a dry run created or removed a file");
         assert_eq!(names(&run["evicted"]), ["cache/old", "demo/idle"], "{run}");
         assert_eq!(run["evicted"][0]["action"], "would purge");
         assert_eq!(run["evicted"][1]["action"], "would archive");
         // The last measured sizes stand in for what an eviction would free.
-        assert_eq!(run["free_bytes"], 5 * MIB);
+        assert_eq!(run["free_bytes"], 6 * MIB);
         assert_eq!(run["notice"], "would write");
         assert!(cache.exists() && lane.exists() && !f.host.notice.exists());
         assert_eq!(
@@ -741,6 +1028,15 @@ mod tests {
             assert_eq!(run["notice"], "kept: another fleetq root wrote it");
             assert_eq!(std::fs::read_to_string(&f.host.notice).unwrap(), theirs);
         }
+        // A notice that cannot be read is not known to be ours either.
+        std::fs::remove_file(&f.host.notice).unwrap();
+        std::fs::create_dir(&f.host.notice).unwrap();
+        f.free.store(20 * MIB, Ordering::SeqCst);
+        assert_eq!(
+            f.gc(&p, &[], false)["notice"],
+            "kept: another fleetq root wrote it"
+        );
+        assert!(f.host.notice.is_dir());
     }
 
     #[test]
@@ -758,6 +1054,7 @@ mod tests {
             last_used_ms: now - idle_days * DAY,
             pinned,
             state: State::Live,
+            removing: false,
             setup: Vec::new(),
             results: Vec::new(),
         };
@@ -864,54 +1161,33 @@ this file when it is.
     }
 
     #[test]
-    fn archives_past_their_age_or_over_the_budget_are_purged_oldest_first() {
+    fn only_superseded_archives_are_purged_for_age_or_budget_oldest_first() {
         let f = Fixture::new();
-        let now = wall_ms();
-        // Oldest to newest; 1 MiB each.
-        for (stamp, age_days, workspace) in [
-            ("a", 40, "demo/one"),
-            ("b", 20, "demo/one"),
-            ("c", 10, "demo/kept"),
-            ("d", 5, "demo/two"),
-            ("e", 1, "demo/two"),
-        ] {
-            let key = format!("{workspace}-{stamp}.tar.zst");
-            let file = f.store.archive_file(&key);
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(&file, vec![0u8; MIB as usize]).unwrap();
-            f.store
-                .update(|r| {
-                    r.archives.insert(
-                        key.clone(),
-                        Archive {
-                            workspace: workspace.into(),
-                            path: format!("/gone/{workspace}"),
-                            bytes: MIB,
-                            created_ms: now - age_days * DAY,
-                            owner: "pane=a".into(),
-                            base: None,
-                            anchor: None,
-                        },
-                    );
-                    Ok(())
-                })
-                .unwrap();
+        // demo/one is archived as `b`, so `a` is superseded. demo/two is live again, so
+        // both its archives are superseded. demo/kept is pinned.
+        let a = add_archive(&f, "demo/one", "a", 40);
+        let b = add_archive(&f, "demo/one", "b", 35);
+        add_archive(&f, "demo/kept", "c", 10);
+        let d = add_archive(&f, "demo/two", "d", 5);
+        let e = add_archive(&f, "demo/two", "e", 1);
+        for name in ["demo/one", "demo/two", "demo/kept"] {
+            f.add(name, Kind::Lane, "pane=a", 0);
         }
-        f.add("demo/kept", Kind::Lane, "pane=a", 0);
-        f.store
-            .update(|r| {
-                r.workspaces.get_mut("demo/kept").unwrap().pinned = true;
-                Ok(())
-            })
-            .unwrap();
+        set(&f, "demo/one", |w| {
+            w.state = State::Archived {
+                archive: "demo/one-b.tar.zst".into(),
+            }
+        });
+        set(&f, "demo/kept", |w| w.pinned = true);
         let mut p = policy();
         p.archive_max_age_ms = 30 * DAY;
-        p.archive_budget = 3 * MIB;
+        p.archive_budget = MIB;
         let run = f.gc(&p, &[], false);
-        // `a` for its age; then four remain over a budget of three, and the oldest goes.
+        // `a` for its age. Then b, d and e are over the budget: `d` is the oldest that is
+        // superseded and past min_age. `b` is past the age and over the budget too, and stays.
         assert_eq!(
             names(&run["archives_purged"]),
-            ["demo/one@a", "demo/one@b"],
+            ["demo/one@a", "demo/two@d"],
             "{run}"
         );
         assert!(run["archives_purged"][0]["reason"]
@@ -922,26 +1198,317 @@ this file when it is.
             .as_str()
             .unwrap()
             .contains("budget"));
-        let left: Vec<String> = f.store.load().unwrap().archives.into_keys().collect();
+        assert!(!a.exists() && !d.exists() && b.exists() && e.exists());
         assert_eq!(
-            left,
-            [
-                "demo/kept-c.tar.zst",
-                "demo/two-d.tar.zst",
-                "demo/two-e.tar.zst"
-            ]
+            reason(&run, "demo/one@b"),
+            "the only copy of demo/one: restore it, or purge it by name"
         );
-        assert!(!f.store.archive_file("demo/one-a.tar.zst").exists());
-        assert!(f.store.archive_file("demo/two-d.tar.zst").exists());
-        // A pinned workspace keeps its archive even over the budget.
-        p.archive_budget = 2 * MIB;
-        let run = f.gc(&p, &[], false);
-        assert_eq!(names(&run["archives_purged"]), ["demo/two@d"], "{run}");
         assert_eq!(reason(&run, "demo/kept@c"), "pinned");
+        assert_eq!(reason(&run, "demo/two@e"), "made 1d ago, inside min_age 3d");
         assert_eq!(
             names(&archives(&f.store, &[]).unwrap()["archives"]),
-            ["demo/kept@c", "demo/two@e"]
+            ["demo/one@b", "demo/kept@c", "demo/two@e"]
         );
+    }
+
+    #[test]
+    fn a_pinned_workspaces_archives_do_not_count_against_the_budget() {
+        let f = Fixture::new();
+        add_archive(&f, "demo/kept", "p1", 10);
+        add_archive(&f, "demo/kept", "p2", 9);
+        let spare = add_archive(&f, "demo/two", "s", 10);
+        for name in ["demo/two", "demo/kept"] {
+            f.add(name, Kind::Lane, "pane=a", 0);
+        }
+        set(&f, "demo/kept", |w| w.pinned = true);
+        let mut p = policy();
+        // The pinned archives alone are over this; the one unpinned archive is within it.
+        p.archive_budget = MIB;
+        let run = f.gc(&p, &[], false);
+        assert_eq!(run["archives_purged"], json!([]), "{run}");
+        assert!(spare.exists());
+    }
+
+    #[test]
+    fn gc_never_purges_the_archive_it_made_and_stops_archiving_when_the_budget_is_full() {
+        let f = Fixture::new();
+        let first = f.add("demo/first", Kind::Lane, "pane=a", 30);
+        let second = f.add("demo/second", Kind::Lane, "pane=a", 20);
+        f.free.store(0, Ordering::SeqCst);
+        let mut p = policy();
+        // Any archive at all is over this budget.
+        p.archive_budget = 1;
+        p.floor = Some(MIB);
+        let run = f.gc(&p, &[], false);
+        assert_eq!(names(&run["evicted"]), ["demo/first"], "{run}");
+        assert_eq!(run["archives_purged"], json!([]), "{run}");
+        assert!(!first.exists() && second.exists());
+        assert!(
+            reason(&run, "demo/second").contains("archive budget is full"),
+            "{run}"
+        );
+        // Run after run, over the budget and past every age: the archive is still the
+        // only copy of the lane, so it stays and the lane can be restored.
+        p.archive_max_age_ms = 0;
+        p.min_age_ms = 0;
+        let run = f.gc(&p, &[], false);
+        assert_eq!(run["archives_purged"], json!([]), "{run}");
+        let registry = f.store.load().unwrap();
+        let State::Archived { archive } = &registry.workspaces["demo/first"].state else {
+            panic!("demo/first lost its archive: {registry:?}");
+        };
+        assert!(f.store.archive_file(archive).exists());
+        assert!(second.exists());
+        // The notice says why GC is stuck.
+        let text = std::fs::read_to_string(&f.host.notice).unwrap();
+        assert!(text.contains("archive budget is full"), "{text}");
+        assert!(text.contains("the only copy of demo/first"), "{text}");
+    }
+
+    #[test]
+    fn a_workspace_used_while_gc_runs_is_spared() {
+        let mut f = Fixture::new();
+        f.add("cache/first", Kind::Cache, "pane=a", 20);
+        let lane = f.add("demo/next", Kind::Lane, "pane=a", 10);
+        // A job uses the lane while GC is busy with the cache: seen by the free-disk
+        // probe that follows the first eviction.
+        let (store, probes) = (f.store.clone(), Arc::new(AtomicU64::new(0)));
+        f.host.free = Box::new(move || {
+            if probes.fetch_add(1, Ordering::SeqCst) == 2 {
+                store.update(|r| {
+                    r.workspaces.get_mut("demo/next").unwrap().last_used_ms = wall_ms();
+                    Ok(())
+                })?;
+            }
+            Ok(0)
+        });
+        let run = f.gc(&policy(), &[], false);
+        assert_eq!(names(&run["evicted"]), ["cache/first"], "{run}");
+        assert_eq!(reason(&run, "demo/next"), "used 0s ago, inside min_age 3d");
+        assert!(lane.exists());
+    }
+
+    #[test]
+    fn a_pin_that_lands_while_gc_waits_for_an_archive_is_honoured() {
+        let f = Fixture::new();
+        let file = add_archive(&f, "demo/two", "old", 40);
+        f.add("demo/two", Kind::Lane, "pane=a", 0);
+        // GC decides to purge, then waits for the registry lock held here.
+        let registry = flock(&f.store.root().join(REGISTRY_LOCK), libc::LOCK_EX)
+            .unwrap()
+            .unwrap();
+        let (store, notice) = (f.store.clone(), f.host.notice.clone());
+        let gc = std::thread::spawn(move || {
+            let host = Host {
+                free: Box::new(|| Ok(u64::MAX)),
+                device: Box::new(|_| Some(1)),
+                notice,
+            };
+            let call = Call {
+                op: Op::Gc {
+                    dry_run: false,
+                    scheduled: false,
+                },
+                held: Vec::new(),
+                env: Default::default(),
+                policy: policy(),
+            };
+            run(&store, &call, false, &host).unwrap()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let mut pinned = f.store.load().unwrap();
+        pinned.workspaces.get_mut("demo/two").unwrap().pinned = true;
+        crate::native::atomic_json(&f.store.root().join(REGISTRY), &pinned).unwrap();
+        drop(registry);
+        let run = gc.join().unwrap();
+        assert_eq!(run["archives_purged"], json!([]), "{run}");
+        assert_eq!(reason(&run, "demo/two@old"), "pinned");
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn gc_stops_once_what_it_freed_covers_the_shortfall_even_if_free_disk_does_not_rise() {
+        let f = Fixture::new();
+        let caches: Vec<PathBuf> = ["a", "b", "c"]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| f.add(&format!("cache/{n}"), Kind::Cache, "pane=a", 30 - i as u64))
+            .collect();
+        let mut p = policy();
+        p.high_water = 100 * MIB;
+        // 3 MiB short, and the figure never moves (a volume snapshot keeps the blocks).
+        f.free.store(p.high_water - 3 * MIB, Ordering::SeqCst);
+        let run = f.gc(&p, &[], false);
+        assert_eq!(names(&run["evicted"]), ["cache/a", "cache/b"], "{run}");
+        assert!(caches[2].exists(), "GC went on past the shortfall");
+    }
+
+    #[test]
+    fn a_workspace_on_another_volume_is_spared() {
+        let mut f = Fixture::new();
+        let far = f.add("demo/elsewhere", Kind::Lane, "pane=a", 30);
+        let near = f.add("demo/here", Kind::Lane, "pane=a", 20);
+        f.host.device = Box::new(|path| Some(u64::from(path.ends_with("elsewhere"))));
+        f.free.store(0, Ordering::SeqCst);
+        let run = f.gc(&policy(), &[], false);
+        assert_eq!(names(&run["evicted"]), ["demo/here"], "{run}");
+        assert!(reason(&run, "demo/elsewhere").starts_with("on another volume"));
+        assert!(far.exists() && !near.exists());
+    }
+
+    #[test]
+    fn one_gc_runs_on_a_root_at_a_time() {
+        let f = Fixture::new();
+        let cache = f.add("cache/idle", Kind::Cache, "pane=a", 30);
+        f.free.store(0, Ordering::SeqCst);
+        let running = flock(&f.store.root().join(GC_LOCK), libc::LOCK_EX | libc::LOCK_NB)
+            .unwrap()
+            .unwrap();
+        let call = Call {
+            op: Op::Gc {
+                dry_run: false,
+                scheduled: false,
+            },
+            held: Vec::new(),
+            env: Default::default(),
+            policy: policy(),
+        };
+        let second = run(&f.store, &call, false, &f.host);
+        assert_eq!(
+            second.unwrap_err().to_string(),
+            "GC is already running on this host"
+        );
+        assert!(cache.exists());
+        // A dry run only looks, so it need not wait.
+        assert_eq!(
+            names(&f.gc(&policy(), &[], true)["evicted"]),
+            ["cache/idle"]
+        );
+        drop(running);
+        assert_eq!(
+            names(&f.gc(&policy(), &[], false)["evicted"]),
+            ["cache/idle"]
+        );
+    }
+
+    #[test]
+    fn a_run_reports_what_it_did_when_the_notice_or_the_probe_fails() {
+        let mut f = Fixture::new();
+        let cache = f.add("cache/idle", Kind::Cache, "pane=a", 30);
+        f.add("cache/kept", Kind::Cache, "pane=a", 20);
+        set(&f, "cache/kept", |w| w.pinned = true);
+        // The notice cannot be written (its directory is a file), and the probe fails
+        // after its first answer: what a full disk does.
+        std::fs::create_dir_all(f.top.join("home")).unwrap();
+        std::fs::write(f.top.join("home/fleetq"), "").unwrap();
+        let probes = AtomicU64::new(0);
+        f.host.free = Box::new(move || match probes.fetch_add(1, Ordering::SeqCst) {
+            0 => Ok(0),
+            _ => anyhow::bail!("statvfs: input/output error"),
+        });
+        let mut p = policy();
+        p.floor = Some(MIB);
+        let run = f.gc(&p, &[], false);
+        assert_eq!(names(&run["evicted"]), ["cache/idle"], "{run}");
+        assert!(!cache.exists());
+        assert_eq!(run["notice"], "failed");
+        let errors: Vec<&str> = run["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e.as_str().unwrap())
+            .collect();
+        assert!(
+            errors.iter().any(|e| e.starts_with("reading free disk")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.starts_with("the NEEDS-DISK notice")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_eviction_is_archived_not_live_and_the_next_run_finishes_it() {
+        let f = Fixture::new();
+        let lane = f.add("demo/idle", Kind::Lane, "pane=a", 30);
+        let w = f.store.load().unwrap().workspaces["demo/idle"].clone();
+        // The lane's directory cannot be unlinked: the removal fails part way.
+        let parent = lane.parent().unwrap();
+        let locked = std::fs::Permissions::from_mode(0o555);
+        std::fs::set_permissions(parent, locked).unwrap();
+        let failed = archive_lane(&f.store, &w, archive::UNTRACKED_CAP);
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(failed.is_err());
+        let now = f.store.load().unwrap().workspaces["demo/idle"].clone();
+        assert!(
+            matches!(now.state, State::Archived { .. }) && now.removing,
+            "a half-removed lane must not read as live: {now:?}"
+        );
+        assert!(lane.exists());
+        f.gc(&policy(), &[], false);
+        assert!(!lane.exists(), "the next run finishes the removal");
+        assert!(!f.store.load().unwrap().workspaces["demo/idle"].removing);
+        // Without the mark, a directory at an archived lane's path is someone's: it stays.
+        std::fs::create_dir_all(lane.join("theirs")).unwrap();
+        f.gc(&policy(), &[], false);
+        assert!(lane.join("theirs").exists());
+    }
+
+    #[test]
+    fn an_adopted_lane_someone_still_edits_is_spared() {
+        let f = Fixture::new();
+        // Registered long ago and never used through fleetq, but a file in it is new.
+        let edited = f.add("demo/edited", Kind::Adopted, UNKNOWN_OWNER, 60);
+        let idle = f.add("demo/idle", Kind::Adopted, UNKNOWN_OWNER, 60);
+        std::fs::create_dir_all(edited.join("src")).unwrap();
+        std::fs::write(edited.join("src/wip.rs"), "").unwrap();
+        backdate(&edited, wall_ms() - 60 * DAY);
+        set_modified(&edited.join("src/wip.rs"), wall_ms() - 2 * DAY);
+        f.free.store(0, Ordering::SeqCst);
+        let run = f.gc(&policy(), &[], false);
+        assert_eq!(names(&run["evicted"]), ["demo/idle"], "{run}");
+        assert_eq!(
+            reason(&run, "demo/edited"),
+            "a file in it changed 2d ago, inside adopted_min_age 14d"
+        );
+        assert!(edited.exists() && !idle.exists());
+    }
+
+    #[test]
+    fn a_kind_from_a_newer_fleetq_is_kept_and_never_evicted() {
+        let f = Fixture::new();
+        let path = f.add("demo/odd", Kind::Lane, "pane=a", 30);
+        let file = f.store.root().join(REGISTRY);
+        let text = std::fs::read_to_string(&file)
+            .unwrap()
+            .replace("\"kind\":\"lane\"", "\"kind\":\"snapshot\"");
+        std::fs::write(&file, text).unwrap();
+        assert_eq!(
+            f.store.load().unwrap().workspaces["demo/odd"].kind,
+            Kind::Unknown
+        );
+        f.free.store(0, Ordering::SeqCst);
+        let run = f.gc(&policy(), &[], false);
+        assert_eq!(reason(&run, "demo/odd"), "a kind this fleetq does not know");
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn a_checkout_with_linked_worktrees_is_in_use() {
+        let f = Fixture::new();
+        let lane = f.add("demo/main", Kind::Lane, "pane=a", 30);
+        sh(&lane, "git worktree add -q ../main-wt HEAD 2>/dev/null");
+        backdate(&lane, wall_ms() - 30 * DAY);
+        f.free.store(0, Ordering::SeqCst);
+        let run = f.gc(&policy(), &[], false);
+        assert_eq!(
+            reason(&run, "demo/main"),
+            "in use: it has linked git worktrees"
+        );
+        assert!(lane.exists());
     }
 
     /// A legacy lane root under a home: lanes `a` and `b` (git checkouts), `c` (no git),
@@ -998,6 +1565,7 @@ this file when it is.
             last_used_ms: 42,
             pinned: false,
             state: State::Live,
+            removing: false,
             setup: Vec::new(),
             results: Vec::new(),
         };

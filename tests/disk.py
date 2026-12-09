@@ -16,7 +16,7 @@ from checks import check, git, result_when  # noqa: E402
 BULK = 3_000_000
 
 
-def config(remote_bin, far_disk="", top=""):
+def config(remote_bin, far_disk="", top="disk_gc = true"):
     return f"""disk_scan_interval = "200ms"
 {top}
 [[hosts]]
@@ -214,16 +214,16 @@ def test_clean_and_restore(f, repo, far_lane, here_lane, remote_home, local):
     assert "purged" in swept and "freed" in swept and swept.rstrip().endswith("GiB"), swept
     assert not far_lane.exists() and here_lane.exists(), swept
     assert one(workspaces(f), "far", "demo/l1")["state"] == "purged"
-    # A job reuses the purged lane; the next archive and an older one are both reachable.
+    # A job sent to an archived lane gets the lane back first, and no archive is left behind.
     finished(f, lane_job(f, repo, "echo one > one.txt", labels=["far", "pane=alpha"]))
-    first = json.loads(cli(f, "clean", "demo/l1", "--host", "far").stdout)["cleaned"][0]
-    finished(f, lane_job(f, repo, "echo two > two.txt", labels=["far", "pane=alpha"]))
-    names = {w["name"]: w for w in workspaces(f, "--host", "far")}
-    stamp = first["archive"][len("demo/l1-"):-len(".tar.zst")]
-    assert names[f"demo/l1@{stamp}"]["kind"] == "archive" and names["demo/l1"]["state"] == "live", names
+    json.loads(cli(f, "clean", "demo/l1", "--host", "far").stdout)["cleaned"][0]
+    assert not far_lane.exists()
+    finished(f, lane_job(f, repo, "true", labels=["far", "pane=alpha"]))
+    rows = workspaces(f, "--host", "far")
+    assert one(rows, "far", "demo/l1")["state"] == "live" and not [w for w in rows if w["kind"] == "archive"], rows
+    assert json.loads(cli(f, "archives", "--host", "far").stdout)["archives"] == []
     cli(f, "clean", "demo/l1", "--host", "far", "--purge")
-    assert not [w for w in workspaces(f, "--host", "far") if w["kind"] == "archive"]
-    print("PASS: an archive stays listed under its own name after a job reuses the lane, until purged", flush=True)
+    print("PASS: a job sent to an archived lane gets it restored first, and no archive is left behind", flush=True)
 
     own = json.loads(cli(f, "clean", "--mine", "--session", "sess-b").stdout)
     assert [c["action"] for c in own["cleaned"] if c["name"] == "demo/l1"] == ["archived"], own
@@ -279,8 +279,8 @@ def test_gc(f, repo, far_lane, remote_home, adopted=None):
     assert all(path.exists() for path in lanes.values())
 
     # Free disk can never reach this high-water mark, so GC evicts everything idle for a second.
-    def far_policy(extra="", top=""):
-        f.configure(extra=config(BIN, 'disk_high_water = "900000000GiB"\nmin_age = "1s"\n' + extra, top),
+    def far_policy(extra="", top="disk_gc = true"):
+        f.configure(extra=config(BIN, 'disk_high_water = "900000000GiB"\nmin_age = "1s"\nadopted_min_age = "1s"\n' + extra, top),
                     queues='["10s", "30s"]', cap="1GiB", runners=3)
         f.rpc("reload")
     # With the daemon's own GC off, a dry run shows the plan and nothing moves.
@@ -291,6 +291,10 @@ def test_gc(f, repo, far_lane, remote_home, adopted=None):
     assert {e["action"] for e in plan["evicted"]} <= {"would archive", "would purge"}, plan
     time.sleep(1)
     assert all(path.exists() for path in lanes.values()), "disk_gc = false, yet GC ran"
+    # A daemon on a state directory of its own (this one) does not run GC unless told to.
+    far_policy(top="")
+    time.sleep(1.5)
+    assert all(path.exists() for path in lanes.values()), "GC ran by default on a non-standard state directory"
     far_policy()
     until("GC archives the idle lanes on its own",
           lambda: all(one(workspaces(f), "far", n)["state"] == "archived" for n in lanes))
