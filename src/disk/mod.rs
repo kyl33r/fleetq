@@ -35,6 +35,10 @@ const TOMBSTONE_MS: u64 = 30 * 24 * 3_600_000;
 /// How long a job waits for a clean or restore that holds its workspace before it goes
 /// back to the queue. `FLEETQ_HOLD_WAIT` (a duration such as `30s`) overrides it.
 const HOLD_WAIT: Duration = Duration::from_secs(600);
+/// How long a listing or scan looks at a lock before calling the workspace held.
+const PROBE_PATIENCE: Duration = Duration::from_millis(30);
+/// How long a clean, restore or pin tries for a lock before calling the workspace held.
+const TAKE_PATIENCE: Duration = Duration::from_millis(300);
 fn hold_wait() -> Duration {
     std::env::var("FLEETQ_HOLD_WAIT")
         .ok()
@@ -322,21 +326,34 @@ impl Store {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+    /// Try for `name`'s lock for up to `patience`. A lock just released can still look
+    /// held for a moment: a child process forked while it was held keeps the descriptor
+    /// until it execs.
+    fn try_lock(&self, name: &str, mode: libc::c_int, patience: Duration) -> Result<Option<File>> {
+        let deadline = Instant::now() + patience;
+        loop {
+            let got = flock(&self.lock_path(name), mode | libc::LOCK_NB)?;
+            if got.is_some() || Instant::now() >= deadline {
+                return Ok(got);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
     /// Probe or take `name` exclusively; `None` while anyone holds it. A caller that
     /// does not hold the registry lock can lose to a listing's probe: see `take`.
     fn hold_exclusive(&self, name: &str) -> Result<Option<File>> {
-        flock(&self.lock_path(name), libc::LOCK_EX | libc::LOCK_NB)
+        self.try_lock(name, libc::LOCK_EX, PROBE_PATIENCE)
     }
     /// Take `name` for a clean or restore; `None` while a job (or another clean) holds it.
     /// Under the registry lock, so a listing's probe is never mistaken for a holder.
     fn take(&self, name: &str) -> Result<Option<File>> {
         let _registry = flock(&self.root.join(REGISTRY_LOCK), libc::LOCK_EX)?;
-        self.hold_exclusive(name)
+        self.try_lock(name, libc::LOCK_EX, TAKE_PATIENCE)
     }
     /// Hold `name` against clean without waiting; `None` while a clean or restore has it.
     pub(crate) fn share(&self, name: &str) -> Result<Option<File>> {
         let _registry = flock(&self.root.join(REGISTRY_LOCK), libc::LOCK_EX)?;
-        flock(&self.lock_path(name), libc::LOCK_SH | libc::LOCK_NB)
+        self.try_lock(name, libc::LOCK_SH, TAKE_PATIENCE)
     }
     pub fn archive_file(&self, key: &str) -> PathBuf {
         self.root.join(ARCHIVES).join(key)
@@ -762,7 +779,7 @@ pub fn run(root: &Path, call: &Call) -> Result<Value> {
             };
             // A clean that holds the workspace has already read its pin: say so instead
             // of setting a pin that would come too late.
-            let free = flock(&store.lock_path(name), libc::LOCK_SH | libc::LOCK_NB)?;
+            let free = store.try_lock(name, libc::LOCK_SH, TAKE_PATIENCE)?;
             ensure!(free.is_some(), "{name} is being cleaned or restored");
             w.pinned = *pinned;
             Ok(json!({"name": name, "pinned": pinned}))
