@@ -52,9 +52,14 @@ pub fn read_paused(local_dir: &Path) -> Option<(bool, Option<u8>)> {
 /// the memory pool gets a directory of its own: the killed run's may still be there,
 /// with logs that never came back and a supervisor that is still cleaning up.
 pub fn remote_dir(root: &str, id: &str, rerun: u32) -> String {
+    format!("{root}/jobs/{}", run_dir_name(id, rerun))
+}
+/// The name of a run's directory on its host, which is also what the host's workspace
+/// registry calls it (`job/<name>`).
+pub fn run_dir_name(id: &str, rerun: u32) -> String {
     match rerun {
-        0 => format!("{root}/jobs/{id}"),
-        n => format!("{root}/jobs/{id}.rerun-{n}"),
+        0 => id.to_string(),
+        n => format!("{id}.rerun-{n}"),
     }
 }
 

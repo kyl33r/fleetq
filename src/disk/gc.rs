@@ -1054,6 +1054,18 @@ mod tests {
     }
 
     #[test]
+    fn gc_never_evicts_the_directory_of_a_live_rerun() {
+        let f = Fixture::new();
+        f.free.store(0, Ordering::SeqCst);
+        let live = f.add("job/j9.rerun-1", Kind::Job, "pane=a", 10);
+        let idle = f.add("job/gone.rerun-1", Kind::Job, "pane=a", 10);
+        // The daemon holds a rerun under the name of its own directory.
+        let run = f.gc(&policy(), &["job/j9.rerun-1"], false);
+        assert_eq!(names(&run["evicted"]), ["job/gone.rerun-1"], "{run}");
+        assert!(live.exists() && !idle.exists());
+    }
+
+    #[test]
     fn gc_never_touches_what_is_in_use_pinned_or_recent() {
         let f = Fixture::new();
         f.free.store(0, Ordering::SeqCst);

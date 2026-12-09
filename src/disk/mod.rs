@@ -1749,6 +1749,12 @@ mod tests {
         assert_eq!(row(&listed, "job/j1.rerun-1")["in_use"], true);
         assert_eq!(row(&listed, "job/j1")["in_use"], false);
         rerun.end().unwrap();
+        // A scan of the host finds that directory under the same name.
+        let before = listed["workspaces"].as_array().map(Vec::len);
+        call(&root, Op::Scan {});
+        let scanned = call(&root, Op::List { owners: vec![] });
+        assert_eq!(scanned["workspaces"].as_array().map(Vec::len), before);
+        assert_eq!(row(&scanned, "job/j1.rerun-1")["kind"], "job");
         let after = call(&root, Op::List { owners: vec![] });
         assert_eq!(row(&after, "demo/l1")["in_use"], false);
         assert!(

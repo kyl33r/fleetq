@@ -856,6 +856,31 @@ mod tests {
     }
 
     #[test]
+    fn a_host_takes_disk_and_memory_keys_together() {
+        let raw: crate::config::FileConfig = toml::from_str(
+            r#"
+[[hosts]]
+name = "box"
+min_free_disk = "15GiB"
+disk_high_water = "40GiB"
+min_age = "2d"
+archive_budget = "10GiB"
+memory_mode = "shared"
+pool = "28GiB"
+headroom = "4GiB"
+high_water = 0.9
+max_pause = "5m"
+kill_requeue = false
+"#,
+        )
+        .unwrap();
+        let cfg = crate::config::Config::resolve(raw, 8, 32 << 30).unwrap();
+        let h = &cfg.hosts[0];
+        assert!(h.shared() && h.max_pause_ms() == 300_000);
+        assert_eq!(h.disk_policy().unwrap().floor, Some(15 << 30));
+    }
+
+    #[test]
     fn shell_words_are_quoted_for_the_remote_shell() {
         assert_eq!(shell_word("fleetq"), "fleetq");
         assert_eq!(

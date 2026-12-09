@@ -140,8 +140,19 @@ fn held_on(jobs: &[Job], h: &crate::hosts::HostConfig) -> Vec<String> {
             // A finished job's directory on its host is kept on purpose when its logs
             // could not be fetched: it stays as long as the daemon knows the job.
             let ran_here = j.host.as_ref() == Some(&h.name);
-            let dir = (ran_here || h.is_local()).then(|| crate::disk::job_name(&j.id));
-            lane.into_iter().chain(cache).chain(dir)
+            // On a remote host each run after a kill by the memory pool has a directory
+            // of its own, beside the killed runs' directories.
+            let reruns = if ran_here && !h.is_local() {
+                j.memory.pool_requeues
+            } else {
+                0
+            };
+            let dirs = (0..=reruns)
+                .filter(|_| ran_here || h.is_local())
+                .map(|n| crate::disk::job_name(&crate::remote::run_dir_name(&j.id, n)));
+            lane.into_iter()
+                .chain(cache)
+                .chain(dirs.collect::<Vec<_>>())
         })
         .collect()
 }
@@ -379,6 +390,16 @@ mod tests {
         // This machine also keeps the directory of every job it still serves.
         let here = crate::hosts::HostConfig::local("here", 1);
         assert_eq!(held_on(&jobs, &here), ["job/run", "job/done", "job/wait"]);
+        // A run after a kill by the memory pool has its own directory on its host. It
+        // is held under that name, with the killed run's directory beside it.
+        let mut rerun = check_job("run", JobState::Running, Some("mini"), None);
+        rerun.memory.pool_requeues = 2;
+        let held = held_on(std::slice::from_ref(&rerun), &mini);
+        assert_eq!(
+            held[held.len() - 3..],
+            ["job/run", "job/run.rerun-1", "job/run.rerun-2"]
+        );
+        assert_eq!(held_on(&[rerun], &here), ["job/run"]);
     }
 
     #[test]
