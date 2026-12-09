@@ -795,13 +795,10 @@ mod tests {
         assert_eq!(Native.status(pid).unwrap(), native::PROCESS_STOPPED);
         hold(dir.path(), false, &mut tree, false).unwrap();
         assert_ne!(Native.status(pid).unwrap(), native::PROCESS_STOPPED);
-        let mut guard = GroupGuard {
-            pid,
-            tree: Some(tree),
-            armed: true,
-        };
-        guard.cleanup(Duration::from_secs(5)).unwrap();
-        guard.reap().unwrap();
+        tree.kill().unwrap();
+        // Wait for this child only. `GroupGuard::reap` also reaps every other exited
+        // child of the test process, the sleepers of the tests beside this one included.
+        unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
     }
 
     #[test]
