@@ -129,18 +129,45 @@ struct RunClock {
     pauses: Pauses,
 }
 
-/// Apply the pool's pause or resume: stop or continue the tree. For a remote job, leave
-/// the request where its helper reads it; the host's supervisor stops the tree there.
-fn hold(dir: &Path, relay: bool, tree: &mut ProcessTree, paused: bool) -> Result<()> {
+/// What the daemon last asked about pausing: `P` and a digit pauses under that request
+/// number, `R` resumes. A request may arrive split over two reads.
+#[derive(Default)]
+struct PauseWish {
+    /// The request the job is to be paused under; None: it is to run.
+    seq: Option<u8>,
+    after_p: bool,
+}
+impl PauseWish {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            match b {
+                b'0'..=b'9' if self.after_p => self.seq = Some(b - b'0'),
+                b'R' => self.seq = None,
+                _ => {}
+            }
+            self.after_p = b == b'P';
+        }
+    }
+}
+
+/// Apply the pool's pause (under request `seq`) or resume: stop or continue the tree.
+/// For a remote job, leave the request where its helper reads it; the host's
+/// supervisor stops the tree there.
+fn hold(dir: &Path, relay: bool, tree: &mut ProcessTree, seq: Option<u8>) -> Result<()> {
     let request = dir.join(crate::remote::PAUSE_REQUEST);
-    match (relay, paused) {
-        (true, true) => std::fs::write(request, b"")?,
-        (true, false) => match std::fs::remove_file(request) {
+    match (relay, seq) {
+        (true, Some(seq)) => {
+            // Whole or absent: the helper must not read half a request.
+            let temp = request.with_extension("tmp");
+            std::fs::write(&temp, seq.to_string())?;
+            std::fs::rename(temp, request)?;
+        }
+        (true, None) => match std::fs::remove_file(request) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
             _ => {}
         },
-        (false, true) => tree.pause(),
-        (false, false) => tree.resume()?,
+        (false, Some(_)) => tree.pause(),
+        (false, None) => tree.resume()?,
     }
     Ok(())
 }
@@ -194,22 +221,22 @@ enum Root {
     Exited,
     Reaped,
 }
-/// Whether a `waitid(WEXITED)` report means the root is gone. macOS also reports a
-/// stopped child there (`CLD_STOPPED`). A root that stopped by itself is taken for gone
-/// and its job torn down, as always; a root the memory pool stopped is only paused.
-fn root_gone(reported: bool, si_code: libc::c_int, pool_stopped: bool) -> bool {
-    let exit = matches!(
-        si_code,
-        libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED
-    );
-    reported && (exit || !pool_stopped)
+/// Whether a `waitid(WEXITED)` report is of an exit. macOS also reports a stopped child
+/// there (`CLD_STOPPED`): the root of a job a memory pool paused, or one that stopped
+/// itself. Neither is gone; a root taken for gone is never killed or reaped.
+fn exited(reported: bool, si_code: libc::c_int) -> bool {
+    reported
+        && matches!(
+            si_code,
+            libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED
+        )
 }
 fn reported(info: &libc::siginfo_t) -> bool {
     // SAFETY: waitid filled `info` for a child, or left it zeroed.
     unsafe { info.si_pid() != 0 }
 }
 /// WNOWAIT leaves an exited root unreaped, so its PID and PGID stay pinned.
-fn root_state(pid: i32, pool_stopped: bool) -> Root {
+fn root_state(pid: i32) -> Root {
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     let rc = unsafe {
         libc::waitid(
@@ -225,7 +252,7 @@ fn root_state(pid: i32, pool_stopped: bool) -> Root {
         } else {
             Root::Running
         }
-    } else if root_gone(reported(&info), info.si_code, pool_stopped) {
+    } else if exited(reported(&info), info.si_code) {
         Root::Exited
     } else {
         Root::Running
@@ -236,8 +263,6 @@ struct GroupGuard<H: Host = Native> {
     pid: i32,
     tree: Option<ProcessTree<H>>,
     armed: bool,
-    /// The memory pool holds the tree stopped, so a stopped root is not a gone root.
-    pool_stopped: bool,
 }
 struct Reaped {
     status: libc::c_int,
@@ -247,9 +272,9 @@ impl<H: Host> GroupGuard<H> {
     /// Kill and confirm the tree within `limit`. Never hangs: an unresolved
     /// identity yields Err naming it rather than an endless retry.
     fn cleanup(&mut self, limit: Duration) -> Result<(), String> {
-        let (pid, tree, pool_stopped) = (self.pid, &mut self.tree, self.pool_stopped);
+        let (pid, tree) = (self.pid, &mut self.tree);
         settle(limit, || {
-            let root = root_state(pid, pool_stopped);
+            let root = root_state(pid);
             let clean = match tree.as_mut() {
                 Some(tree) => {
                     if root != Root::Running {
@@ -272,10 +297,10 @@ impl<H: Host> GroupGuard<H> {
     /// have been reused and a direct SIGKILL is safe.
     fn reap(&mut self) -> Result<Reaped, String> {
         self.armed = false;
-        if root_state(self.pid, self.pool_stopped) == Root::Reaped {
+        if root_state(self.pid) == Root::Reaped {
             return Err("command process was already reaped".into());
         }
-        if root_state(self.pid, self.pool_stopped) == Root::Running {
+        if root_state(self.pid) == Root::Running {
             unsafe { libc::kill(self.pid, libc::SIGKILL) };
         }
         let deadline = Instant::now() + REAP_LIMIT;
@@ -423,7 +448,6 @@ fn execute(dir: &Path, spec: &RunSpec) -> Result<Outcome> {
         pid,
         tree: None,
         armed: true,
-        pool_stopped: false,
     };
     let mut run = RunClock::default();
     run.pauses.budget = spec.pause_budget_ms.map(Duration::from_millis);
@@ -548,8 +572,10 @@ fn monitor(
     let mut root_exited = false;
     let mut next_sample = Duration::ZERO;
     let mut next_report = Duration::ZERO;
-    let mut want_paused = false;
-    let mut confirmed = false;
+    let mut wish = PauseWish::default();
+    // The request the tree is held under (None: it runs), and what was last confirmed.
+    let mut applied: Option<u8> = None;
+    let mut confirmed: (bool, Option<u8>) = (false, None);
     let mut hold_failing: Option<Duration> = None;
     loop {
         // `raw` is wall-clock time into the run; `elapsed` leaves out the pauses.
@@ -577,10 +603,7 @@ fn monitor(
                         "stopped by the host's memory pool at its critical mark".into(),
                     ));
                 }
-                // The last pause (P) or resume (R) is the state the daemon wants.
-                if let Some(b) = bytes.iter().rev().find(|b| matches!(b, b'P' | b'R')) {
-                    want_paused = *b == b'P';
-                }
+                wish.feed(bytes);
             }
             Err(e)
                 if matches!(
@@ -610,17 +633,23 @@ fn monitor(
                 std::io::Error::last_os_error().to_string(),
             ));
         } else {
-            root_exited = root_gone(reported(&info), info.si_code, guard.pool_stopped);
+            root_exited = exited(reported(&info), info.si_code);
         }
         if root_exited {
             guard.tree.as_mut().unwrap().mark_root_exited();
         }
-        if want_paused != pauses.paused() && reason.is_none() && !root_exited {
-            match hold(dir, spec.relay, guard.tree.as_mut().unwrap(), want_paused) {
+        // A remote job's helper is told again when only the request number changed.
+        let changed = if spec.relay {
+            wish.seq != applied
+        } else {
+            wish.seq.is_some() != applied.is_some()
+        };
+        if changed && reason.is_none() && !root_exited {
+            match hold(dir, spec.relay, guard.tree.as_mut().unwrap(), wish.seq) {
                 Ok(()) => {
                     hold_failing = None;
-                    pauses.set(want_paused, raw);
-                    guard.pool_stopped = want_paused && !spec.relay;
+                    pauses.set(wish.seq.is_some(), raw);
+                    applied = wish.seq;
                 }
                 Err(e) if hold_gave_up(&mut hold_failing, raw) => {
                     reason.get_or_insert((
@@ -631,17 +660,18 @@ fn monitor(
                 Err(_) => {}
             }
         }
-        // The daemon marks the job paused only on this confirmation. A remote job's
-        // comes from the supervisor on its host.
+        // The daemon marks the job paused only on this confirmation, which names the
+        // request it answers. A remote job's comes from the supervisor on its host.
         let stopped = if spec.relay {
             crate::remote::read_paused(dir).unwrap_or(confirmed)
         } else {
-            pauses.paused()
+            (applied.is_some(), wish.seq.filter(|_| applied.is_some()))
         };
         if stopped != confirmed {
             confirmed = stopped;
             events.push_back(serde_json::to_vec(&RunnerEvent::Paused {
-                paused: stopped,
+                paused: stopped.0,
+                seq: stopped.1,
             })?);
         }
         if raw >= next_sample && !root_exited {
@@ -857,12 +887,29 @@ mod tests {
     }
 
     #[test]
-    fn a_root_that_stopped_itself_is_gone_but_one_the_pool_stopped_is_paused() {
-        let gone = |code, pool_stopped| root_gone(true, code, pool_stopped);
-        assert!(gone(libc::CLD_STOPPED, false));
-        assert!(!gone(libc::CLD_STOPPED, true));
-        assert!(gone(libc::CLD_EXITED, true) && gone(libc::CLD_KILLED, true));
-        assert!(!root_gone(false, 0, false));
+    fn a_stopped_root_is_not_an_exited_root() {
+        assert!(!exited(true, libc::CLD_STOPPED));
+        assert!(exited(true, libc::CLD_EXITED) && exited(true, libc::CLD_KILLED));
+        assert!(!exited(false, 0));
+    }
+
+    #[test]
+    fn the_last_pause_request_wins_even_split_over_two_reads() {
+        let mut wish = PauseWish::default();
+        wish.feed(b"GP3");
+        assert_eq!(wish.seq, Some(3));
+        // A resume and a new pause in one read: paused, under the new number.
+        wish.feed(b"RP4");
+        assert_eq!(wish.seq, Some(4));
+        wish.feed(b"R");
+        assert_eq!(wish.seq, None);
+        wish.feed(b"P");
+        assert_eq!(wish.seq, None);
+        wish.feed(b"5");
+        assert_eq!(wish.seq, Some(5));
+        // A digit that follows nothing is no request.
+        wish.feed(b"R7");
+        assert_eq!(wish.seq, None);
     }
 
     #[test]
@@ -881,17 +928,17 @@ mod tests {
         let root = process_tree::enroll(&Native, pid, token);
         let mut tree = ProcessTree::new(dir.path(), root).unwrap();
         let request = dir.path().join(crate::remote::PAUSE_REQUEST);
-        hold(dir.path(), true, &mut tree, true).unwrap();
-        assert!(request.exists());
+        hold(dir.path(), true, &mut tree, Some(4)).unwrap();
+        assert_eq!(std::fs::read_to_string(&request).unwrap(), "4");
         // The helper and its ssh keep running: stopping them would stop the relay.
         assert_ne!(Native.status(pid).unwrap(), native::PROCESS_STOPPED);
-        hold(dir.path(), true, &mut tree, false).unwrap();
-        hold(dir.path(), true, &mut tree, false).unwrap();
+        hold(dir.path(), true, &mut tree, None).unwrap();
+        hold(dir.path(), true, &mut tree, None).unwrap();
         assert!(!request.exists());
         // A local job's tree is stopped where it is, and continues on resume.
-        hold(dir.path(), false, &mut tree, true).unwrap();
+        hold(dir.path(), false, &mut tree, Some(4)).unwrap();
         assert_eq!(Native.status(pid).unwrap(), native::PROCESS_STOPPED);
-        hold(dir.path(), false, &mut tree, false).unwrap();
+        hold(dir.path(), false, &mut tree, None).unwrap();
         assert_ne!(Native.status(pid).unwrap(), native::PROCESS_STOPPED);
         tree.kill().unwrap();
         // Wait for this child only. `GroupGuard::reap` also reaps every other exited
@@ -926,7 +973,6 @@ mod tests {
             pid,
             tree: Some(ProcessTree::new(dir.path(), root).unwrap()),
             armed: true,
-            pool_stopped: false,
         };
         guard.cleanup(Duration::from_secs(5)).unwrap();
         let reaped = guard.reap().unwrap();
@@ -974,7 +1020,6 @@ mod tests {
             pid,
             tree: Some(tree),
             armed: true,
-            pool_stopped: false,
         };
         let started = Instant::now();
         let cleanup = guard.cleanup(Duration::from_millis(200));

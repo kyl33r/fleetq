@@ -554,10 +554,8 @@ impl FactCache {
                     probed.insert(h.name.clone(), Instant::now());
                     let (cache, probe, out) = (cache.clone(), probe.clone(), out.clone());
                     std::thread::spawn(move || {
+                        let _out = Out(out, h.name.clone());
                         cache.set(&h.name, probe(&h));
-                        if let Ok(mut o) = out.lock() {
-                            o.remove(&h.name);
-                        }
                     });
                 }
                 std::thread::sleep(Duration::from_millis(200));
@@ -648,6 +646,17 @@ impl FactCache {
                 }
             }
         });
+    }
+}
+
+/// A host's probe is out until this drops, a probe that panics included: the host is
+/// probed again afterwards.
+struct Out(Arc<Mutex<HashSet<String>>>, String);
+impl Drop for Out {
+    fn drop(&mut self) {
+        if let Ok(mut out) = self.0.lock() {
+            out.remove(&self.1);
+        }
     }
 }
 
@@ -825,6 +834,25 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(cache.get("fast").is_some() && cache.get("slow").is_none());
+    }
+
+    #[test]
+    fn a_host_whose_probe_panicked_is_probed_again() {
+        let cache = FactCache::default();
+        cache.set_hosts(vec![HostConfig::local("box", 1)]);
+        cache.set_watched(HashSet::from(["box".to_string()]));
+        let first = std::sync::atomic::AtomicBool::new(true);
+        cache.spawn_prober_with(move |_| {
+            if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                panic!("the first probe dies");
+            }
+            Ok(Facts::default())
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while cache.get("box").is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(cache.get("box").is_some());
     }
 
     #[test]

@@ -161,7 +161,7 @@ def supervisor_freezes_clocks():
         (tmp / "spec.json").write_text(json.dumps(spec))
         supervisor = subprocess.Popen([str(BIN), "__supervise", str(tmp)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         try:
-            for byte, then in [(b"G", .2), (b"P", 1.5), (b"R", 0)]:
+            for byte, then in [(b"G", .2), (b"P1", .7), (b"RP2", .8), (b"R", 0)]:
                 supervisor.stdin.write(byte)
                 supervisor.stdin.flush()
                 time.sleep(then)
@@ -169,9 +169,10 @@ def supervisor_freezes_clocks():
             events = supervisor.stdout.read()
         finally:
             supervisor.kill()
-        # The supervisor confirms the pause and the resume, in that order.
-        confirmed = [e["paused"] for e in map(json.loads, events.splitlines()) if e["event"] == "paused"]
-        assert confirmed == [True, False], events
+        # The supervisor confirms each pause under its number. A resume and a new pause
+        # that arrive together leave the job paused, and the new request is confirmed too.
+        confirmed = [(e["paused"], e["seq"]) for e in map(json.loads, events.splitlines()) if e["event"] == "paused"]
+        assert confirmed == [(True, 1), (True, 2), (False, None)], events
         result = json.loads((tmp / "result.json").read_text())
         assert result["state"] == "succeeded", result
         assert result["paused_ms"] >= 1300 and result["elapsed_ms"] < 1000, result
@@ -189,20 +190,16 @@ def release_build_has_no_test_seam():
 
 
 def a_root_that_stops_itself(f):
-    # macOS reports a stopped child as an exited one. For a job whose root stops itself
-    # the supervisor has always taken that report at its word, and at the timeout it
-    # finds a root it cannot reap. Only a root that a memory pool stopped is read as
-    # paused; outside a pool this stays as it was, and this test pins it.
-    if sys.platform != "darwin":
-        return
+    # macOS reports a stopped child as an exited one. The supervisor used to believe
+    # it: at the timeout it could not reap the root, ended as monitoring_failed and left
+    # the stopped process behind. A stopped root is still running: the job times out
+    # and its tree is killed. Linux never made that report, and does the same.
     marker = f"stops-itself-{uuid.uuid4()}"
     stopped = f.submit(["/bin/sh", "-c", f": {marker}; kill -STOP $$; sleep 30"], timeout=500)
-    try:
-        result = f.wait(stopped, timeout=15)
-        assert result["state"] == "monitoring_failed" and "did not exit" in result["outcome"]["message"], result
-    finally:
-        subprocess.run(["pkill", "-KILL", "-f", marker])
-    print("PASS: outside a pool, a root that stops itself is handled as before on macOS", flush=True)
+    result = f.wait(stopped, timeout=15)
+    assert result["state"] == "timed_out", result
+    assert subprocess.run(["pgrep", "-f", marker], capture_output=True).returncode == 1, "the stopped root was left behind"
+    print("PASS: a job whose root stops itself times out and is cleaned up", flush=True)
 
 
 def test(f):

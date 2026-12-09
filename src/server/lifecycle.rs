@@ -43,12 +43,12 @@ impl Server {
                         self.jobs[i].stats = stats;
                         r.log_truncated = [stdout_truncated, stderr_truncated];
                     }
-                    RunnerEvent::Paused { paused } => confirmations.push(paused),
+                    RunnerEvent::Paused { paused, seq } => confirmations.push((paused, seq)),
                 }
             }
             let exited = r.child.try_wait()?;
-            for paused in confirmations {
-                self.pause_confirmed(i, paused)?;
+            for (paused, seq) in confirmations {
+                self.pause_confirmed(i, paused, seq)?;
             }
             if let Some(status) = exited {
                 let mut quarantine = false;
@@ -119,10 +119,6 @@ impl Server {
                             pool_failed = true;
                         }
                     }
-                } else if let Some(why) = self.jobs[i].memory.pool_fail.clone().filter(|_| by_pool)
-                {
-                    outcome.message = Some(why);
-                    pool_failed = true;
                 }
                 if pool_failed {
                     self.log_failure(i, &outcome, "final");
@@ -167,7 +163,6 @@ impl Server {
                 j.memory.paused = None;
                 j.memory.pause_request = None;
                 j.memory.pool_kill = false;
-                j.memory.pool_fail = None;
                 self.store.save(&j)?;
                 self.jobs[i] = j;
                 self.runners.remove(&id);
@@ -203,6 +198,7 @@ impl Server {
         j.helper_token = None;
         j.memory.mode = None;
         j.memory.paused = None;
+        j.memory.unpausable = false;
         self.store.save(&j)?;
         self.jobs[i] = j;
         Ok(())
@@ -258,6 +254,7 @@ impl Server {
         j.helper_token = None;
         j.memory.mode = None;
         j.memory.paused = None;
+        j.memory.unpausable = false;
         j.memory.pool_kill = false;
         self.store.save(&j)?;
         self.jobs[i] = j;

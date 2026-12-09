@@ -517,7 +517,14 @@ fn claim_for_job(job_dir: &Path, spec: &RunSpec, wait: Duration) -> Result<Optio
         setup: Vec::new(),
         results: Vec::new(),
     };
-    let mut used = vec![blank(job_name(&spec.id), Kind::Job, job_dir)];
+    // Named after the directory, which is what a scan of the host finds: a rerun's is
+    // not the bare job id.
+    let dir_name = job_dir.file_name().and_then(|n| n.to_str());
+    let mut used = vec![blank(
+        job_name(dir_name.unwrap_or(&spec.id)),
+        Kind::Job,
+        job_dir,
+    )];
     let env = &spec.context.env;
     if let Some(cache) = env.get("FLEETQ_REPO_CACHE").map(PathBuf::from) {
         let inside = cache
@@ -1733,6 +1740,15 @@ mod tests {
         assert_eq!(row(&during, "cache/abc")["kind"], "cache");
         assert_eq!(row(&during, "job/j1")["in_use"], true);
         held.end().unwrap();
+        // The hold of a rerun is named after its own directory.
+        std::fs::create_dir_all(root.join("jobs/j1.rerun-1")).unwrap();
+        let rerun = begin(&root.join("jobs/j1.rerun-1"), &spec)
+            .unwrap()
+            .unwrap();
+        let listed = call(&root, Op::List { owners: vec![] });
+        assert_eq!(row(&listed, "job/j1.rerun-1")["in_use"], true);
+        assert_eq!(row(&listed, "job/j1")["in_use"], false);
+        rerun.end().unwrap();
         let after = call(&root, Op::List { owners: vec![] });
         assert_eq!(row(&after, "demo/l1")["in_use"], false);
         assert!(

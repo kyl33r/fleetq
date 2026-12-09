@@ -259,10 +259,12 @@ memory less what the OS reports available, and the marks are fractions of `size`
    - for a raw job, its working directory, its `pane=` label and the shape of its
      command.
 
-   The shape of a command is the command with each generated word replaced by `*`: a
-   word of 32 characters or more, or one with 8 or more hex digits in a row. A wrapper
-   that submits a fresh encoded script every time is therefore one kind of work per
-   pane and directory, and learns its peak.
+   The shape of a command is the command without what names one run: a uuid, a word
+   of 8 or more hex digits or digits, and a path under a temporary directory are each
+   replaced by `*`. Everything else stays. A wrapper that submits an encoded script
+   (`bash -c "echo <base64> | base64 -d | bash"`) is therefore keyed by that script and
+   its pane: the same script learns its peak, and a different script is different work
+   that starts from its declared size or the default.
 2. **Pause** at `high_water`: stop (SIGSTOP) the tree of the lowest-priority, newest
    job, one more per probe while `used` still rises. Never an emergency job, and never
    the last running job while others are paused. A paused job keeps its memory, its
@@ -270,27 +272,35 @@ memory less what the OS reports available, and the marks are fractions of `size`
    stall and elapsed clocks do not run. The job counts as paused once the supervisor
    on its host confirms it.
 3. **Resume** at `low_water`: continue the job paused longest, one per probe. Paused
-   jobs resume before any queued job starts. With every shared job paused, the oldest
-   resumes as soon as `used` is under `critical`, and a resumed job is paused again
-   only while `used` rises. No pause lasts longer than `max_pause` (default `10m`): the
-   job then runs again, and if it would be paused again within `max_pause` it is rerun
-   as in rule 4, or failed with the pool's figures when it cannot be rerun. Twice
-   `max_pause` is also the most pause time left out of a job's timeout.
+   jobs resume before any queued job starts. Two cases release a job the pool cannot
+   go on holding: every shared job is paused while `used` is between `high_water` and
+   `critical`, or the job has been paused for `max_pause` (default `10m`; this one
+   goes by the clock, measured pool or not). A released job is paused again only
+   while `used` rises, and not within `max_pause` of its release: then it is rerun as
+   in rule 4 if it is restartable, and otherwise left running while the pool pauses
+   another job. Twice `max_pause` is the most pause time left out of a job's timeout;
+   the value is fixed when the job starts, so a reload does not change it for running
+   jobs.
 4. **Kill and requeue** at `critical`, when a pause did not bring `used` down: the
    newest restartable job is killed and queued again ahead of every other job. This
    counts as no attempt, and the peak it reached is its next `expected`. After a kill
    the pool waits until that job is gone, and one probe more, before it kills again.
    A job is restartable when it may retry (no `--no-retry`), carries no credentials
    the daemon let through (`allow_secret_env`), and has none of the labels `push`,
-   `credentials` and `no-restart`; any other job is only paused. The pool requeues
+   `credentials` and `no-restart`. The pool never kills any other job, and none at
+   all on a host with `kill_requeue = false`: those are only paused. The pool requeues
    one job at most twice: the third kill fails it as `memory_exceeded` with a hint to
-   resubmit. So does a kill at a peak that no pool the job may run in could admit.
+   resubmit. So does a kill at a peak the pool could not admit even with no other job
+   running, given what the rest of the host has used over the last few probes. A
+   requeued job is first for twice `max_pause`; then it goes back to its place.
 
 On macOS the kernel's memory pressure level counts too: `warn` as `high_water`,
 `critical` as `critical`.
 
-A pool is measured only while its host answers probes. With the last probe older than
-three probe intervals the pool admits nothing and decides nothing.
+A shared pool is measured only while its host answers probes. With the last probe
+older than three probe intervals that pool admits nothing and pauses or kills nothing.
+This rule is for shared pools: placement on a reserved host reads the latest probe as
+before, and the one change there is that a probe is given up after 20 s.
 
 A job submitted with `--memory-mode reserved` to a shared host starts when its whole
 reservation fits under `high_water`. While it runs, the part of the reservation it has
@@ -312,9 +322,9 @@ Where to look:
   decide.
 
 A host of a shared pool needs this version of fleetq to pause jobs. A supervisor from
-an older version never confirms a pause. After two probes without confirmation the
-daemon logs it, withdraws the request and marks the job `unpausable` in `status`; such
-a job can still be killed and requeued.
+an older version never confirms a pause. After 15 s without confirmation the daemon
+logs it, withdraws the request and marks that run `unpausable` in `status`; such a run
+can still be killed and requeued, and its next run is asked again.
 
 ## Hosts
 

@@ -217,7 +217,7 @@ def remote_pools(f, remote):
     # while it runs on, and the pool stops trying to pause it.
     deaf, counter = f.ticker("deaf", labels=["old"])
     f.set_facts(950)
-    f.until("the pool gives up pausing it", lambda: f.status(deaf)["memory"].get("unpausable"), timeout=30)
+    f.until("the pool gives up pausing it", lambda: f.status(deaf)["memory"].get("unpausable"), timeout=40)
     assert not f.paused(deaf) and advancing(counter)
     assert "did not confirm a pause" in (f.root / "server.log").read_text()
     f.set_facts(100)

@@ -98,21 +98,29 @@ pub struct JobMemory {
     /// The pool asked this run's supervisor to stop it; its end is a requeue.
     #[serde(skip)]
     pub pool_kill: bool,
-    /// The pool gave up on this run and asked its supervisor to stop it; its end is a
-    /// failure with this message.
+    /// A front job goes back to its ordinary place in the queue at this time: no job
+    /// holds its hosts against all other work for good.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub front_until_ms: Option<u64>,
+    /// The number of the last pause request sent for this run.
     #[serde(skip)]
-    pub pool_fail: Option<String>,
+    pub pause_seq: u8,
 }
 
 /// A pause sent to a supervisor and not yet confirmed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PauseRequest {
     pub reason: String,
-    /// Probes of the host since the request.
-    pub probes: u32,
+    pub asked_at_ms: u64,
+    /// The request's number (0..=9), which the confirmation repeats: a confirmation of
+    /// an earlier request is not taken for this one.
+    pub seq: u8,
 }
-/// Probes a supervisor gets to confirm a pause before the job counts as unpausable.
-pub const PAUSE_ACK_PROBES: u32 = 2;
+/// How long a supervisor has to confirm a pause before the run counts as unpausable. A
+/// remote one answers through a helper that polls and an ssh channel.
+pub const PAUSE_ACK_MS: u64 = 15_000;
+/// How many of the latest probes the baseline is the lowest of.
+pub const BASELINE_PROBES: usize = 5;
 /// How often the pool may kill and requeue one job. The next kill fails it.
 pub const MAX_POOL_REQUEUES: u32 = 2;
 fn is_zero(n: &u32) -> bool {
@@ -132,6 +140,9 @@ pub struct Pool {
     pub used_bytes: Option<u64>,
     /// What running shared jobs are still expected to grow by.
     pub growth_bytes: u64,
+    /// What the host uses apart from fleetq's jobs: measured use less the jobs' own
+    /// footprints, at its lowest over the last few probes.
+    pub baseline_bytes: u64,
     pub low_water: f64,
     pub high_water: f64,
     pub critical: f64,
@@ -205,9 +216,11 @@ impl Pool {
             format!("{:?}", self.pressure).to_lowercase()
         )
     }
-    /// A job that expects `need` bytes can start here once the pool is empty enough.
+    /// A job that expects `need` bytes can start here once no other job of the pool
+    /// runs: what the rest of the host uses stays.
     pub fn can_ever_fit(&self, need: u64) -> bool {
-        need <= (self.configured_bytes as f64 * self.high_water) as u64
+        self.baseline_bytes.saturating_add(need)
+            <= (self.configured_bytes as f64 * self.high_water) as u64
     }
     /// `pool at 93% of 28.0 GiB`, or the pressure level when that is what tripped.
     pub fn describe(&self) -> String {
@@ -245,12 +258,12 @@ pub struct PoolJob {
 pub enum Action {
     Pause(String),
     Resume(String),
-    /// Resume a job that has been paused for `max_pause`.
+    /// Resume a job the pool cannot go on holding: it has been paused for `max_pause`,
+    /// or every shared job is stopped over the high-water mark. Paused again within
+    /// `max_pause`, such a job is rerun if it may be.
     Release(String),
     /// Kill, then requeue at the head without counting an attempt.
     Kill(String),
-    /// Kill and fail with this message: the pool can neither hold nor rerun the job.
-    Fail(String, String),
 }
 
 /// What the pool knows beyond its own figures at one probe.
@@ -264,6 +277,16 @@ pub struct Tick {
     pub may_kill: bool,
 }
 
+/// The job that has been paused for `max_pause`, oldest first. A stopped job keeps its
+/// memory and its clocks stand still, so no pause lasts longer, whatever the marks say
+/// and whether or not the pool can be measured.
+pub fn overdue(jobs: &[PoolJob], max_pause_ms: u64, now_ms: u64) -> Option<&PoolJob> {
+    jobs.iter()
+        .filter(|j| j.paused_at_ms.is_some())
+        .min_by_key(|j| j.paused_at_ms)
+        .filter(|j| now_ms.saturating_sub(j.paused_at_ms.unwrap_or(now_ms)) >= max_pause_ms)
+}
+
 /// The one thing to do for this pool at this probe.
 pub fn decide(pool: &Pool, jobs: &[PoolJob], tick: Tick) -> Option<Action> {
     let used = pool.used_bytes?;
@@ -271,44 +294,35 @@ pub fn decide(pool: &Pool, jobs: &[PoolJob], tick: Tick) -> Option<Action> {
         .iter()
         .filter(|j| j.paused_at_ms.is_some())
         .min_by_key(|j| j.paused_at_ms);
-    let resume_oldest = || oldest.map(|j| Action::Resume(j.id.clone()));
     let any_paused = oldest.is_some();
     let running = jobs.iter().filter(|j| j.paused_at_ms.is_none()).count();
-    let within_max_pause =
-        |at: Option<u64>| at.is_some_and(|t| tick.now_ms.saturating_sub(t) < pool.max_pause_ms);
-    // A stopped job keeps its memory and its clocks stand still, so no pause lasts
-    // longer than `max_pause`, whatever the marks say.
-    if let Some(j) = oldest.filter(|j| !within_max_pause(j.paused_at_ms)) {
-        return Some(Action::Release(j.id.clone()));
-    }
+    let released = |j: &PoolJob| {
+        j.released_at_ms
+            .is_some_and(|t| tick.now_ms.saturating_sub(t) < pool.max_pause_ms)
+    };
+    // Only these are ever killed. Every other job is at most paused.
     let killable = |j: &PoolJob| pool.kill_requeue && j.restartable && !j.emergency;
     // Lowest priority first, then the newest; never an emergency job. The last running
     // job is left alone while others are paused: with every job stopped nothing could
-    // finish. A job released for `max_pause` that would be paused again soon cannot be
-    // held: it is rerun, or failed when it cannot be rerun.
+    // finish. A job released a short while ago cannot be held again: it is rerun if it
+    // may be, and passed over if not.
     let pause_victim = |also_resumed: bool| {
         if any_paused && running <= 1 {
             return None;
         }
-        let j = jobs
+        let mut candidates: Vec<&PoolJob> = jobs
             .iter()
             .filter(|j| j.paused_at_ms.is_none() && !j.emergency && j.pausable)
             .filter(|j| also_resumed || j.resumed_at_ms.is_none())
-            .max_by_key(|j| (j.priority, j.started_at_ms))?;
-        if !within_max_pause(j.released_at_ms) {
-            return Some(Action::Pause(j.id.clone()));
-        }
-        match killable(j) {
+            .collect();
+        candidates.sort_by_key(|j| std::cmp::Reverse((j.priority, j.started_at_ms)));
+        let j = candidates
+            .into_iter()
+            .find(|j| !released(j) || killable(j))?;
+        match released(j) {
+            false => Some(Action::Pause(j.id.clone())),
             true if tick.may_kill => Some(Action::Kill(j.id.clone())),
             true => None,
-            false => Some(Action::Fail(
-                j.id.clone(),
-                format!(
-                    "paused by the memory pool for {} min and could not resume: {}",
-                    pool.max_pause_ms / 60_000,
-                    pool.figures()
-                ),
-            )),
         }
     };
     match pool.level(used) {
@@ -327,7 +341,7 @@ pub fn decide(pool: &Pool, jobs: &[PoolJob], tick: Tick) -> Option<Action> {
             victim
         }
         // With every shared job stopped nothing the pool controls can lower use.
-        Level::High | Level::Between if running == 0 => resume_oldest(),
+        Level::High if running == 0 => oldest.map(|j| Action::Release(j.id.clone())),
         Level::High => {
             let rising = tick.previous_used.is_none_or(|p| used > p);
             if rising {
@@ -340,7 +354,8 @@ pub fn decide(pool: &Pool, jobs: &[PoolJob], tick: Tick) -> Option<Action> {
                 None
             }
         }
-        Level::Low => resume_oldest(),
+        Level::Low => oldest.map(|j| Action::Resume(j.id.clone())),
+        Level::Between if running == 0 => oldest.map(|j| Action::Resume(j.id.clone())),
         Level::Between => None,
     }
 }
@@ -373,8 +388,8 @@ impl PeakHistory {
 
 /// The history key of a job: its kind, where it runs from (the check's repository, or
 /// the working directory of a raw job), who owns it (its `pane=` label), and the shape of
-/// its command. The shape keeps the words of the command and drops what changes from
-/// run to run, so a wrapper that submits a fresh encoded script each time still learns.
+/// its command. A wrapper's job, whose command is one encoded script, is keyed by that
+/// script and its pane: the same script learns, another script is other work.
 pub fn history_key(kind: &str, place: &str, labels: &[String], command: &str) -> String {
     use sha2::{Digest, Sha256};
     let owner = labels
@@ -392,18 +407,37 @@ pub fn history_key(kind: &str, place: &str, labels: &[String], command: &str) ->
         .collect()
 }
 
-/// A command with each word that looks generated replaced by `*`: any word of 32
-/// characters or more, and any word with a run of 8 or more hex digits or digits.
+/// A command with each word that names one run replaced by `*`: a uuid, a word of 8
+/// or more hex digits or digits (a hash, a pid, a date), and a path under a temporary
+/// directory. `--flag=value` is judged by its value. Every other word stays, an encoded
+/// script too: two different scripts are different work.
 pub fn command_shape(command: &str) -> String {
-    let generated = |word: &str| {
-        word.len() >= 32
-            || word
-                .split(|c: char| !c.is_ascii_hexdigit())
-                .any(|run| run.len() >= 8)
+    let hex_id = |w: &str| w.len() >= 8 && w.chars().all(|c| c.is_ascii_hexdigit());
+    let uuid = |w: &str| {
+        let parts: Vec<&str> = w.split('-').collect();
+        parts.iter().map(|p| p.len()).eq([8, 4, 4, 4, 12])
+            && parts
+                .iter()
+                .all(|p| p.chars().all(|c| c.is_ascii_hexdigit()))
+    };
+    let temporary = |w: &str| {
+        ["/tmp/", "/private/tmp/", "/var/tmp/", "/var/folders/"]
+            .iter()
+            .any(|dir| w.starts_with(dir))
     };
     command
         .split_whitespace()
-        .map(|word| if generated(word) { "*" } else { word })
+        .map(|word| {
+            let (flag, value) = match word.split_once('=') {
+                Some((flag, value)) if flag.starts_with('-') => (Some(flag), value),
+                _ => (None, word),
+            };
+            match (hex_id(value) || uuid(value) || temporary(value), flag) {
+                (false, _) => word.to_string(),
+                (true, Some(flag)) => format!("{flag}=*"),
+                (true, None) => "*".into(),
+            }
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -435,6 +469,7 @@ mod tests {
             pressure: Pressure::Normal,
             kill_requeue: true,
             max_pause_ms: 600_000,
+            baseline_bytes: 0,
             paused: Vec::new(),
         }
     }
@@ -602,23 +637,23 @@ mod tests {
         assert_ne!(a, key("/other", &[], "make test"));
         assert_ne!(a, key("/repo", &["pane=build"], "make test"));
         assert_eq!(a, key("/repo", &["heavy"], "make test"));
-        // A wrapper's fresh encoded script each run is the same work for its pane.
+        // A wrapper's encoded script is its work: the same script again is the same
+        // key, another script is not, whatever digits the encoding happens to hold.
         let script = |payload: &str| format!("bash -c echo {payload} | base64 -d | bash");
-        assert_eq!(
-            key(
-                "/repo",
-                &["pane=om"],
-                &script("ZWNobyBoZWxsbyB3b3JsZCBmcm9tIGEgc2NyaXB0Cg==")
-            ),
-            key(
-                "/repo",
-                &["pane=om"],
-                &script("bHMgLWxhIC90bXAgJiYgZWNobyBkb25lIHdpdGggaXQK")
-            )
+        let (one, other) = (
+            script("ZWNobyBoZWxsbyB3b3JsZCBmcm9tIGEgc2NyaXB0Cg=="),
+            script("bHMgLWxhIC90bXAgJiYgZWNobyBkb25lIHdpdGggaXQK"),
         );
+        let om = |command: &str| key("/repo", &["pane=om"], command);
+        assert_eq!(om(&one), om(&one));
+        assert_ne!(om(&one), om(&other));
+        assert_ne!(om(&one), key("/repo", &["pane=x"], &one));
+        // Only what names one run is dropped.
         assert_eq!(
-            command_shape("run 3f9a1c2b7d tests/a.rs 20261209"),
-            "run * tests/a.rs *"
+            command_shape(
+                "run 3f9a1c2b7d tests/a.rs 20261209 --out=/tmp/jq-1/x --id=6f1c2a44-9b0e-4c1d-8a77-0123456789ab deadbeef.rs"
+            ),
+            "run * tests/a.rs * --out=* --id=* deadbeef.rs"
         );
         let mut h = PeakHistory::default();
         assert_eq!(h.estimate(&a), None);
@@ -633,64 +668,81 @@ mod tests {
     }
 
     #[test]
-    fn no_pause_outlasts_max_pause_and_a_job_that_cannot_be_held_is_rerun_or_failed() {
-        // Over the high-water mark with everything stopped, and use that cannot fall.
-        let held = paused("held", 1, 600_000);
-        assert_eq!(
-            d(&pool(95 * G), std::slice::from_ref(&held), Some(95 * G)),
-            Some(Action::Release("held".into()))
-        );
-        // The same at the critical mark, and when the job is not the only one.
-        assert_eq!(
-            d(&pool(99 * G), &[job("a", 1), held], Some(99 * G)),
-            Some(Action::Release("held".into()))
-        );
+    fn no_pause_outlasts_max_pause() {
+        let jobs = [
+            job("a", 1),
+            paused("new", 2, 10),
+            paused("held", 3, 600_000),
+        ];
+        let id = |j: Option<&PoolJob>| j.map(|j| j.id.clone());
+        assert_eq!(id(overdue(&jobs, 600_000, NOW)).as_deref(), Some("held"));
+        assert_eq!(id(overdue(&jobs[..2], 600_000, NOW)), None);
+    }
+
+    #[test]
+    fn a_released_job_is_rerun_if_it_may_be_and_never_killed_if_not() {
         // Released a minute ago and use rises again: it is rerun, not paused again.
         let mut again = job("again", 5);
         again.resumed_at_ms = Some(NOW - 60_000);
         again.released_at_ms = Some(NOW - 60_000);
         let jobs = [job("old", 1), again.clone()];
+        let rising = |pool: &Pool, jobs: &[PoolJob]| d(pool, jobs, Some(91 * G));
         assert_eq!(
-            d(&pool(92 * G), &jobs, Some(91 * G)),
+            rising(&pool(92 * G), &jobs),
             Some(Action::Kill("again".into()))
         );
-        // It cannot be rerun: it fails, and the message carries the pool's figures.
+        // No kill while another is still being reaped: wait.
+        let held = Tick {
+            previous_used: Some(91 * G),
+            now_ms: NOW,
+            may_kill: false,
+        };
+        assert_eq!(decide(&pool(92 * G), &jobs, held), None);
+        // A push job is never killed: it runs on, and the next candidate is paused.
         let mut push = again.clone();
         push.restartable = false;
-        let failed = d(&pool(92 * G), &[job("old", 1), push], Some(91 * G));
-        let Some(Action::Fail(id, message)) = failed else {
-            panic!("{failed:?}")
-        };
-        assert_eq!(id, "again");
         assert_eq!(
-            message,
-            "paused by the memory pool for 10 min and could not resume: used 92.0 + growth 0.0 of 100.0 GiB, pressure normal"
+            rising(&pool(92 * G), &[job("old", 1), push.clone()]),
+            Some(Action::Pause("old".into()))
         );
+        // With no other candidate the pool waits, at the critical mark too.
+        assert_eq!(rising(&pool(92 * G), std::slice::from_ref(&push)), None);
+        assert_eq!(rising(&pool(98 * G), std::slice::from_ref(&push)), None);
+        // The same for any job where kill_requeue is off.
+        let mut off = pool(92 * G);
+        off.kill_requeue = false;
+        assert_eq!(rising(&off, &jobs), Some(Action::Pause("old".into())));
+        assert_eq!(rising(&off, std::slice::from_ref(&again)), None);
         // A release older than max_pause no longer counts: the job is paused as usual.
         again.released_at_ms = Some(NOW - 600_000);
         assert_eq!(
-            d(&pool(92 * G), &[job("old", 1), again], Some(91 * G)),
+            rising(&pool(92 * G), &[job("old", 1), again]),
             Some(Action::Pause("again".into()))
         );
     }
 
     #[test]
-    fn at_high_water_with_every_job_stopped_the_oldest_resumes_and_is_not_paused_on_flat_use() {
+    fn at_high_water_with_every_job_stopped_the_oldest_is_released_and_not_paused_on_flat_use() {
         let jobs = [paused("a", 1, 20), paused("b", 2, 10)];
         assert_eq!(
             d(&pool(93 * G), &jobs, Some(93 * G)),
-            Some(Action::Resume("a".into()))
+            Some(Action::Release("a".into()))
         );
-        // Host pressure with flat use: the resumed job runs on, the other stays paused.
-        let mut resumed = job("a", 1);
-        resumed.resumed_at_ms = Some(NOW - 2_000);
+        // Host pressure with flat use: the released job runs on.
+        let mut released = job("a", 1);
+        released.resumed_at_ms = Some(NOW - 2_000);
+        released.released_at_ms = Some(NOW - 2_000);
         let mut warn = pool(10 * G);
         warn.pressure = Pressure::Warn;
-        assert_eq!(d(&warn, &[resumed.clone()], Some(10 * G)), None);
-        // Rising use pauses it again.
         assert_eq!(
-            d(&pool(94 * G), &[resumed], Some(93 * G)),
-            Some(Action::Pause("a".into()))
+            d(&warn, std::slice::from_ref(&released), Some(10 * G)),
+            None
+        );
+        // A lone job whose use keeps rising does not flip between pause and resume:
+        // it is rerun.
+        assert_eq!(
+            d(&pool(94 * G), &[released], Some(93 * G)),
+            Some(Action::Kill("a".into()))
         );
     }
 
@@ -724,5 +776,9 @@ mod tests {
     fn a_job_fits_a_pool_only_under_its_high_water_mark() {
         assert!(pool(0).can_ever_fit(90 * G));
         assert!(!pool(0).can_ever_fit(90 * G + 1));
+        // What the rest of the host uses does not go away when the pool is empty.
+        let mut busy = pool(0);
+        busy.baseline_bytes = 30 * G;
+        assert!(busy.can_ever_fit(60 * G) && !busy.can_ever_fit(61 * G));
     }
 }

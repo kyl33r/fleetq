@@ -655,6 +655,7 @@ mod tests {
             pressure: Default::default(),
             kill_requeue: true,
             max_pause_ms: 600_000,
+            baseline_bytes: 0,
             paused: Vec::new(),
         }
     }

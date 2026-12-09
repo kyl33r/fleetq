@@ -489,6 +489,9 @@ pub enum RunnerEvent {
     /// The job's tree is stopped for a memory pool (true), or runs again (false).
     Paused {
         paused: bool,
+        /// The pause request this confirms.
+        #[serde(default)]
+        seq: Option<u8>,
     },
 }
 #[derive(Debug, Serialize, Deserialize)]

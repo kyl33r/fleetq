@@ -43,7 +43,8 @@ pub const PAUSE_REQUEST: &str = "pause-requested";
 /// the local job directory by the helper; absent until the first confirmation.
 pub const REMOTE_PAUSED: &str = "remote-paused.json";
 
-pub fn read_paused(local_dir: &Path) -> Option<bool> {
+/// `(paused, the request it confirms)`.
+pub fn read_paused(local_dir: &Path) -> Option<(bool, Option<u8>)> {
     serde_json::from_slice(&std::fs::read(local_dir.join(REMOTE_PAUSED)).ok()?).ok()
 }
 
@@ -79,9 +80,10 @@ fn relay_events(events: impl Read, local_dir: &Path) {
             Ok(crate::model::RunnerEvent::Sample { stats, .. }) => {
                 keep(REMOTE_STATS, serde_json::to_vec(&stats).unwrap_or_default())
             }
-            Ok(crate::model::RunnerEvent::Paused { paused }) => {
-                keep(REMOTE_PAUSED, paused.to_string().into_bytes())
-            }
+            Ok(crate::model::RunnerEvent::Paused { paused, seq }) => keep(
+                REMOTE_PAUSED,
+                serde_json::to_vec(&(paused, seq)).unwrap_or_default(),
+            ),
             _ => {}
         }
     }
@@ -468,7 +470,8 @@ fn supervise(host: &HostConfig, rdir: &str, local_dir: &Path) -> Result<()> {
     let stats_dir = local_dir.to_path_buf();
     std::thread::spawn(move || relay_events(events, &stats_dir));
     let pause_request = local_dir.join(PAUSE_REQUEST);
-    let mut paused = false;
+    // The request number the host was last told to pause under; None: to run.
+    let mut told: Option<u8> = None;
     let mut cancelled_at: Option<Instant> = None;
     loop {
         if let Some(status) = child.try_wait()? {
@@ -484,9 +487,15 @@ fn supervise(host: &HostConfig, rdir: &str, local_dir: &Path) -> Result<()> {
             let _ = control.write_all(b"C");
             cancelled_at = Some(Instant::now());
         }
-        if pause_request.exists() != paused && cancelled_at.is_none() {
-            paused = !paused;
-            let _ = control.write_all(if paused { b"P" } else { b"R" });
+        let wanted = std::fs::read_to_string(&pause_request)
+            .ok()
+            .and_then(|seq| seq.trim().parse::<u8>().ok());
+        if wanted != told && cancelled_at.is_none() {
+            told = wanted;
+            let _ = match wanted {
+                Some(seq) => control.write_all(&[b'P', b'0' + seq % 10]),
+                None => control.write_all(b"R"),
+            };
         }
         if cancelled_at.is_some_and(|t| t.elapsed() > Duration::from_secs(30)) {
             let _ = child.kill();
@@ -651,10 +660,10 @@ mod tests {
         assert_eq!(read_stats(dir.path()).unwrap().footprint_bytes, 700);
         assert_eq!(read_paused(dir.path()), None);
         relay_events(
-            "{\"event\":\"paused\",\"paused\":true}\n".as_bytes(),
+            "{\"event\":\"paused\",\"paused\":true,\"seq\":7}\n".as_bytes(),
             dir.path(),
         );
-        assert_eq!(read_paused(dir.path()), Some(true));
+        assert_eq!(read_paused(dir.path()), Some((true, Some(7))));
     }
 
     #[test]
