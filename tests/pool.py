@@ -190,12 +190,16 @@ def memory_modes(f):
 def remote_pools(f, remote):
     # The daemon pauses a remote job through its helper: the tree stops on the host, the
     # helper and its ssh keep running, and a resume takes the same road.
+    # An older job keeps running beside it, so the paused job stays paused until the
+    # low-water mark.
+    keeper, _ = f.ticker("keeper", labels=["far"])
     job, counter = f.ticker("remote", labels=["far"])
     assert f.status(job)["host"] == "far" and f.status(job)["memory"]["mode"] == "shared"
     f.set_facts(950)
     f.until("the remote job is paused", lambda: f.paused(job))
     f.until("the remote tree stops", lambda: not advancing(counter))
-    # It is the only job on its host, so the pool lets it run again at the next probe.
+    assert not f.paused(keeper)
+    f.set_facts(100)
     f.until("the remote job resumes", lambda: not f.paused(job))
     f.until("the remote tree runs again", lambda: advancing(counter))
     # At critical the job is killed on the host and queued again. The rerun has its own
@@ -209,8 +213,9 @@ def remote_pools(f, remote):
     f.wait(job, "running", timeout=30)
     f.until("it runs again", lambda: advancing(counter))
     assert (jobs / (job["id"] + ".rerun-1")).is_dir() and (jobs / job["id"] / "stdout").exists(), list(jobs.iterdir())
-    f.rpc("cancel", id=job["id"])
-    f.wait(job, timeout=30)
+    for done in [job, keeper]:
+        f.rpc("cancel", id=done["id"])
+        f.wait(done, timeout=30)
     print("PASS: a remote job is paused, resumed, killed and requeued by its host's pool", flush=True)
 
     # A host with an older fleetq never confirms a pause. The job is not shown as paused
