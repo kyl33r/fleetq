@@ -449,6 +449,7 @@ mod tests {
             check: None,
             helper_pid: None,
             helper_token: None,
+            memory: Default::default(),
         }
     }
     fn host(name: &str, tags: &[&str]) -> HostView {

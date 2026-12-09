@@ -53,6 +53,9 @@ enum Commands {
         timeout: Option<String>,
         #[arg(long)]
         max_memory: Option<String>,
+        /// reserved or shared for this job. Default: the mode of the host it runs on.
+        #[arg(long)]
+        memory_mode: Option<String>,
         #[arg(long)]
         emergency: bool,
         #[arg(long)]
@@ -119,6 +122,9 @@ enum Commands {
         /// Override the check's memory budget, e.g. 14GiB.
         #[arg(long)]
         mem: Option<String>,
+        /// reserved or shared for this check. Default: the mode of the host it runs on.
+        #[arg(long)]
+        memory_mode: Option<String>,
         #[arg(long)]
         wait: bool,
     },
@@ -364,6 +370,12 @@ fn explain_text(v: &serde_json::Value) -> String {
                 why.push(l["reason"].as_str().unwrap_or("limit").into());
             }
         }
+        if let Some(pool) = pool_text(&h["pool"]) {
+            why.push(format!(
+                "[needs {:.1} GiB; {pool}]",
+                h["memory_need_bytes"].as_u64().unwrap_or(0) as f64 / (1u64 << 30) as f64
+            ));
+        }
         let verdict = if h["can_start_now"] == true {
             "can start now".to_string()
         } else if why.is_empty() {
@@ -374,6 +386,27 @@ fn explain_text(v: &serde_json::Value) -> String {
         out.push_str(&format!("  {name:<8} {verdict}\n"));
     }
     out
+}
+
+/// A shared host's pool in one line: use, expected growth, size, marks, paused jobs.
+fn pool_text(pool: &serde_json::Value) -> Option<String> {
+    let gib = |v: &serde_json::Value| v.as_u64().unwrap_or(0) as f64 / (1u64 << 30) as f64;
+    let percent = |v: &serde_json::Value| v.as_f64().unwrap_or(0.0) * 100.0;
+    pool.is_object().then(|| {
+        format!(
+            "pool {} used + {:.1} growth of {:.1} GiB, marks {:.0}/{:.0}/{:.0}%, pressure {}, {} paused",
+            pool["used_bytes"]
+                .as_u64()
+                .map_or("?".into(), |_| format!("{:.1}", gib(&pool["used_bytes"]))),
+            gib(&pool["growth_bytes"]),
+            gib(&pool["size_bytes"]),
+            percent(&pool["low_water"]),
+            percent(&pool["high_water"]),
+            percent(&pool["critical"]),
+            pool["pressure"].as_str().unwrap_or("?"),
+            pool["paused"].as_array().map_or(0, Vec::len),
+        )
+    })
 }
 
 /// The owners `--mine` stands for: the caller's pane label and its session.
@@ -615,6 +648,9 @@ fn display(value: &serde_json::Value, json: bool) {
             value["queue"].as_str().unwrap_or("?"),
             value["max_memory_bytes"]
         );
+        if value["memory"]["paused"].is_object() {
+            println!("  {}", value["summary"].as_str().unwrap_or("paused"));
+        }
         if let Some(e) = value.get("estimate").filter(|v| !v.is_null()) {
             let timestamp = |v: &serde_json::Value| {
                 v.as_u64()
@@ -651,7 +687,11 @@ fn display(value: &serde_json::Value, json: bool) {
             println!(
                 "{}  {:<18} {}ms{}",
                 j["id"].as_str().unwrap_or("?"),
-                j["state"].as_str().unwrap_or("?"),
+                if j["memory"]["paused"].is_object() {
+                    "paused"
+                } else {
+                    j["state"].as_str().unwrap_or("?")
+                },
                 j["queue_limit_ms"],
                 if j["emergency"] == true {
                     " emergency"
@@ -679,6 +719,11 @@ fn display(value: &serde_json::Value, json: bool) {
             );
             if let Some(error) = p["last_error"].as_str() {
                 println!("power profile warning: {error}");
+            }
+        }
+        for h in value["hosts"].as_array().into_iter().flatten() {
+            if let Some(line) = pool_text(&h["pool"]) {
+                println!("{}: shared; {line}", h["name"].as_str().unwrap_or("?"));
             }
         }
         for q in rows {
@@ -961,6 +1006,7 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
         Commands::Submit {
             timeout,
             max_memory,
+            memory_mode,
             emergency,
             wait,
             token,
@@ -1002,7 +1048,7 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
                 overrides.insert(k.into(), v.into());
             }
             let token = token.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            let value=client::rpc(&socket,Request::Submit{token:token.clone(),context,timeout_ms:timeout.as_deref().map(config::duration).transpose()?,max_memory_bytes:max_memory.as_deref().map(config::bytes).transpose()?,emergency,env_overrides:overrides,priority:parse_priority(&priority)?,labels,session,keep,retry:Some(!no_retry)})
+            let value=client::rpc(&socket,Request::Submit{token:token.clone(),context,timeout_ms:timeout.as_deref().map(config::duration).transpose()?,max_memory_bytes:max_memory.as_deref().map(config::bytes).transpose()?,emergency,env_overrides:overrides,priority:parse_priority(&priority)?,labels,session,keep,retry:Some(!no_retry),memory_mode:memory_mode.as_deref().map(fleetq::memory::MemoryMode::parse).transpose()?})
                 .with_context(||format!("submission token {token}; if outcome is unknown, retry the same submission with --token {token}"))?;
             if wait {
                 let value = client::wait(&socket, value["id"].as_str().context("missing job id")?)?;
@@ -1061,6 +1107,7 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
             light,
             timeout,
             mem,
+            memory_mode,
             wait,
         } => {
             let repo_path = std::fs::canonicalize(&repo)?
@@ -1083,6 +1130,10 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
                     heavy: (heavy || light).then_some(heavy),
                     timeout_ms: timeout.as_deref().map(config::duration).transpose()?,
                     max_memory_bytes: mem.as_deref().map(config::bytes).transpose()?,
+                    memory_mode: memory_mode
+                        .as_deref()
+                        .map(fleetq::memory::MemoryMode::parse)
+                        .transpose()?,
                 },
             )?;
             if !wait {

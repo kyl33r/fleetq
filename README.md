@@ -202,7 +202,7 @@ composed from configuration:
 | Filter | `require` rules, external filters | `when = {...}`, `require = { host, tags, os }` |
 | Score | `prefer` rules, external scores | `prefer = { host, tags, weight }` |
 | Order | priority tiers (high, normal, low), FIFO, aging | `priority_aging`, `aging_after` |
-| Limit | runner and heavy slots, memory reservation, live room | `runners`, `heavy_runners`, `memory_cap`, `max_load`, `max_load_high`, `min_free_disk` |
+| Limit | runner and heavy slots, memory reservation or shared pool, live room | `runners`, `heavy_runners`, `memory_cap`, `memory_mode`, `max_load`, `max_load_high`, `min_free_disk` |
 
 `when` matches anchored regexes on `labels`, `session`, `kind` (`run`, `check:<name>`)
 and `repo`, and `priority` exactly. Prefer labels (`labels=["personal"]`) over name
@@ -225,12 +225,77 @@ Supporting commands:
 - Validation runs at load. Errors name the rule and the field.
 - `fleetq reload` swaps in a new configuration atomically.
 
+## Memory modes
+
+`memory_mode` decides how jobs on a host account for memory. Set it at the top level,
+override it per host (`[[hosts]] memory_mode`), and override it per job
+(`submit --memory-mode`, `check --memory-mode`, MCP `memory_mode`).
+
+- **`reserved`** (default). A job reserves its declared memory (`--max-memory`, else
+  `default_max_memory`) against the host's `memory_cap` for as long as it runs, and is
+  stopped as `memory_exceeded` over that size.
+- **`shared`**. The host's jobs share one pool, measured at every probe of the host.
+  Declared memory is a hint and a ceiling for that job. A job that declares none has
+  no ceiling.
+
+```toml
+[[hosts]]
+name = "linux"
+ssh = "me@build-box"
+memory_mode = "shared"
+pool = "64GiB"        # default: memory_cap when set, else physical memory less headroom
+```
+
+A shared pool follows four rules. `size` is the pool, `used` is the host's physical
+memory less what the OS reports available, and the marks are fractions of `size`.
+
+1. **Admit** a job when `used + growth + expected ≤ high_water × size`. `expected` is
+   the largest peak of recent runs of the same work (same check and repository, or
+   same command), else the job's declared memory, else `default_expected_memory`.
+   `growth` is what running jobs are still expected to grow by, so jobs that have
+   just started count at their expected peak.
+2. **Pause** at `high_water`: stop (SIGSTOP) the tree of the lowest-priority, newest
+   job, one more per probe while `used` still rises. Never an emergency job, and never
+   the last running job while others are paused. A paused job keeps its memory, its
+   runner and its lane. Its timeout, stall and elapsed clocks do not run.
+3. **Resume** at `low_water`: continue the job paused longest, one per probe. Paused
+   jobs resume before any queued job starts. With every shared job paused, the oldest
+   resumes as soon as `used` is under `high_water`.
+4. **Kill and requeue** at `critical`, when a pause did not bring `used` down: the
+   newest restartable job is killed and queued again ahead of every other job. This
+   counts as no attempt, and the peak it reached is its next `expected`. A job
+   labelled `push`, `credentials` or `no-restart` is never killed this way, only paused.
+
+On macOS the kernel's memory pressure level counts too: `warn` as `high_water`,
+`critical` as `critical`.
+
+A job submitted with `--memory-mode reserved` to a shared host starts when its whole
+reservation fits under `high_water`. While it runs the pool is smaller by that
+reservation, and the pool never pauses or kills it. A reserved host has no pool: a job
+that asks for `shared` there reserves like any other.
+
+`fleetq reload` switches modes without a drain. A running job keeps the mode it started
+under. Jobs the pool paused on a host that is now `reserved` resume at once.
+
+Where to look:
+
+- `fleetq queues` prints each shared host's pool: use, growth, size, marks, pressure
+  and paused jobs. `--json` has them under `hosts[].pool`.
+- `fleetq status <id>` says `paused (pool at 93% of 28.0 GiB, since 14:02)`, and
+  `fleetq jobs` lists the job as `paused`.
+- `fleetq explain <id>` shows per host what the job needs and the pool figures that
+  decide.
+
+Every host of a shared pool needs this version of fleetq: an older supervisor ignores
+the pause and resume requests.
+
 ## Hosts
 
 A host without `ssh` is the local machine. For a remote host fleetq:
 
 1. probes its facts every 5 s over ssh (`fleetq __probe`): load, cores, free RAM, disk,
-   cgroup v2 `memory.high - memory.current`;
+   cgroup v2 `memory.high - memory.current`, and the macOS memory pressure level. A
+   host in `shared` memory mode with work running or waiting is probed every 2 s;
 2. runs each job under a local supervisor whose command opens `ssh -T host fleetq
    __supervise`; the remote supervisor enforces the job's limits on that host;
 3. for checks, sends the commit as an incremental git bundle into a bare cache on the
@@ -548,6 +613,8 @@ Top level:
 | --- | --- | --- |
 | `queues` | `1s … 600s` | Timeout buckets; a job's limit rounds up to one. |
 | `default_timeout`, `default_max_memory` | `10s`, `4GiB` | For jobs that do not say. |
+| `memory_mode` | `reserved` | `reserved` or `shared` (see Memory modes). |
+| `default_expected_memory` | `1GiB` | Shared mode: the expected peak of a job with no history and no declared memory. |
 | `max_pending` | 10000 | Waiting jobs, all priorities. |
 | `max_attempts` | 2 | 1 or 2: whether a watchdog kill retries once. |
 | `session_ttl` | `20m` | Silence after which a session's jobs are cancelled. |
@@ -569,6 +636,12 @@ The tables:
   `max_load` (default: the core count) holds new jobs while the 1-minute load is at or
   above it; `max_load_high` is the limit for high-priority and emergency jobs, so urgent
   work is not held behind background load.
+  Memory mode keys: `memory_mode` (default: the top-level value); and for `shared`,
+  `pool` (default: `memory_cap` when set, else physical memory less `headroom`),
+  `headroom` (default `4GiB` on macOS, `8GiB` on Linux), `low_water` (0.75),
+  `high_water` (0.90), `critical` (0.97) and `kill_requeue` (default true; false only
+  pauses at `critical`). `runners` defaults to 2 on a `reserved` host and to no limit on
+  a `shared` one.
 - `[[rules]]`: `name`, `when`, and one of `require`, `prefer`, `refuse`, `external`.
 - `[[repos]]`: `name`, `match`, `base`, `setup`, `labels`, `touched`, `tests_check`,
   `lanes` (`root`, `stash`, `stash_dir`, `keep`), `toolchain` (each `name`,

@@ -15,5 +15,10 @@ max_pending = 10000
 # runners = 8
 # memory_cap = "32GiB"
 
+# "reserved" (default): each job reserves its declared memory against memory_cap.
+# "shared": jobs share a measured pool; see "Memory modes" in the README.
+# memory_mode = "shared"
+# default_expected_memory = "1GiB"
+
 [env]
 # OMP_NUM_THREADS = "1"

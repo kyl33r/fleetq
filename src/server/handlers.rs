@@ -1,6 +1,7 @@
 //! Request handling: one arm per wire operation.
 
 use super::*;
+use crate::memory::MemoryMode;
 
 impl Server {
     pub(super) fn handle(&mut self, request: Request) -> Result<Value> {
@@ -17,6 +18,7 @@ impl Server {
                 session,
                 keep,
                 retry,
+                memory_mode,
             } => {
                 ensure!(
                     !token.is_empty() && token.len() <= 256,
@@ -83,7 +85,18 @@ impl Server {
                     host: None,
                     pin_host: None,
                     check: None,
+                    memory: crate::memory::JobMemory {
+                        requested_mode: memory_mode,
+                        declared: max_memory_bytes.is_some(),
+                        key: Some(crate::memory::history_key(
+                            "run",
+                            None,
+                            Some(&context.command),
+                        )),
+                        ..Default::default()
+                    },
                 };
+                j.memory.expected_bytes = Some(self.expected_memory(&j));
                 if let crate::pipeline::Verdict::Reject { rule, reason } =
                     self.pipeline().admit(&j, &self.host_views())
                 {
@@ -151,7 +164,7 @@ impl Server {
                 let reserved: u64 = self
                     .jobs
                     .iter()
-                    .filter(|j| j.holds_reservation())
+                    .filter(|j| j.holds_reservation() && !j.shares_pool())
                     .map(|j| j.max_memory_bytes)
                     .sum();
                 let quarantined: Vec<_> = self
@@ -164,8 +177,10 @@ impl Server {
                     json!({"snapshot_at_ms":self.now(),"config":self.cfg,"ordinary":queues,"maintenance":self.maintenance_status(),"scheduling":self.scheduling,"memory_metric":native::MEMORY_METRIC,"power_profile":self.power.status(self.cfg.performance_while_running),
                     "emergency":{"queued":self.jobs.iter().filter(|j|j.emergency&&j.queued()).count(),"running":self.jobs.iter().filter(|j|j.emergency&&j.active()).count(),"estimate":queue_estimate(&self.jobs,&estimates,|j|j.emergency)},
                     "hosts": self.host_views().iter().map(|h| json!({"name":h.name,"tags":h.tags,"os":h.os,
-                        "runners":h.runners,"active":h.active,"heavy_runners":h.heavy_runners,"active_heavy":h.active_heavy,
+                        "runners":(h.runners != usize::MAX).then_some(h.runners),"active":h.active,"heavy_runners":h.heavy_runners,"active_heavy":h.active_heavy,
                         "free_memory_bytes":h.free_memory,
+                        "memory_mode":if h.pool.is_some() { MemoryMode::Shared } else { MemoryMode::Reserved },
+                        "pool":h.pool,
                         "queued_here":self.jobs.iter().filter(|j| j.queued() && self.pipeline().ranked_hosts(j, std::slice::from_ref(h)).len() == 1).count(),
                         "facts": h.facts.as_ref().map(|f| match f { Ok(f) => json!(f), Err(e) => json!({"error": e}) })})).collect::<Vec<_>>(),
                     "active_runners":self.runners.len(),"reserved_memory_bytes":reserved,"quarantined_jobs":quarantined,
@@ -251,7 +266,15 @@ impl Server {
             }
             Request::Explain { id } => {
                 let i = self.index(&id)?;
-                let mut v = self.pipeline().explain(&self.jobs[i], &self.host_views());
+                let hosts = self.host_views();
+                let mut v = self.pipeline().explain(&self.jobs[i], &hosts);
+                // The pool figures that decide: what the job needs against what is used.
+                for (row, h) in v["hosts"].as_array_mut().into_iter().flatten().zip(&hosts) {
+                    row["memory_mode"] = json!(h.memory_mode(&self.jobs[i]));
+                    row["memory_need_bytes"] = json!(h.memory_need(&self.jobs[i]));
+                    row["pool"] = json!(h.pool);
+                }
+                v["memory"] = json!(self.jobs[i].memory);
                 v["id"] = json!(id);
                 v["state"] = json!(self.jobs[i].state);
                 v["host"] = json!(self.jobs[i].host);
@@ -275,6 +298,9 @@ impl Server {
                 self.cfg = cfg;
                 self.pipeline = std::rc::Rc::new(Pipeline::with_rules(&self.cfg));
                 self.facts.set_hosts(self.cfg.hosts.clone());
+                self.start_prober();
+                // A queued job's estimate follows `default_expected_memory`.
+                self.load_peaks();
                 self.cfg.warn();
                 self.update_power();
                 Ok(json!({"reloaded":true,"config":self.cfg}))

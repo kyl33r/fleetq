@@ -36,12 +36,13 @@ impl Server {
                     None => probed.map_or(0, |f| f.physical_memory_bytes / 4 * 3),
                 };
                 HostView {
+                    pool: self.pool(h),
                     name: h.name.clone(),
                     tags: h.tags.clone(),
                     os: probed
                         .map(|f| f.os.clone())
                         .or_else(|| h.is_local().then(|| std::env::consts::OS.to_string())),
-                    runners: h.runners,
+                    runners: h.runner_limit(),
                     active: active.len(),
                     active_heavy: active.iter().filter(|j| j.heavy()).count(),
                     heavy_runners: h.heavy_runners,
@@ -66,6 +67,9 @@ impl Server {
     }
     /// The most `host` reserves for one job; `None` while an uncapped remote host is unprobed.
     pub(super) fn host_memory_cap(&self, host: &crate::hosts::HostConfig) -> Option<u64> {
+        if host.shared() {
+            return self.pool_size(host);
+        }
         match &host.memory_cap {
             Some(c) => Some(crate::config::bytes(c).unwrap_or(0)),
             None if host.is_local() => Some(self.cfg.memory_cap_bytes),
@@ -103,11 +107,7 @@ impl Server {
             };
             let i = placement.index;
             let id = self.jobs[i].id.clone();
-            let mut j = self.jobs[i].clone();
-            j.state = JobState::Starting;
-            j.host = Some(hosts[placement.host].name.clone());
-            self.store.save(&j)?;
-            self.jobs[i] = j;
+            self.place(i, &hosts[placement.host])?;
             self.power.update(self.cfg.performance_while_running, true);
             if let Err(e) = self.launch(i) {
                 let mut j = self.jobs[i].clone();
@@ -126,6 +126,17 @@ impl Server {
         }
         Ok(())
     }
+    /// Give a queued job its host and the memory mode it runs under there.
+    pub(super) fn place(&mut self, i: usize, host: &HostView) -> Result<()> {
+        let mut j = self.jobs[i].clone();
+        j.state = JobState::Starting;
+        j.host = Some(host.name.clone());
+        j.memory.mode = Some(host.memory_mode(&j));
+        j.memory.front = false;
+        self.store.save(&j)?;
+        self.jobs[i] = j;
+        Ok(())
+    }
     pub(super) fn launch(&mut self, i: usize) -> Result<()> {
         let j = &self.jobs[i];
         let dir = self.dir(&j.id);
@@ -134,7 +145,12 @@ impl Server {
             id: j.id.clone(),
             context: self.store.context(&j.id)?,
             timeout_ms: j.queue_limit_ms,
-            memory_bytes: j.max_memory_bytes,
+            // In a shared pool only a declared size is a ceiling.
+            memory_bytes: if j.shares_pool() && !j.memory.declared {
+                u64::MAX
+            } else {
+                j.max_memory_bytes
+            },
             monitor_ms: self.cfg.monitor_ms,
             log_cap_bytes: self.cfg.log_cap_bytes,
             stall_after_ms: self.cfg.stall_after_ms,

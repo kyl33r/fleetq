@@ -189,6 +189,7 @@ mod recovery_tests {
             outcome: None,
             helper_pid: None,
             helper_token: None,
+            memory: Default::default(),
             reservation_quarantined: false,
             priority: Default::default(),
             labels: Vec::new(),
@@ -317,6 +318,9 @@ mod recovery_tests {
             pipeline: std::rc::Rc::new(Pipeline::local(
                 &Config::resolve(Default::default(), 2, 8 << 30).unwrap(),
             )),
+            peaks: Default::default(),
+            pool_ticks: HashMap::new(),
+            prober_started: false,
         };
         s.prune().unwrap();
         assert_eq!(s.jobs.len(), 1, "quarantined job must not be pruned");

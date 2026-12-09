@@ -173,21 +173,36 @@ pub struct MacPressure;
 #[cfg(target_os = "macos")]
 impl Pressure for MacPressure {
     fn under_pressure(&mut self) -> bool {
-        let mut level: libc::c_int = 0;
-        let mut size = std::mem::size_of::<libc::c_int>();
-        let name = c"kern.memorystatus_vm_pressure_level";
-        // SAFETY: sysctlbyname writes at most `size` bytes into `level`.
-        let rc = unsafe {
-            libc::sysctlbyname(
-                name.as_ptr(),
-                (&mut level as *mut libc::c_int).cast(),
-                &mut size,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        rc == 0 && level >= 2
+        pressure_level() != crate::memory::Pressure::Normal
     }
+}
+
+/// The kernel's memory pressure level: normal (1), warn (2) or critical (4) on macOS.
+#[cfg(target_os = "macos")]
+pub fn pressure_level() -> crate::memory::Pressure {
+    let mut level: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    let name = c"kern.memorystatus_vm_pressure_level";
+    // SAFETY: sysctlbyname writes at most `size` bytes into `level`.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&mut level as *mut libc::c_int).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    match (rc, level) {
+        (0, 4..) => crate::memory::Pressure::Critical,
+        (0, 2..) => crate::memory::Pressure::Warn,
+        _ => crate::memory::Pressure::Normal,
+    }
+}
+/// Linux has no host-wide level here; a pool there goes by measured use alone.
+#[cfg(target_os = "linux")]
+pub fn pressure_level() -> crate::memory::Pressure {
+    crate::memory::Pressure::Normal
 }
 
 /// The host's own pressure source: cgroup `high` events on Linux, the VM pressure level on macOS.

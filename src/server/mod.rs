@@ -33,6 +33,7 @@ mod checks;
 mod handlers;
 mod lifecycle;
 mod placement;
+mod pool;
 mod recovery;
 mod workspaces;
 use recovery::*;
@@ -77,8 +78,23 @@ pub struct Server {
     sessions: HashMap<String, u64>,
     facts: crate::hosts::FactCache,
     pipeline: std::rc::Rc<Pipeline>,
+    /// Peak memory of past runs, for what a shared pool expects of the next one.
+    peaks: crate::memory::PeakHistory,
+    pool_ticks: HashMap<String, pool::PoolTick>,
+    prober_started: bool,
 }
+/// How often an unwatched host is probed.
+const PROBE_INTERVAL: Duration = Duration::from_secs(5);
 impl Server {
+    /// Keep host facts fresh when placement or a shared pool reads them.
+    fn start_prober(&mut self) {
+        let wanted = self.cfg.probe_hosts || self.cfg.hosts.iter().any(|h| h.shared());
+        if wanted && !self.prober_started {
+            self.facts
+                .spawn_prober(self.state.join("jobs"), PROBE_INTERVAL);
+            self.prober_started = true;
+        }
+    }
     /// Start the slow part of a check or registry request on a worker thread.
     fn defer(&mut self, request: Request) -> Result<std::sync::mpsc::Receiver<Result<Deferred>>> {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -192,6 +208,13 @@ impl Server {
         let eta = v["estimate"]["historical"]["finish_at_ms"]
             .as_u64()
             .map(|t| t.saturating_sub(self.now()) / 1000);
+        if let Some(p) = &j.memory.paused {
+            return format!(
+                "{what} paused ({}, since {}){host}",
+                p.reason,
+                native::local_hh_mm(p.at_ms)
+            );
+        }
         match (j.state, v["position"].as_u64(), eta) {
             (JobState::Queued, Some(p), Some(s)) => format!("{what} queued #{p}, eta {}", human(s)),
             (JobState::Queued, Some(p), None) => format!("{what} queued #{p}"),
@@ -267,12 +290,21 @@ pub fn reconcile(jobs: &mut [Job], cfg: &Config) -> Result<()> {
     } else {
         cfg.hosts
             .iter()
-            .map(|h| match &h.memory_cap {
-                Some(c) => crate::config::bytes(c).unwrap_or(0),
-                None if h.is_local() => cfg.memory_cap_bytes,
-                // Probed later: placement decides. Not probed: placement gives it nothing.
-                None if cfg.probe_hosts => u64::MAX,
-                None => 0,
+            .map(|h| {
+                match h
+                    .pool
+                    .as_ref()
+                    .filter(|_| h.shared())
+                    .or(h.memory_cap.as_ref())
+                {
+                    Some(c) => crate::config::bytes(c).unwrap_or(0),
+                    // A pool sized from physical memory: placement decides.
+                    None if h.shared() && !cfg.memory_cap_configured => u64::MAX,
+                    None if h.is_local() => cfg.memory_cap_bytes,
+                    // Probed later: placement decides. Not probed: placement gives it nothing.
+                    None if cfg.probe_hosts => u64::MAX,
+                    None => 0,
+                }
             })
             .max()
             .unwrap_or(cfg.memory_cap_bytes)
@@ -384,6 +416,10 @@ pub fn run(
         &state,
         RECOVERY_CLEANUP_LIMIT,
     )?;
+    // Recovery ended every run of the previous daemon, the paused ones too.
+    for j in &mut jobs {
+        j.memory.paused = None;
+    }
     reconcile(&mut jobs, &cfg)?;
     store.save_many(&jobs)?;
     redact_finished(&store, &state, &jobs);
@@ -401,12 +437,13 @@ pub fn run(
         sessions: HashMap::new(),
         facts: Default::default(),
         pipeline,
+        peaks: Default::default(),
+        pool_ticks: HashMap::new(),
+        prober_started: false,
     };
+    s.load_peaks();
     s.facts.set_hosts(s.cfg.hosts.clone());
-    if s.cfg.probe_hosts {
-        s.facts
-            .spawn_prober(s.state.join("jobs"), Duration::from_secs(5));
-    }
+    s.start_prober();
     s.facts.spawn_scanner(
         s.state.clone(),
         Duration::from_millis(s.cfg.disk_scan_ms),
@@ -435,6 +472,10 @@ pub fn run(
         s.reap()?;
         s.expire_sessions()?;
         s.power.poll();
+        if !stopping {
+            s.pool_tick()?;
+            s.watch_pools();
+        }
         if stopping {
             if s.runners.is_empty() {
                 break;
@@ -646,6 +687,9 @@ mod maintenance_tests {
             pipeline: std::rc::Rc::new(Pipeline::local(
                 &Config::resolve(Default::default(), 2, 8 << 30).unwrap(),
             )),
+            peaks: Default::default(),
+            pool_ticks: HashMap::new(),
+            prober_started: false,
         }
     }
     /// A daemon configured to accept credentials (allow_secret_env), where
@@ -675,6 +719,7 @@ mod maintenance_tests {
             session: None,
             keep: false,
             retry: None,
+            memory_mode: None,
         }
     }
     fn submit_in(dir: &Path, token: &str, session: &str, keep: bool) -> Request {
@@ -701,6 +746,7 @@ mod maintenance_tests {
                 session: Some(session.into()),
                 keep,
                 retry: None,
+                memory_mode: None,
             },
             _ => unreachable!(),
         }
@@ -782,6 +828,7 @@ mod maintenance_tests {
             session: None,
             keep: false,
             retry: None,
+            memory_mode: None,
         })
         .unwrap();
         let refused = s.handle(Request::Submit {
@@ -802,6 +849,7 @@ mod maintenance_tests {
             session: None,
             keep: false,
             retry: None,
+            memory_mode: None,
         });
         assert!(refused.is_err());
         drop(s);
@@ -883,6 +931,7 @@ mod maintenance_tests {
             session: None,
             keep: false,
             retry: None,
+            memory_mode: None,
         }
     }
     fn assert_redacted(ctx: &crate::model::Context) {

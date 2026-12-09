@@ -8,7 +8,7 @@ import os, stat, sys, tempfile, time, uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from smoke import BIN, Fixture  # noqa: E402
+from smoke import BIN, Fixture, advancing  # noqa: E402
 
 FAKE_SSH = """#!/bin/sh
 # ssh-shaped fake: skip options and the destination, run the command in a fake remote home.
@@ -66,6 +66,41 @@ name = "prefer-far"
 when = {{ labels = "spill-back|move" }}
 prefer = {{ host = "far", weight = 10 }}
 """
+
+
+# One remote host in shared mode, for the pool's reach over ssh.
+POOL_HOST = f"""
+[[hosts]]
+name = "far"
+max_load = 1000
+ssh = "far-host"
+bin = "{BIN}"
+memory_mode = "shared"
+pool = "1000MiB"
+"""
+
+
+def pool_test(f):
+    # The daemon pauses a remote job through its helper: the tree stops on the host, the
+    # helper and its ssh keep running, and a resume takes the same road.
+    job, counter = f.ticker("remote")
+    assert f.status(job)["host"] == "far" and f.status(job)["memory"]["mode"] == "shared"
+    f.set_facts(950)
+    f.until("the remote job is paused", lambda: f.paused(job))
+    f.until("the remote tree stops", lambda: not advancing(counter))
+    f.set_facts(100)
+    f.until("the remote job resumes", lambda: not f.paused(job))
+    f.until("the remote tree runs again", lambda: advancing(counter))
+    # At critical the job is killed on the host and queued again.
+    f.set_facts(985)
+    f.until("the remote job is requeued", lambda: f.status(job)["state"] == "queued")
+    assert not advancing(counter) and f.status(job)["attempt"] == 1
+    f.set_facts(100)
+    f.wait(job, "running", timeout=30)
+    f.until("it runs again", lambda: advancing(counter))
+    f.rpc("cancel", id=job["id"])
+    f.wait(job, timeout=30)
+    print("PASS: a remote job is paused, resumed, killed and requeued by its host's pool")
 
 
 def submit(f, argv, labels, timeout_ms=10000):
@@ -240,6 +275,11 @@ if __name__ == "__main__":
         fixture.configure(extra=HOSTS, queues='["2s", "10s", "30s"]', cap="1GiB")
         fixture.start()
         test(fixture, remote, old_bin)
+        fixture.set_facts(100)
+        fixture.configure(extra=POOL_HOST, queues='["2s", "10s", "60s"]', cap="1GiB")
+        fixture.rpc("reload")
+        fixture.until("the remote pool is measured", lambda: fixture.pool()["used_bytes"] == 100 * 2**20)
+        pool_test(fixture)
     except BaseException:
         print((fixture.root / "server.log").read_text(), file=sys.stderr)
         raise

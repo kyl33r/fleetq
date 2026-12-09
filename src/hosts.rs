@@ -2,10 +2,11 @@
 //! cgroup headroom). The local machine is a host; remote hosts are reached with plain
 //! `ssh` and need only the `fleetq` binary installed (no remote daemon, no inbound ports).
 
+use crate::memory::{MemoryMode, Pressure};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
     time::Duration,
@@ -31,9 +32,9 @@ pub struct HostConfig {
     /// Free-form host tags rules can match (`macos`, `push`, `gpu`).
     #[serde(default)]
     pub tags: Vec<String>,
-    /// Concurrent jobs on this host.
-    #[serde(default = "default_runners")]
-    pub runners: usize,
+    /// Concurrent jobs on this host. Default: 2 in `reserved` mode, unlimited in `shared`.
+    #[serde(default)]
+    pub runners: Option<usize>,
     /// Of those, at most this many jobs labelled `heavy`.
     #[serde(default)]
     pub heavy_runners: Option<usize>,
@@ -41,6 +42,29 @@ pub struct HostConfig {
     /// host's physical memory as probed, times 3/4.
     #[serde(default)]
     pub memory_cap: Option<String>,
+    /// How this host's jobs account for memory; default: the daemon's `memory_mode`.
+    #[serde(default)]
+    pub memory_mode: Option<MemoryMode>,
+    /// Shared mode: the pool's size (`28GiB`). Default: `memory_cap` when set, else the
+    /// host's physical memory less `headroom`.
+    #[serde(default)]
+    pub pool: Option<String>,
+    /// Shared mode: memory left to the rest of the host when `pool` and `memory_cap` are
+    /// unset. Default: 4GiB on macOS, 8GiB on Linux.
+    #[serde(default)]
+    pub headroom: Option<String>,
+    /// Shared mode marks, as fractions of the pool: resume at or under `low_water`
+    /// (0.75), pause at or over `high_water` (0.90), kill and requeue at `critical` (0.97).
+    #[serde(default)]
+    pub low_water: Option<f64>,
+    #[serde(default)]
+    pub high_water: Option<f64>,
+    #[serde(default)]
+    pub critical: Option<f64>,
+    /// Shared mode: at `critical`, kill the newest restartable job and queue it again
+    /// first. Default true; false only pauses.
+    #[serde(default)]
+    pub kill_requeue: Option<bool>,
     /// Start no job while the 1-minute load average is at or above this. Default: core count.
     #[serde(default)]
     pub max_load: Option<f64>,
@@ -93,9 +117,8 @@ fn default_bin() -> String {
 fn default_root() -> String {
     ".local/state/fleetq-remote".into()
 }
-fn default_runners() -> usize {
-    2
-}
+/// Concurrent jobs on a `reserved` host that sets no `runners`.
+pub const RESERVED_DEFAULT_RUNNERS: usize = 2;
 
 impl HostConfig {
     pub fn local(name: &str, runners: usize) -> Self {
@@ -106,9 +129,16 @@ impl HostConfig {
             bin: default_bin(),
             root: default_root(),
             tags: Vec::new(),
-            runners,
+            runners: Some(runners),
             heavy_runners: None,
             memory_cap: None,
+            memory_mode: None,
+            pool: None,
+            headroom: None,
+            low_water: None,
+            high_water: None,
+            critical: None,
+            kill_requeue: None,
             max_load: None,
             max_load_high: None,
             setup_env_from: Default::default(),
@@ -127,6 +157,21 @@ impl HostConfig {
     pub fn is_local(&self) -> bool {
         self.ssh.is_none()
     }
+    pub fn shared(&self) -> bool {
+        self.memory_mode == Some(MemoryMode::Shared)
+    }
+    /// Jobs this host runs at once; unlimited when unset (a shared host).
+    pub fn runner_limit(&self) -> usize {
+        self.runners.unwrap_or(usize::MAX)
+    }
+    /// The pool's `(low_water, high_water, critical)` marks.
+    pub fn marks(&self) -> (f64, f64, f64) {
+        (
+            self.low_water.unwrap_or(0.75),
+            self.high_water.unwrap_or(0.90),
+            self.critical.unwrap_or(0.97),
+        )
+    }
     pub fn validate(&self) -> Result<()> {
         ensure!(
             !self.name.is_empty()
@@ -138,8 +183,14 @@ impl HostConfig {
             self.name
         );
         ensure!(
-            self.runners > 0,
+            self.runners != Some(0),
             "host {}: runners must be positive",
+            self.name
+        );
+        let (low, high, critical) = self.marks();
+        ensure!(
+            0.0 < low && low < high && high < critical && critical <= 1.0,
+            "host {}: marks must satisfy 0 < low_water < high_water < critical <= 1",
             self.name
         );
         if let Some(ssh) = &self.ssh {
@@ -162,8 +213,14 @@ impl HostConfig {
             self.name
         );
         self.disk_policy()?;
-        if let Some(v) = &self.memory_cap {
-            crate::config::bytes(v).with_context(|| format!("host {}: memory_cap", self.name))?;
+        for (field, value) in [
+            ("memory_cap", &self.memory_cap),
+            ("pool", &self.pool),
+            ("headroom", &self.headroom),
+        ] {
+            if let Some(v) = value {
+                crate::config::bytes(v).with_context(|| format!("host {}: {field}", self.name))?;
+            }
         }
         for h in &self.hooks {
             ensure!(
@@ -250,6 +307,40 @@ pub struct Facts {
     /// cgroup v2 `memory.high - memory.current` of the nearest limited cgroup (Linux).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cgroup_room_bytes: Option<u64>,
+    /// The kernel's memory pressure level (macOS; always normal on Linux).
+    #[serde(default)]
+    pub memory_pressure: Pressure,
+}
+impl Facts {
+    /// Memory in use on the host: what is not available to hand out.
+    pub fn used_memory_bytes(&self) -> u64 {
+        self.physical_memory_bytes
+            .saturating_sub(self.available_memory_bytes)
+    }
+}
+
+/// Names a JSON file whose fields replace the probed facts (`{"available_memory_bytes":
+/// 1073741824, "memory_pressure": "warn"}`), read at every probe. Tests use it to put a
+/// host under memory or disk pressure without allocating or filling anything.
+pub const FACTS_OVERRIDE_ENV: &str = "FLEETQ_FACTS_OVERRIDE";
+
+fn overridden(facts: Facts, file: Option<&std::path::Path>) -> Result<Facts> {
+    let Some(path) = file else {
+        return Ok(facts);
+    };
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(facts),
+        Err(e) => return Err(e).context(FACTS_OVERRIDE_ENV),
+    };
+    let fields: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&raw).context(FACTS_OVERRIDE_ENV)?;
+    let mut value = serde_json::to_value(&facts)?;
+    value
+        .as_object_mut()
+        .context("facts are an object")?
+        .extend(fields);
+    serde_json::from_value(value).context(FACTS_OVERRIDE_ENV)
 }
 
 /// Probe this machine. `dir` is the job directory's filesystem.
@@ -268,7 +359,7 @@ pub fn probe(dir: &std::path::Path) -> Result<Facts> {
         dir.display(),
         std::io::Error::last_os_error()
     );
-    Ok(Facts {
+    let facts = Facts {
         os: std::env::consts::OS.into(),
         arch: std::env::consts::ARCH.into(),
         cores: std::thread::available_parallelism()?.get(),
@@ -277,7 +368,10 @@ pub fn probe(dir: &std::path::Path) -> Result<Facts> {
         available_memory_bytes: available_memory()?,
         free_disk_bytes: (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64),
         cgroup_room_bytes: cgroup_room(),
-    })
+        memory_pressure: crate::watchdog::pressure_level(),
+    };
+    let file = std::env::var_os(FACTS_OVERRIDE_ENV).map(std::path::PathBuf::from);
+    overridden(facts, file.as_deref())
 }
 
 #[cfg(target_os = "linux")]
@@ -338,21 +432,36 @@ fn cgroup_room() -> Option<u64> {
     None
 }
 
-/// Latest facts (or probe error) per host name.
-type FactMap = HashMap<String, Result<Facts, String>>;
+/// Latest facts (or probe error) per host name, with the number of the probe that
+/// produced them.
+type FactMap = HashMap<String, (u64, Result<Facts, String>)>;
 /// Host facts kept fresh by a background thread, so dispatch never waits on ssh.
 #[derive(Clone, Default)]
 pub struct FactCache {
     facts: Arc<Mutex<FactMap>>,
     hosts: Arc<Mutex<Vec<HostConfig>>>,
+    /// Hosts probed at the fast cadence: shared pools with work on or waiting for them.
+    watched: Arc<Mutex<HashSet<String>>>,
 }
+/// The probe interval of a watched host.
+const WATCHED_PROBE: Duration = Duration::from_secs(2);
 impl FactCache {
     pub fn get(&self, host: &str) -> Option<Result<Facts, String>> {
-        self.facts.lock().ok()?.get(host).cloned()
+        self.facts.lock().ok()?.get(host).map(|(_, f)| f.clone())
+    }
+    /// Which probe of `host` the current facts are from; it changes with every probe.
+    pub fn probe_number(&self, host: &str) -> Option<u64> {
+        self.facts.lock().ok()?.get(host).map(|(n, _)| *n)
     }
     pub fn set(&self, host: &str, facts: Result<Facts, String>) {
         if let Ok(mut m) = self.facts.lock() {
-            m.insert(host.into(), facts);
+            let n = m.get(host).map_or(0, |(n, _)| n + 1);
+            m.insert(host.into(), (n, facts));
+        }
+    }
+    pub fn set_watched(&self, hosts: HashSet<String>) {
+        if let Ok(mut w) = self.watched.lock() {
+            *w = hosts;
         }
     }
     /// The hosts the prober visits; replaced on configuration reload.
@@ -361,20 +470,34 @@ impl FactCache {
             *h = hosts;
         }
     }
-    /// Probe every host every `every`: the local one in-process, remotes over ssh.
+    /// Probe every host every `every`, and a watched host every 2 s: the local one
+    /// in-process, remotes over ssh.
     pub fn spawn_prober(&self, local_dir: std::path::PathBuf, every: Duration) {
         let cache = self.clone();
-        std::thread::spawn(move || loop {
-            let hosts = cache.hosts.lock().map(|h| h.clone()).unwrap_or_default();
-            for h in &hosts {
-                let facts = if h.is_local() {
-                    probe(&local_dir).map_err(|e| format!("{e:#}"))
-                } else {
-                    remote_probe(h)
-                };
-                cache.set(&h.name, facts);
+        std::thread::spawn(move || {
+            let mut probed: HashMap<String, std::time::Instant> = HashMap::new();
+            loop {
+                let hosts = cache.hosts.lock().map(|h| h.clone()).unwrap_or_default();
+                let watched = cache.watched.lock().map(|w| w.clone()).unwrap_or_default();
+                for h in &hosts {
+                    let interval = if watched.contains(&h.name) {
+                        WATCHED_PROBE.min(every)
+                    } else {
+                        every
+                    };
+                    if probed.get(&h.name).is_some_and(|t| t.elapsed() < interval) {
+                        continue;
+                    }
+                    let facts = if h.is_local() {
+                        probe(&local_dir).map_err(|e| format!("{e:#}"))
+                    } else {
+                        remote_probe(h)
+                    };
+                    probed.insert(h.name.clone(), std::time::Instant::now());
+                    cache.set(&h.name, facts);
+                }
+                std::thread::sleep(Duration::from_millis(200).min(every));
             }
-            std::thread::sleep(every);
         });
     }
 }
@@ -511,6 +634,66 @@ mod tests {
             f.available_memory_bytes > 0 && f.available_memory_bytes <= f.physical_memory_bytes * 2
         );
         assert!(f.free_disk_bytes > 0);
+    }
+
+    #[test]
+    fn an_override_file_replaces_the_named_facts_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("facts.json");
+        let probed = Facts {
+            cores: 8,
+            physical_memory_bytes: 64 << 30,
+            available_memory_bytes: 60 << 30,
+            free_disk_bytes: 100 << 30,
+            ..Default::default()
+        };
+        // No file yet: the probe stands.
+        assert_eq!(overridden(probed.clone(), Some(&file)).unwrap(), probed);
+        std::fs::write(
+            &file,
+            r#"{"available_memory_bytes": 1073741824, "memory_pressure": "warn"}"#,
+        )
+        .unwrap();
+        let f = overridden(probed.clone(), Some(&file)).unwrap();
+        assert_eq!(f.used_memory_bytes(), 63 << 30);
+        assert_eq!(f.memory_pressure, Pressure::Warn);
+        assert_eq!((f.cores, f.free_disk_bytes), (8, 100 << 30));
+        std::fs::write(&file, r#"{"memory_pressure": "melting"}"#).unwrap();
+        assert!(overridden(probed, Some(&file)).is_err());
+    }
+
+    #[test]
+    fn shared_marks_must_be_ordered_and_reserved_hosts_keep_two_runners() {
+        let mut h = HostConfig::local("box", 2);
+        h.high_water = Some(0.7);
+        assert!(h.validate().unwrap_err().to_string().contains("low_water"));
+        h.low_water = Some(0.5);
+        assert!(h.validate().is_ok());
+        h.pool = Some("lots".into());
+        assert!(h.validate().unwrap_err().to_string().contains("pool"));
+        let raw: crate::config::FileConfig = toml::from_str(
+            "[[hosts]]\nname = \"r\"\n[[hosts]]\nname = \"s\"\nssh = \"s\"\nmemory_mode = \"shared\"\n",
+        )
+        .unwrap();
+        let cfg = crate::config::Config::resolve(raw, 8, 32 << 30).unwrap();
+        assert_eq!(cfg.hosts[0].runner_limit(), RESERVED_DEFAULT_RUNNERS);
+        assert!(!cfg.hosts[0].shared());
+        assert_eq!(cfg.hosts[1].runner_limit(), usize::MAX);
+        assert!(cfg.hosts[1].shared());
+        // The top-level mode is the default of every host, the implicit local one too.
+        let resolve = |toml: &str| {
+            crate::config::Config::resolve(toml::from_str(toml).unwrap(), 8, 32 << 30).unwrap()
+        };
+        let cfg = resolve("memory_mode = \"shared\"\n[[hosts]]\nname = \"a\"\n[[hosts]]\nname = \"b\"\nssh = \"b\"\nmemory_mode = \"reserved\"\n");
+        assert!(cfg.hosts[0].shared() && !cfg.hosts[1].shared());
+        let cfg = resolve("memory_mode = \"shared\"\n");
+        assert!(cfg.hosts[0].shared());
+        assert_eq!(cfg.hosts[0].runner_limit(), usize::MAX);
+        assert_eq!(
+            resolve("memory_mode = \"shared\"\nrunners = 3\n").hosts[0].runner_limit(),
+            3
+        );
+        assert_eq!(resolve("").hosts[0].runner_limit(), 8);
     }
 
     #[test]

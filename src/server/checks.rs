@@ -38,6 +38,7 @@ impl Server {
             heavy,
             timeout_ms,
             max_memory_bytes,
+            memory_mode,
         } = request
         else {
             anyhow::bail!("not a check request");
@@ -62,6 +63,7 @@ impl Server {
                 heavy,
                 timeout_ms,
                 max_memory_bytes,
+                memory_mode,
             },
             lane,
         })
@@ -161,6 +163,7 @@ impl Server {
             .or(plan.timeout_ms)
             .unwrap_or(self.cfg.default_timeout_ms)
             .min(*self.cfg.queues_ms.last().unwrap());
+        let declared = opts.max_memory_bytes.or(plan.memory_bytes).is_some();
         let memory = opts
             .max_memory_bytes
             .or(plan.memory_bytes)
@@ -210,7 +213,18 @@ impl Server {
                 failed_in: None,
                 lane: plan.lane.clone(),
             }),
+            memory: crate::memory::JobMemory {
+                requested_mode: opts.memory_mode,
+                declared,
+                key: Some(crate::memory::history_key(
+                    &format!("check:{}", plan.check),
+                    Some(&plan.repo.url),
+                    None,
+                )),
+                ..Default::default()
+            },
         };
+        j.memory.expected_bytes = Some(self.expected_memory(&j));
         if let crate::pipeline::Verdict::Reject { rule, reason } =
             self.pipeline().admit(&j, &self.host_views())
         {
@@ -269,6 +283,7 @@ impl Server {
             heavy: None,
             timeout_ms: None,
             max_memory_bytes: None,
+            memory_mode: self.jobs[i].memory.requested_mode,
         };
         let mut meta_out = meta.clone();
         // Generic output has no stable failure keys, so a baseline could not be compared.
@@ -405,6 +420,7 @@ pub(super) struct CheckOptions {
     pub(super) heavy: Option<bool>,
     pub(super) timeout_ms: Option<u64>,
     pub(super) max_memory_bytes: Option<u64>,
+    pub(super) memory_mode: Option<crate::memory::MemoryMode>,
 }
 
 /// A check request after validation, before the git work.

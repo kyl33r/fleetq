@@ -1,6 +1,7 @@
 use crate::{
     env::EnvPolicy,
     hosts::HostConfig,
+    memory::MemoryMode,
     rules::{Rule, RuleConfig},
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -46,6 +47,11 @@ pub struct FileConfig {
     pub default_max_memory: String,
     pub runners: Option<usize>,
     pub memory_cap: Option<String>,
+    /// `reserved` (default): a job reserves its declared memory. `shared`: jobs share a
+    /// measured pool per host. A host and a job can each override it.
+    pub memory_mode: MemoryMode,
+    /// What a shared pool expects of a job with no history and no declared memory.
+    pub default_expected_memory: String,
     pub aging_after: String,
     pub monitor_interval: String,
     pub log_cap: String,
@@ -94,6 +100,8 @@ impl Default for FileConfig {
             default_max_memory: "4GiB".into(),
             runners: None,
             memory_cap: None,
+            memory_mode: MemoryMode::Reserved,
+            default_expected_memory: "1GiB".into(),
             aging_after: "30s".into(),
             monitor_interval: "100ms".into(),
             log_cap: "16MiB".into(),
@@ -125,6 +133,10 @@ pub struct Config {
     pub default_memory_bytes: u64,
     pub runners: usize,
     pub memory_cap_bytes: u64,
+    /// `memory_cap` was written in the configuration, not derived from physical memory.
+    pub memory_cap_configured: bool,
+    pub memory_mode: MemoryMode,
+    pub default_expected_bytes: u64,
     pub aging_ms: u64,
     pub monitor_ms: u64,
     pub log_cap_bytes: u64,
@@ -208,6 +220,10 @@ impl Config {
             default_memory_bytes: bytes(&raw.default_max_memory)?,
             runners,
             memory_cap_bytes,
+            memory_cap_configured: raw.memory_cap.is_some(),
+            memory_mode: raw.memory_mode,
+            default_expected_bytes: bytes(&raw.default_expected_memory)
+                .context("default_expected_memory")?,
             aging_ms: duration(&raw.aging_after)?,
             monitor_ms,
             log_cap_bytes: bytes(&raw.log_cap)?,
@@ -234,11 +250,24 @@ impl Config {
             disk_scan_ms: duration(&raw.disk_scan_interval).context("disk_scan_interval")?,
             disk_gc: raw.disk_gc,
             hosts: {
-                let hosts = if raw.hosts.is_empty() {
-                    vec![HostConfig::local("local", runners)]
+                let mut hosts = if raw.hosts.is_empty() {
+                    let mut local = HostConfig::local("local", runners);
+                    // An explicit `runners` still limits a shared pool; the CPU-count
+                    // default does not.
+                    if raw.memory_mode == MemoryMode::Shared && raw.runners.is_none() {
+                        local.runners = None;
+                    }
+                    vec![local]
                 } else {
                     raw.hosts.clone()
                 };
+                for h in &mut hosts {
+                    let mode = *h.memory_mode.get_or_insert(raw.memory_mode);
+                    if mode == MemoryMode::Reserved {
+                        h.runners
+                            .get_or_insert(crate::hosts::RESERVED_DEFAULT_RUNNERS);
+                    }
+                }
                 for (i, h) in hosts.iter().enumerate() {
                     h.validate().with_context(|| format!("hosts[{i}]"))?;
                     ensure!(

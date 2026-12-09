@@ -10,6 +10,7 @@ pub mod hooks;
 pub mod hosts;
 pub mod mcp;
 pub mod mcp_http;
+pub mod memory;
 pub mod model;
 pub mod native;
 pub mod parse;

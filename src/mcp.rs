@@ -62,6 +62,9 @@ struct SubmitParams {
     /// Keep running if this agent session expires; queued work is still withdrawn.
     #[serde(default)]
     keep: bool,
+    /// reserved: hold max_memory for this job. shared: share the host's measured pool,
+    /// where the job may be paused under memory pressure. Omitted: the host's mode.
+    memory_mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -91,6 +94,8 @@ struct CheckParams {
     /// Run in this named, persistent checkout of the repository (configured lanes only).
     #[serde(default)]
     lane: Option<String>,
+    /// reserved or shared for this check. Omitted: the mode of the host it runs on.
+    memory_mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -220,6 +225,9 @@ impl ToolError {
 }
 type ToolResponse = std::result::Result<Value, ToolError>;
 
+fn memory_mode(s: Option<&str>) -> anyhow::Result<Option<crate::memory::MemoryMode>> {
+    s.map(crate::memory::MemoryMode::parse).transpose()
+}
 fn invalid(e: impl std::fmt::Display) -> ToolError {
     ToolError::new("invalid_input", e.to_string())
 }
@@ -378,6 +386,7 @@ impl Adapter {
             session: Some(self.session.to_string()),
             keep: p.keep,
             retry: None,
+            memory_mode: memory_mode(p.memory_mode.as_deref())?,
         })
     }
     async fn wait_many_for(&self, p: WaitManyParams) -> ToolResponse {
@@ -514,6 +523,10 @@ impl Adapter {
     async fn fleetq_check(&self, Parameters(p): Parameters<CheckParams>) -> CallToolResult {
         self.submitted
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        let memory_mode = match memory_mode(p.memory_mode.as_deref()) {
+            Ok(mode) => mode,
+            Err(e) => return invalid(e).result(None),
+        };
         tool_result(
             self.rpc(Request::Check {
                 repo_path: p.repo_path,
@@ -529,6 +542,7 @@ impl Adapter {
                 heavy: None,
                 timeout_ms: None,
                 max_memory_bytes: None,
+                memory_mode,
             })
             .await,
         )
@@ -571,9 +585,14 @@ impl Adapter {
             if let Some(rows) = v["jobs"].as_array_mut() {
                 for row in rows {
                     let j = &row["job"];
-                    *row = json!({"id":j["id"],"sequence":j["sequence"],"state":j["state"],"emergency":j["emergency"],
+                    let mut shown = json!({"id":j["id"],"sequence":j["sequence"],"state":j["state"],"emergency":j["emergency"],
                         "queue_limit_ms":j["queue_limit_ms"],"max_memory_bytes":j["max_memory_bytes"],
                         "submitted_at_ms":j["submitted_at_ms"],"started_at_ms":j["started_at_ms"],"estimate":row["estimate"]});
+                    // A job a shared memory pool holds stopped says why and since when.
+                    if j["memory"]["paused"].is_object() {
+                        shown["paused"] = j["memory"]["paused"].clone();
+                    }
+                    *row = shown;
                 }
             }
             v
@@ -753,7 +772,7 @@ mod tests {
             json!(["cwd", "submission_token"])
         );
         let properties = submit.input_schema["properties"].as_object().unwrap();
-        assert_eq!(properties.len(), 12);
+        assert_eq!(properties.len(), 13);
         for field in [
             "cwd",
             "submission_token",
@@ -767,6 +786,7 @@ mod tests {
             "priority",
             "labels",
             "keep",
+            "memory_mode",
         ] {
             assert!(properties.contains_key(field), "missing {field}");
         }

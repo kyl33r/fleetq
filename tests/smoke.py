@@ -19,6 +19,9 @@ import uuid
 
 BIN = Path(sys.argv[1] if len(sys.argv) > 1 else "target/release/fleetq").resolve()
 ACTIVE = {"queued", "starting", "running", "cancelling"}
+MIB = 1 << 20
+# Rewrites its counter file every 50 ms, so a test can see whether the job is running.
+TICKER = "import sys,time\nn=0\nwhile True:\n n+=1\n open(sys.argv[1],'w').write(str(n))\n time.sleep(.05)"
 
 
 class Fixture:
@@ -29,6 +32,8 @@ class Fixture:
         self.config = self.root / "config.toml"
         self.state = self.root / "state"
         self.log = (self.root / "server.log").open("ab")
+        # The daemon's probe takes its host facts from this file while it exists.
+        self.facts = self.root / "facts.json"
         self.process = None
         self.configure()
         try:
@@ -53,7 +58,8 @@ FLEETQ_TEST_OVERRIDE = "server"
 ''')
 
     def start(self):
-        self.process = subprocess.Popen([str(BIN), "--socket", str(self.sock), "server", "--config", str(self.config), "--state-dir", "state"], cwd=self.root, stdout=self.log, stderr=self.log)
+        env = dict(os.environ, FLEETQ_FACTS_OVERRIDE=str(self.facts))
+        self.process = subprocess.Popen([str(BIN), "--socket", str(self.sock), "server", "--config", str(self.config), "--state-dir", "state"], cwd=self.root, stdout=self.log, stderr=self.log, env=env)
         deadline = time.monotonic() + 8
         last_error = None
         while time.monotonic() < deadline:
@@ -106,6 +112,45 @@ FLEETQ_TEST_OVERRIDE = "server"
     def logs(self, j, stream="stdout"):
         return base64.b64decode(self.rpc("logs", id=j["id"], stream=stream)["data_base64"])
 
+    def set_facts(self, used_mib, pressure="normal"):
+        """Make the next probes see a 1024 MiB host with `used_mib` in use."""
+        fresh = self.root / "facts.new"
+        fresh.write_text(json.dumps(dict(physical_memory_bytes=1024 * MIB, available_memory_bytes=(1024 - used_mib) * MIB, memory_pressure=pressure)))
+        fresh.replace(self.facts)
+
+    def pool(self):
+        return self.rpc("queues")["hosts"][0]["pool"]
+
+    def until(self, what, check, timeout=20):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if check():
+                return
+            time.sleep(.05)
+        raise AssertionError(f"never happened: {what}; {(self.root / 'server.log').read_text()}")
+
+    def ticker(self, name, **kw):
+        """A job that keeps counting into a file, and that file."""
+        counter = self.root / f"{name}.count"
+        job = self.submit([sys.executable, "-c", TICKER, str(counter)], timeout=60000, memory=64 * MIB, **kw)
+        self.wait(job, "running")
+        self.until(f"{name} counts", counter.exists)
+        return job, counter
+
+    def paused(self, j):
+        return self.status(j)["memory"].get("paused")
+
+
+def advancing(counter, within=2):
+    """Whether the ticker behind `counter` counts on within `within` seconds."""
+    before = counter.read_text()
+    deadline = time.monotonic() + within
+    while time.monotonic() < deadline:
+        if counter.read_text() not in ("", before):
+            return True
+        time.sleep(.05)
+    return False
+
 
 def supervisor_freezes_clocks():
     # A job with a 1 s limit is held stopped for 1.5 s. Its timeout does not fire, and
@@ -127,6 +172,130 @@ def supervisor_freezes_clocks():
         assert result["state"] == "succeeded", result
         assert result["paused_ms"] >= 1300 and result["elapsed_ms"] < 1000, result
     print("PASS: a paused job's clocks are frozen", flush=True)
+
+
+def memory_modes(f):
+    shared = dict(runners=4, cap="1000MiB", aging="60s", queues='["150ms", "500ms", "2s", "10s", "60s"]', extra='memory_mode = "shared"\ndefault_expected_memory = "32MiB"\n')
+    f.set_facts(100)
+    f.configure(**shared)
+    f.rpc("reload")
+    f.until("the pool is measured", lambda: f.pool()["used_bytes"] == 100 * MIB)
+    assert f.rpc("queues")["hosts"][0]["memory_mode"] == "shared"
+
+    # Admission counts growth. Two jobs that each declare 450 MiB would both fit a 1000 MiB
+    # reservation budget, and measured use says 100 MiB. But the first has yet to grow.
+    first = f.submit(["/bin/sleep", "60"], timeout=60000, memory=450 * MIB)
+    f.wait(first, "running")
+    assert f.status(first)["memory"]["mode"] == "shared"
+    second = f.submit(["/bin/sleep", "60"], timeout=60000, memory=450 * MIB)
+    time.sleep(.3)
+    assert f.status(second)["state"] == "queued"
+    why = f.rpc("explain", id=second["id"])["hosts"][0]
+    assert "growth" in why["limits"][0]["reason"] and why["limits"][0]["rule"] == "memory_pool", why
+    assert why["pool"]["growth_bytes"] > 400 * MIB and why["memory_need_bytes"] == 450 * MIB, why
+    for job in [first, second]:
+        f.rpc("cancel", id=job["id"])
+        f.wait(job)
+
+    # Without a declared size there is no per-job cap: 80 MiB under a 64 MiB default runs.
+    context = dict(command=dict(kind="exec", argv=[sys.executable, "-c", "import time; a=bytearray(80*1024*1024); time.sleep(.5)"]), cwd=str(f.root), env={})
+    uncapped = f.rpc("submit", token=str(uuid.uuid4()), context=context, timeout_ms=10000)
+    assert f.wait(uncapped)["state"] == "succeeded"
+
+    # High water pauses the newest job: its tree stops, the older job runs on.
+    old, old_count = f.ticker("old")
+    new, new_count = f.ticker("new")
+    f.set_facts(950)
+    f.until("the newest job is paused", lambda: f.paused(new))
+    assert "paused (pool at 9" in f.status(new)["summary"], f.status(new)["summary"]
+    assert not f.paused(old) and advancing(old_count) and not advancing(new_count)
+    listing = subprocess.run([str(BIN), "--socket", str(f.sock), "jobs"], capture_output=True, check=True, text=True).stdout
+    assert any(new["id"] in line and "paused" in line for line in listing.splitlines()), listing
+    # Between the marks the pool has room for a small job, but the paused job is first.
+    waiting = f.submit(["/bin/echo", "after the pause"], timeout=60000, memory=16 * MIB)
+    f.set_facts(760)
+    f.until("the pool is measured again", lambda: f.pool()["used_bytes"] == 760 * MIB)
+    time.sleep(.3)
+    assert f.status(waiting)["state"] == "queued" and f.paused(new)
+    reason = f.rpc("explain", id=waiting["id"])["hosts"][0]["limits"][0]["reason"]
+    assert "paused job(s) resume before" in reason, reason
+    # Low water resumes it, and only then the queued job starts.
+    f.set_facts(100)
+    f.until("the paused job resumes", lambda: not f.paused(new))
+    assert advancing(new_count)
+    assert f.wait(waiting)["state"] == "succeeded"
+    f.rpc("cancel", id=old["id"])
+    f.wait(old)
+
+    # Host memory pressure pauses with memory showing free.
+    f.set_facts(100, "warn")
+    f.until("pressure pauses the job", lambda: f.paused(new))
+    assert f.paused(new)["reason"] == "host memory pressure warn"
+    f.set_facts(100)
+    f.until("the job resumes", lambda: not f.paused(new))
+    f.rpc("cancel", id=new["id"])
+    f.wait(new)
+
+    # Critical: pausing frees nothing, so the newest restartable job is killed and queued
+    # again first, with no attempt counted. A push job is only ever paused.
+    f.configure(**dict(shared, runners=2))
+    f.rpc("reload")
+    push, _ = f.ticker("push", labels=["push"])
+    victim, victim_count = f.ticker("victim")
+    f.set_facts(985)
+    f.until("the restartable job is killed and requeued", lambda: f.status(victim)["state"] == "queued")
+    requeued = f.status(victim)
+    assert requeued["attempt"] == 1 and "history" not in requeued, requeued
+    assert requeued["memory"]["front"] and requeued["memory"]["pool_requeues"] == 1, requeued
+    assert not advancing(victim_count)
+    assert [x["next"] for x in f.rpc("failures", limit=10)["failures"] if x["id"] == victim["id"]] == ["requeued_first"]
+    f.until("the push job is paused", lambda: f.paused(push))
+    urgent = f.submit(["/bin/echo", "urgent"], timeout=60000, memory=16 * MIB, priority="high")
+    time.sleep(4.5)
+    assert f.status(push)["state"] == "running" and f.paused(push), f.status(push)
+    # Memory is back: the paused job resumes, then the killed job starts before the
+    # high-priority job that also waited (two runners: it waits for one).
+    f.set_facts(100)
+    f.wait(victim, "running", timeout=20)
+    assert not f.paused(push) and f.status(urgent)["state"] == "queued"
+    for job in [victim, push]:
+        f.rpc("cancel", id=job["id"])
+        f.wait(job)
+    assert f.wait(urgent)["state"] == "succeeded"
+
+    # A job submitted as reserved keeps its guarantee on a shared host: its reservation
+    # leaves the pool, and the pool never pauses it.
+    cli = subprocess.run([str(BIN), "--socket", str(f.sock), "--json", "submit", "--memory-mode", "reserved", "--max-memory", "300MiB", "--timeout", "60s", "--", "/bin/sleep", "60"], cwd=f.root, check=True, capture_output=True)
+    reserved = json.loads(cli.stdout)
+    f.wait(reserved, "running")
+    assert f.status(reserved)["memory"]["mode"] == "reserved"
+    pool = f.pool()
+    assert pool["reserved_bytes"] == 300 * MIB and pool["size_bytes"] == 700 * MIB, pool
+    sharer, sharer_count = f.ticker("sharer")
+    # 650 MiB is over the high-water mark of the 700 MiB left, and under its critical mark.
+    f.set_facts(650)
+    f.until("the shared job is paused", lambda: f.paused(sharer))
+    time.sleep(2.5)
+    assert not f.paused(reserved) and f.status(reserved)["state"] == "running"
+
+    # A reload to reserved needs no drain: the paused job resumes at once and keeps the
+    # mode it started under; a job started afterwards reserves.
+    f.configure(runners=4, cap="1000MiB", aging="60s", queues=shared["queues"])
+    f.rpc("reload")
+    assert not f.paused(sharer) and f.status(sharer)["memory"]["mode"] == "shared"
+    assert advancing(sharer_count)
+    host = f.rpc("queues")["hosts"][0]
+    assert host["memory_mode"] == "reserved" and host["pool"] is None, host
+    late = f.submit(["/bin/sleep", "60"], timeout=60000)
+    f.wait(late, "running")
+    assert f.status(late)["memory"]["mode"] == "reserved"
+    for job in [reserved, sharer, late]:
+        f.rpc("cancel", id=job["id"])
+        f.wait(job)
+    f.facts.unlink()
+    f.configure()
+    f.rpc("reload")
+    print("PASS: shared pool admission, pause and resume, kill and requeue, reserved jobs, mode reload", flush=True)
 
 
 def test(f):
@@ -233,6 +402,7 @@ def test(f):
     f.rpc("reload")
 
     supervisor_freezes_clocks()
+    memory_modes(f)
 
     # Output flooding stays bounded and never postpones the timeout.
     flood = f.submit([sys.executable, "-c", "import os;\nwhile True: os.write(1,b'x'*8192); os.write(2,b'y'*8192)"], timeout=150)

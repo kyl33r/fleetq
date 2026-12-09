@@ -152,6 +152,7 @@ def test(f):
         assert set(submit_schema["properties"]) == {
             "cwd", "submission_token", "argv", "shell", "shell_executable",
             "timeout", "max_memory", "emergency", "env", "priority", "labels", "keep",
+            "memory_mode",
         }
         assert offline.call("fleetq_queues", error=True)["error"]["code"] == "daemon_unavailable"
         failure = offline.call(

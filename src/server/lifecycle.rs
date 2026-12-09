@@ -94,6 +94,20 @@ impl Server {
                     self.runners.remove(&id);
                     continue;
                 }
+                if self.jobs[i].memory.pool_kill
+                    && outcome.state == JobState::Interrupted
+                    && !quarantine
+                    && !self.jobs[i].cancellation_requested
+                {
+                    self.log_failure(i, &outcome, "requeued_first");
+                    self.requeue_front(i, &outcome)?;
+                    self.runners.remove(&id);
+                    continue;
+                }
+                if pool::ran_to_its_peak(outcome.state) {
+                    let key = self.jobs[i].memory.key.clone();
+                    self.record_peak(key.as_deref(), outcome.stats.peak_sampled_footprint_bytes);
+                }
                 if outcome.state.is_watchdog_kill() {
                     let j = &self.jobs[i];
                     let mut retry =
@@ -127,6 +141,8 @@ impl Server {
                 j.outcome = Some(outcome);
                 j.helper_pid = None;
                 j.helper_token = None;
+                j.memory.paused = None;
+                j.memory.pool_kill = false;
                 self.store.save(&j)?;
                 self.jobs[i] = j;
                 self.runners.remove(&id);
@@ -141,18 +157,7 @@ impl Server {
     /// Put a job that never started back in the queue as it was: same attempt and priority.
     fn requeue_unstarted(&mut self, i: usize) -> Result<()> {
         let mut j = self.jobs[i].clone();
-        // Only what this launch wrote; a check's `work` directory is made at submission.
-        let dir = self.dir(&j.id);
-        for file in [
-            "spec.json",
-            "result.json",
-            "stdout",
-            "stderr",
-            crate::remote::REMOTE_SPEC,
-            crate::remote::REMOTE_RESULT,
-        ] {
-            let _ = std::fs::remove_file(dir.join(file));
-        }
+        self.clear_launch_files(&j.id);
         j.host = None;
         j.state = JobState::Queued;
         j.started_at_ms = None;
@@ -160,9 +165,31 @@ impl Server {
         j.outcome = None;
         j.helper_pid = None;
         j.helper_token = None;
+        j.memory.mode = None;
+        j.memory.paused = None;
         self.store.save(&j)?;
         self.jobs[i] = j;
         Ok(())
+    }
+    /// Remove what a launch wrote into the job directory. A check's `work` directory is
+    /// made at submission and stays.
+    pub(super) fn clear_launch_files(&self, id: &str) {
+        let dir = self.dir(id);
+        for file in [
+            "spec.json",
+            "result.json",
+            "stdout",
+            "stderr",
+            "started.json",
+            "processes.json",
+            "exec_error.json",
+            crate::remote::REMOTE_SPEC,
+            crate::remote::REMOTE_RESULT,
+            crate::remote::REMOTE_STATS,
+            crate::remote::PAUSE_REQUEST,
+        ] {
+            let _ = std::fs::remove_file(dir.join(file));
+        }
     }
     /// Put a watchdog-killed job back in the queue for its next attempt, at low priority.
     /// The attempt's directory (logs, result) is kept as `<id>.attempt-<n>`.
@@ -192,6 +219,9 @@ impl Server {
         j.outcome = None;
         j.helper_pid = None;
         j.helper_token = None;
+        j.memory.mode = None;
+        j.memory.paused = None;
+        j.memory.pool_kill = false;
         self.store.save(&j)?;
         self.jobs[i] = j;
         Ok(())

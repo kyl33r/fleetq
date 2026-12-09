@@ -117,6 +117,14 @@ pub fn atomic_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
     File::open(path.parent().context("file has no parent")?)?.sync_all()?;
     Ok(())
 }
+/// A wall-clock time as local `HH:MM`.
+pub fn local_hh_mm(at_ms: u64) -> String {
+    let secs = (at_ms / 1000) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: localtime_r fills `tm` from a valid time_t.
+    unsafe { libc::localtime_r(&secs, &mut tm) };
+    format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+}
 pub fn runtime_dir() -> PathBuf {
     PathBuf::from(format!("/tmp/fleetq-{}", unsafe { libc::geteuid() }))
 }

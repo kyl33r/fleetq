@@ -6,6 +6,7 @@
 
 use crate::{
     config::Config,
+    memory::MemoryMode,
     model::{Job, Priority},
 };
 use std::collections::BTreeMap;
@@ -57,8 +58,25 @@ pub struct HostView {
     pub min_free_disk: Option<u64>,
     /// Lanes (`repo/lane`) of the jobs running on this host.
     pub active_lanes: Vec<String>,
+    /// The shared memory pool of a host in `shared` mode. None: jobs reserve.
+    pub pool: Option<crate::memory::Pool>,
 }
 impl HostView {
+    /// The mode a job would run under here. Only a shared host has a pool to share.
+    pub fn memory_mode(&self, job: &Job) -> MemoryMode {
+        match (&self.pool, job.memory.requested_mode) {
+            (Some(_), None | Some(MemoryMode::Shared)) => MemoryMode::Shared,
+            _ => MemoryMode::Reserved,
+        }
+    }
+    /// The memory a job must find here to start: its reservation, or in a shared pool
+    /// its expected peak.
+    pub fn memory_need(&self, job: &Job) -> u64 {
+        match self.memory_mode(job) {
+            MemoryMode::Reserved => job.max_memory_bytes,
+            MemoryMode::Shared => job.memory.expected_bytes.unwrap_or(job.max_memory_bytes),
+        }
+    }
     /// The single local host of a daemon without `[[hosts]]`.
     pub fn local(active: usize, free_memory: u64, runners: usize) -> Self {
         Self {
@@ -75,6 +93,7 @@ impl HostView {
             max_load_high: None,
             min_free_disk: None,
             active_lanes: Vec::new(),
+            pool: None,
         }
     }
 }
@@ -141,6 +160,7 @@ impl Pipeline {
                 Box::new(HeavySlots),
                 Box::new(LaneBusy),
                 Box::new(MemoryReservation),
+                Box::new(MemoryPool),
                 Box::new(Room),
             ],
         }
@@ -320,12 +340,21 @@ impl BucketOrder {
                 .or_insert(i);
         }
         let heads: Vec<usize> = heads.into_values().collect();
+        // A job the memory pool killed goes before everything, and holds its hosts.
+        let front = jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, j)| j.queued() && include(j) && j.memory.front)
+            .min_by_key(|(_, j)| j.sequence)
+            .map(|(i, _)| i);
         let aged = heads
             .iter()
             .copied()
             .filter(|i| now_ms.saturating_sub(jobs[*i].submitted_at_ms) >= self.aging_ms)
             .min_by_key(|i| jobs[*i].sequence);
-        let first = aged.or_else(|| heads.iter().copied().find(|i| jobs[*i].emergency));
+        let first = front
+            .or(aged)
+            .or_else(|| heads.iter().copied().find(|i| jobs[*i].emergency));
         let mut ordinary: Vec<usize> = jobs
             .iter()
             .enumerate()
@@ -356,6 +385,9 @@ pub struct TieredOrder {
 }
 impl TieredOrder {
     pub fn effective(&self, job: &Job, now_ms: u64) -> Priority {
+        if job.memory.front {
+            return Priority::High;
+        }
         let waited = now_ms.saturating_sub(job.submitted_at_ms);
         let steps = waited.checked_div(self.raise_after_ms).unwrap_or(0);
         (0..steps.min(2)).fold(job.priority, |p, _| p.raised())
@@ -464,23 +496,22 @@ impl Limit for Room {
                 format!("1-min load {:.2} >= {max_load}", facts.load1),
             );
         }
-        if facts.available_memory_bytes < job.max_memory_bytes {
+        // A shared pool admits by its own measure of the same facts (`MemoryPool`).
+        let need = host.memory_need(job);
+        if host.pool.is_none() && facts.available_memory_bytes < need {
             return Verdict::reject(
                 "room",
                 format!(
-                    "{} bytes available, job needs {}",
-                    facts.available_memory_bytes, job.max_memory_bytes
+                    "{} bytes available, job needs {need}",
+                    facts.available_memory_bytes
                 ),
             );
         }
         if let Some(room) = facts.cgroup_room_bytes {
-            if room < job.max_memory_bytes {
+            if room < need {
                 return Verdict::reject(
                     "room",
-                    format!(
-                        "cgroup headroom {room} bytes, job needs {}",
-                        job.max_memory_bytes
-                    ),
+                    format!("cgroup headroom {room} bytes, job needs {need}"),
                 );
             }
         }
@@ -500,7 +531,7 @@ impl Limit for Room {
 pub struct MemoryReservation;
 impl Limit for MemoryReservation {
     fn allow(&self, job: &Job, host: &HostView) -> Verdict {
-        if job.max_memory_bytes <= host.free_memory {
+        if host.pool.is_some() || job.max_memory_bytes <= host.free_memory {
             Verdict::Pass
         } else {
             Verdict::reject(
@@ -510,6 +541,18 @@ impl Limit for MemoryReservation {
                     job.max_memory_bytes, host.free_memory
                 ),
             )
+        }
+    }
+}
+
+/// On a shared host a job starts when the pool has room for it: for a shared job its
+/// expected peak, for a reserved job its whole reservation.
+pub struct MemoryPool;
+impl Limit for MemoryPool {
+    fn allow(&self, job: &Job, host: &HostView) -> Verdict {
+        match host.pool.as_ref().map(|p| p.admits(host.memory_need(job))) {
+            Some(Err(reason)) => Verdict::reject("memory_pool", reason),
+            _ => Verdict::Pass,
         }
     }
 }
@@ -548,6 +591,7 @@ mod tests {
             check: None,
             helper_pid: None,
             helper_token: None,
+            memory: Default::default(),
         }
     }
     fn host(name: &str, active: usize, free_memory: u64) -> HostView {
@@ -584,6 +628,79 @@ mod tests {
             order: Box::new(BucketOrder { aging_ms: u64::MAX }),
             limit: vec![Box::new(RunnerSlots), Box::new(MemoryReservation)],
         }
+    }
+
+    fn pool(used: u64, growth: u64) -> crate::memory::Pool {
+        crate::memory::Pool {
+            size_bytes: 100,
+            configured_bytes: 100,
+            reserved_bytes: 0,
+            used_bytes: Some(used),
+            growth_bytes: growth,
+            low_water: 0.75,
+            high_water: 0.90,
+            critical: 0.97,
+            pressure: Default::default(),
+            kill_requeue: true,
+            paused: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_reserved_host_reserves_and_a_shared_host_admits_by_its_pool() {
+        let mut p = pipeline(Vec::new(), Vec::new());
+        p.limit.push(Box::new(MemoryPool));
+        // The job declares 50 and is expected to peak at 5.
+        let mut jobs = [job(1, 50)];
+        jobs[0].memory.expected_bytes = Some(5);
+        let hosts = [
+            host("reserved", 0, 40),
+            HostView {
+                pool: Some(pool(80, 0)),
+                ..host("shared", 0, 0)
+            },
+        ];
+        // 40 free to reserve is too little for 50; the pool has room for 80 + 5.
+        assert_eq!(
+            p.next(&jobs, &hosts, 0),
+            Some(Placement { index: 0, host: 1 })
+        );
+        assert_eq!(hosts[1].memory_mode(&jobs[0]), MemoryMode::Shared);
+        // The pool counts what running jobs are still expected to grow by.
+        let ramping = HostView {
+            pool: Some(pool(80, 6)),
+            ..host("shared", 0, 0)
+        };
+        assert_eq!(p.next(&jobs, &[ramping], 0), None);
+        // Asked to reserve, the job needs its whole 50 in the pool.
+        jobs[0].memory.requested_mode = Some(MemoryMode::Reserved);
+        assert_eq!(p.next(&jobs, &hosts, 0), None);
+        let roomy = HostView {
+            pool: Some(pool(40, 0)),
+            ..host("shared", 0, 0)
+        };
+        assert_eq!(roomy.memory_mode(&jobs[0]), MemoryMode::Reserved);
+        assert!(p.next(&jobs, &[roomy], 0).is_some());
+        // A reserved host has no pool to share: a job that asks for one reserves there.
+        jobs[0].memory.requested_mode = Some(MemoryMode::Shared);
+        assert_eq!(hosts[0].memory_mode(&jobs[0]), MemoryMode::Reserved);
+        assert_eq!(p.next(&jobs, &hosts[..1], 0), None);
+        assert!(p.next(&jobs, &[host("reserved", 0, 50)], 0).is_some());
+    }
+
+    #[test]
+    fn a_job_the_pool_killed_goes_before_urgent_and_older_work() {
+        let order = TieredOrder {
+            inner: BucketOrder { aging_ms: u64::MAX },
+            raise_after_ms: u64::MAX,
+        };
+        let mut jobs = [job(1, 1), job(2, 1), job(3, 1)];
+        jobs[0].emergency = true;
+        jobs[1].priority = Priority::High;
+        jobs[2].priority = Priority::Low;
+        jobs[2].memory.front = true;
+        let first = order.candidates(&jobs, 0)[0];
+        assert_eq!((first.index, first.blocking), (2, true));
     }
 
     #[test]

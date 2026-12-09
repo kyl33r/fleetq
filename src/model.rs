@@ -286,6 +286,9 @@ pub struct Job {
     /// Set for intent-level checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<CheckMeta>,
+    /// Memory mode, expected peak and what a shared pool did to the job.
+    #[serde(default)]
+    pub memory: crate::memory::JobMemory,
     #[serde(skip)]
     pub helper_pid: Option<i32>,
     #[serde(skip)]
@@ -401,6 +404,17 @@ impl Job {
     pub fn holds_reservation(&self) -> bool {
         self.active() || self.reservation_quarantined
     }
+    /// This run shares its host's pool, so it reserves nothing.
+    pub fn shares_pool(&self) -> bool {
+        self.memory.mode == Some(crate::memory::MemoryMode::Shared)
+    }
+    /// The pool may kill this job and run it again.
+    pub fn restartable(&self) -> bool {
+        !self
+            .labels
+            .iter()
+            .any(|l| crate::memory::NO_RESTART_LABELS.contains(&l.as_str()))
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunSpec {
@@ -469,6 +483,9 @@ pub enum Request {
         /// Retry once after a watchdog kill (default true).
         #[serde(default)]
         retry: Option<bool>,
+        /// `reserved` or `shared` for this job; default: the mode of the host it runs on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory_mode: Option<crate::memory::MemoryMode>,
     },
     Status {
         id: String,
@@ -532,6 +549,8 @@ pub enum Request {
         timeout_ms: Option<u64>,
         #[serde(default)]
         max_memory_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory_mode: Option<crate::memory::MemoryMode>,
     },
     /// A job's shaped result: suites, failures, baseline comparison, flaky tests.
     Result {
