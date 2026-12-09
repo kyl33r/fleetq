@@ -1,5 +1,52 @@
 # Changelog
 
+## v0.1.7 (2026-12-09)
+
+### Added
+
+- **`fleetq adopt <dir> --repo <name>` registers lanes fleetq did not make.**
+  Each git checkout under the repo's `lanes.root` that the registry lacks becomes an
+  `adopted` workspace with owner `unknown`, so GC and `clean` can archive it. Nothing is
+  deleted or moved; lanes fleetq already tracks keep their record; a lane in use is
+  registered pinned. `adopt` refuses a directory that is not the repo's `lanes.root`, or
+  that holds the home directory or the fleetq root, unless `--force` is given. `--dry-run`
+  shows what would be adopted.
+  A host needs fleetq v0.1.6 or later to read a registry that has adopted workspaces.
+- **Archives have a budget and a maximum age, and `fleetq archives` lists them.**
+  GC never destroys the only copy of a lane's uncommitted work. It purges an archive only
+  when the archive holds no diff and no untracked or result files and every commit it
+  carries is in a repo cache on the host: past `archive_max_age` (default `30d`) or,
+  oldest first, while the archives are over `archive_budget` (default `20GiB`). Any other
+  archive goes only when someone purges it by name. When the budget is full of archives
+  GC may not purge, it stops archiving lanes and says so. `archive_untracked_cap` sets how
+  much untracked data an archive keeps (it was fixed at 64 MiB).
+  An archive whose commits all came from the repository the job was sent from counts as
+  holding no work, so commits you later rebase away or delete there can be gone once the
+  archive is purged. Unpushed Git LFS objects are not detected.
+- **Each host frees disk on its own when it runs low.**
+  Below `disk_high_water` (default `50GiB` free) GC evicts idle workspaces until free disk
+  is back above it: repo caches, then job directories, then lanes nobody owns, then owned
+  lanes, the one unused longest first. Caches and job directories are deleted; a lane is
+  archived and can be restored. GC never takes anything pinned, in use or used within
+  `min_age` (default `3d`; `adopted_min_age`, default `14d`, for adopted lanes). It runs
+  every `disk_scan_interval`, one run per host at a time; `fleetq gc --dry-run` shows what
+  it would do. `disk_gc` turns the daemon's own runs on or off: on by default for the
+  daemon on its standard state directory, off for one started with another `--state-dir`.
+  GC spares a lane whose archive would leave work out (an ignored file that is not
+  recognised build output, untracked files over the cap, a nested repository, a dirty
+  submodule) and a repo cache someone pushed work to. `archive_bulk` names more ignored
+  paths it may drop. `fleetq clean <name>` archives such a lane anyway and lists what it
+  drops.
+- **A host that cannot get back above its disk floor says so in `~/fleetq/NEEDS-DISK`.**
+  The file starts with a one-line summary, then lists the free space, the floor, the
+  largest workspaces with owner and idle time, what GC did and what it could not evict.
+  fleetq removes it once free disk is back above `min_free_disk`.
+
+### Fixed
+
+- **A job directory kept on a remote host because its logs could not be fetched is no longer cleaned while the daemon still knows the job.**
+  `fleetq clean` and GC treated it as unused once the job had ended.
+
 ## v0.1.6 (2026-12-09)
 
 ### Added
