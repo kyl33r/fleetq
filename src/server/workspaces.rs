@@ -32,23 +32,8 @@ impl Server {
             lane,
         }
     }
-    /// The workspaces on `h` that jobs of this daemon need: the lane and directory of
-    /// each job placed there (its supervisor may not hold them yet), and on this machine
-    /// the directory of every job whose logs and results the daemon still serves.
     fn held_on(&self, h: &crate::hosts::HostConfig) -> Vec<String> {
-        self.jobs
-            .iter()
-            .flat_map(|j| {
-                let here = j.active() && j.host.as_ref() == Some(&h.name);
-                let lane = j
-                    .check
-                    .as_ref()
-                    .filter(|_| here)
-                    .and_then(|c| Some(crate::disk::lane_name(&c.repo_name, c.lane.as_ref()?)));
-                let dir = (here || h.is_local()).then(|| crate::disk::job_name(&j.id));
-                lane.into_iter().chain(dir)
-            })
-            .collect()
+        held_on(&self.jobs, h)
     }
     /// The in-loop half of a registry request: validate it and choose its hosts.
     pub(super) fn begin_disk(&self, host: Option<String>, op: Op) -> Result<DiskCall> {
@@ -82,6 +67,24 @@ impl Server {
             state: self.state.clone(),
         })
     }
+}
+
+/// The workspaces on `h` that the daemon's jobs need: the lane, repo cache and directory
+/// of each job placed there (the commit is synced into the cache before the host's
+/// supervisor holds anything), and on this machine the directory of every job whose logs
+/// and results the daemon still serves.
+fn held_on(jobs: &[Job], h: &crate::hosts::HostConfig) -> Vec<String> {
+    jobs.iter()
+        .flat_map(|j| {
+            let here = j.active() && j.host.as_ref() == Some(&h.name);
+            let check = j.check.as_ref().filter(|_| here);
+            let lane =
+                check.and_then(|c| Some(crate::disk::lane_name(&c.repo_name, c.lane.as_ref()?)));
+            let cache = check.map(|c| crate::disk::cache_name(crate::checks::cache_stem(&c.key)));
+            let dir = (here || h.is_local()).then(|| crate::disk::job_name(&j.id));
+            lane.into_iter().chain(cache).chain(dir)
+        })
+        .collect()
 }
 
 /// Ask every target host at once and merge the answers. Blocks on ssh: never on the loop.
@@ -225,6 +228,72 @@ mod tests {
             older_than_ms: None,
             purge: false,
         }
+    }
+
+    fn check_job(id: &str, state: JobState, host: Option<&str>, lane: Option<&str>) -> Job {
+        Job {
+            id: id.into(),
+            sequence: 1,
+            state,
+            emergency: false,
+            requested_timeout_ms: 1000,
+            queue_limit_ms: 1000,
+            max_memory_bytes: 1,
+            submitted_at_ms: 0,
+            started_at_ms: None,
+            cancellation_requested: false,
+            stats: Stats::default(),
+            outcome: None,
+            reservation_quarantined: false,
+            priority: Default::default(),
+            labels: Vec::new(),
+            session: None,
+            keep: false,
+            attempt: 1,
+            max_attempts: 1,
+            history: Vec::new(),
+            kind: None,
+            repo: None,
+            host: host.map(String::from),
+            pin_host: None,
+            check: Some(CheckMeta {
+                key: "0123456789abcdef-lane-x".into(),
+                repo_name: "om".into(),
+                repo_path: String::new(),
+                commit: "c0".into(),
+                tree: "t0".into(),
+                check: "run".into(),
+                files: Vec::new(),
+                parser: Default::default(),
+                want_baseline: false,
+                baseline_commit: None,
+                baseline: None,
+                for_job: None,
+                rerun: None,
+                failed_in: None,
+                lane: lane.map(String::from),
+            }),
+            helper_pid: None,
+            helper_token: None,
+        }
+    }
+
+    #[test]
+    fn a_placed_job_holds_its_lane_cache_and_directory_on_its_host() {
+        let jobs = [
+            check_job("run", JobState::Starting, Some("mini"), Some("arena")),
+            check_job("done", JobState::Succeeded, Some("mini"), Some("old")),
+            check_job("wait", JobState::Queued, None, Some("later")),
+        ];
+        let mut mini = crate::hosts::HostConfig::local("mini", 1);
+        mini.ssh = Some("mini-host".into());
+        assert_eq!(
+            held_on(&jobs, &mini),
+            ["om/arena", "cache/0123456789abcdef", "job/run"]
+        );
+        // This machine also keeps the directory of every job it still serves.
+        let here = crate::hosts::HostConfig::local("here", 1);
+        assert_eq!(held_on(&jobs, &here), ["job/run", "job/done", "job/wait"]);
     }
 
     #[test]

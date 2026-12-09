@@ -269,6 +269,12 @@ impl What {
     }
 }
 
+/// The name (without `.git`) of the repo cache a check with dedupe key `key` uses, on
+/// every host.
+pub fn cache_stem(key: &str) -> &str {
+    &key[..key.len().min(16)]
+}
+
 /// The temporary ref a check job fetches its commit through.
 pub fn job_ref(id: &str) -> String {
     format!("refs/fleetq/{id}")

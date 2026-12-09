@@ -300,7 +300,7 @@ fleetq unpin web/nightly
   (`pane=build`), else that job's session, else `unknown`. `--mine` selects by
   `--pane` (default `$FLEETQ_PANE`) and `--session` (default `$FLEETQ_SESSION`).
 - **In use.** Never stored, always computed: a job placed on the host uses the
-  workspace (its lane, its directory); the daemon still serves the job's
+  workspace (its lane, its repo cache, its directory); the daemon still serves the job's
   logs (this machine's job directories, until `retention`); a git lock (`.git/*.lock`) or a `.fleetq-lock` file is inside it; or a process has its
   working directory inside it.
 
