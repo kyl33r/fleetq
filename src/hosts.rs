@@ -320,6 +320,7 @@ impl FactCache {
             let scan = crate::disk::Call {
                 op: crate::disk::Op::Scan {},
                 held: Vec::new(),
+                env: Default::default(),
             };
             let mut failing: HashMap<String, String> = HashMap::new();
             loop {

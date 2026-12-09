@@ -240,6 +240,15 @@ enum Commands {
         #[arg(long)]
         host: Option<String>,
     },
+    /// Rebuild an archived workspace where it was, then rerun the repo's setup.
+    Restore {
+        name: String,
+        #[arg(long)]
+        host: Option<String>,
+        /// Do not rerun the repo's setup steps.
+        #[arg(long)]
+        no_setup: bool,
+    },
     #[command(name = "__remote", hide = true)]
     Remote {
         host: String,
@@ -475,6 +484,9 @@ fn display(value: &serde_json::Value, json: bool) {
         println!("{}", serde_json::to_string_pretty(value).unwrap());
     }
 }
+/// How long `restore` waits for the host: a large lane takes minutes to rebuild.
+const SLOW_DISK: std::time::Duration = std::time::Duration::from_secs(3600);
+
 fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
     let socket = cli.socket.unwrap_or_else(native::socket_path);
     let pinned_by_command = matches!(cli.command, Commands::Pin { .. });
@@ -497,6 +509,10 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
         Commands::Disk { root } => {
             let call: fleetq::disk::Call =
                 serde_json::from_reader(std::io::stdin().lock()).context("registry request")?;
+            if matches!(call.op, fleetq::disk::Op::Restore { .. }) {
+                // A restored working copy gets the file modes a job's checkout gives it.
+                unsafe { libc::umask(0o022) };
+            }
             println!("{}", fleetq::disk::run(&root, &call)?);
             return Ok(0);
         }
@@ -544,6 +560,40 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
                 return Ok(0);
             }
             v
+        }
+        Commands::Restore {
+            name,
+            host,
+            no_setup,
+        } => {
+            let v = client::rpc_within(
+                &socket,
+                Request::Disk {
+                    host,
+                    action: fleetq::disk::Op::Restore { name, no_setup },
+                },
+                SLOW_DISK,
+            )?;
+            warn_unreached(&v);
+            let failed = v["hosts"]
+                .as_array()
+                .is_some_and(|h| h.iter().any(|h| h["ok"] == false));
+            if cli.json {
+                println!("{v}");
+            } else {
+                for d in v["done"].as_array().into_iter().flatten() {
+                    println!(
+                        "{} {} restored to {} at {} ({} files; setup: {})",
+                        d["host"].as_str().unwrap_or("?"),
+                        d["name"].as_str().unwrap_or("?"),
+                        d["path"].as_str().unwrap_or("?"),
+                        d["head"].as_str().map_or("?", |h| &h[..h.len().min(9)]),
+                        d["files"],
+                        d["setup"].as_str().unwrap_or("?")
+                    );
+                }
+            }
+            return Ok(i32::from(failed));
         }
         Commands::Setup {
             config,

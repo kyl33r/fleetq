@@ -305,6 +305,41 @@ fleetq unpin web/nightly
   a git lock (`.git/*.lock`) or a `.fleetq-lock` file is inside it; or a process has its
   working directory inside it.
 
+### Archives and restore
+
+An archive is what remains of an evicted lane:
+`<root>/archives/<repo>/<lane>-<time>.tar.zst`. It holds what nothing else can rebuild:
+
+- HEAD, the branch and the lane's refs, with a git bundle of the commits the host's repo
+  cache lacks (often none). The cache keeps the commits the bundle builds on until the
+  archive is restored or purged;
+- `git diff --binary HEAD`;
+- untracked files that are not ignored, up to 64 MiB in total (larger ones are listed in
+  the manifest as skipped);
+- the lane's `stash` paths in full, ignored or not: they are a run's results;
+- a `manifest.json` with the owner, the repo's setup steps and the ignored paths that
+  were dropped, by name.
+
+Ignored files are never archived: `node_modules`, `dist`, build caches and `.env` files
+are named in the manifest and go with the working copy.
+
+```sh
+fleetq restore web/nightly --host mini
+```
+
+`restore` rebuilds the lane where it was: it clones from the repo cache, adds the bundle,
+checks out HEAD, applies the diff and copies the files back. It then checks that HEAD and
+the diff match the archive, reruns the repo's `setup` steps (`--no-setup` skips them) and
+deletes the archive. It refuses to restore over an existing working copy. A failed
+restore leaves nothing behind and keeps the archive.
+
+- Changes come back staged: the diff is applied to the index as well as the files.
+- Setup runs with the host's `[hosts.env]`, without `setup_env` values. A step that
+  needs one fails; the result says `setup: failed: …` and the working copy stays. The
+  lane's next job runs setup in full.
+- A job sent to an archived lane starts it fresh. The archive stays until it is
+  restored or purged.
+
 ## Safety
 
 - **Environment allowlist.** A job inherits only `PATH, HOME, USER, LOGNAME, SHELL,

@@ -9,8 +9,10 @@
 //! `<root>/locks/<name>.lock`, the daemon still keeps the job, a lock file sits in the
 //! workspace, or a process has its working directory inside it.
 
+pub mod archive;
+
 use crate::model::{wall_ms, RunSpec};
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -619,11 +621,16 @@ pub enum Op {
         name: String,
         pinned: bool,
     },
+    Restore {
+        name: String,
+        #[serde(default)]
+        no_setup: bool,
+    },
 }
 impl Op {
     pub fn validate(&self) -> Result<()> {
         match self {
-            Op::Pin { name, .. } => {
+            Op::Pin { name, .. } | Op::Restore { name, .. } => {
                 ensure!(valid_name(name), "{name:?} is not a workspace name")
             }
             Op::List { .. } | Op::Scan {} => {}
@@ -634,12 +641,16 @@ impl Op {
 
 /// An `Op` with what only the daemon knows: the workspaces its jobs use or will use
 /// before the host's supervisor holds them, and the job directories it still serves
-/// (`held`).
+/// (`held`), and
+/// the host's configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Call {
     pub op: Op,
     #[serde(default)]
     pub held: Vec<String>,
+    /// The host's configured job environment (its PATH, say), for a restore's setup steps.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
 }
 
 /// Run one request against the registry under `root`. Only this host's fleetq calls it.
@@ -658,6 +669,7 @@ pub fn run(root: &Path, call: &Call) -> Result<Value> {
                 None => json!({"not_found": name}),
             })
         }),
+        Op::Restore { name, no_setup } => restore(&store, name, !*no_setup, &call.env),
     }
 }
 
@@ -793,6 +805,104 @@ fn scan(store: &Store) -> Result<Value> {
     Ok(json!({"measured": measured}))
 }
 
+/// Archive the lane `w`, then remove its working copy. The caller holds the workspace.
+/// The archive is on disk and in the registry before the working copy goes.
+pub fn archive_lane(store: &Store, w: &Workspace) -> Result<Value> {
+    let path = Path::new(&w.path);
+    let size = disk_usage(path);
+    let (key, record) = archive::create(store, w)?;
+    store.update(|r| {
+        r.archives.insert(key.clone(), record.clone());
+        Ok(())
+    })?;
+    remove_tree(path)?;
+    store.update(|r| {
+        if let Some(w) = r.workspaces.get_mut(&w.name) {
+            w.state = State::Archived {
+                archive: key.clone(),
+            };
+            w.size_bytes = None;
+        }
+        Ok(())
+    })?;
+    Ok(json!({"name": w.name, "action": "archived", "archive": key,
+        "archive_bytes": record.bytes, "freed_bytes": size.saturating_sub(record.bytes)}))
+}
+
+fn remove_tree(path: &Path) -> Result<()> {
+    if std::fs::symlink_metadata(path).is_err() {
+        return Ok(());
+    }
+    if std::fs::remove_dir_all(path).is_err() {
+        // Read-only directories (a module cache, say) refuse removal until writable.
+        let _ = std::process::Command::new("chmod")
+            .args(["-R", "u+w"])
+            .arg(path)
+            .status();
+        std::fs::remove_dir_all(path).with_context(|| format!("remove {}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn restore(
+    store: &Store,
+    name: &str,
+    setup: bool,
+    env: &BTreeMap<String, String>,
+) -> Result<Value> {
+    let registry = store.load()?;
+    let Some((key, record)) = registry
+        .newest_archive(name)
+        .map(|(k, a)| (k.clone(), a.clone()))
+    else {
+        return Ok(json!({"not_found": name}));
+    };
+    let Some(_lock) = store.hold_exclusive(name)? else {
+        bail!("{name}: {}", InUse::Held);
+    };
+    let dest = PathBuf::from(&record.path);
+    let restored = archive::restore(&store.archive_file(&key), &dest, setup, env)?;
+    let now = wall_ms();
+    store.update(|r| {
+        r.archives.remove(&key);
+        match r.workspaces.get_mut(name) {
+            Some(w) => {
+                w.state = State::Live;
+                w.last_used_ms = now;
+                w.size_bytes = None;
+                w.measured_at_ms = None;
+            }
+            None => {
+                r.workspaces.insert(
+                    name.to_string(),
+                    Workspace {
+                        name: name.to_string(),
+                        kind: Kind::Lane,
+                        path: record.path.clone(),
+                        repo: restored.manifest.repo.clone(),
+                        owner: record.owner.clone(),
+                        size_bytes: None,
+                        measured_at_ms: None,
+                        last_used_ms: now,
+                        pinned: false,
+                        state: State::Live,
+                        setup: restored.manifest.setup.clone(),
+                        results: restored.manifest.results.clone(),
+                    },
+                );
+            }
+        }
+        Ok(())
+    })?;
+    // The working copy is verified, so the archive has done its work.
+    archive::release(&record);
+    let _ = std::fs::remove_file(store.archive_file(&key));
+    Ok(
+        json!({"name": name, "path": record.path, "head": restored.manifest.head,
+        "files": restored.files, "setup": restored.setup}),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -830,6 +940,7 @@ mod tests {
             &Call {
                 op,
                 held: Vec::new(),
+                env: Default::default(),
             },
         )
         .unwrap()
@@ -953,6 +1064,7 @@ mod tests {
                 &Call {
                     op: Op::List { owners: vec![] },
                     held: held.iter().map(|h| h.to_string()).collect(),
+                    env: Default::default(),
                 },
             )
             .unwrap();

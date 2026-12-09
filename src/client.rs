@@ -100,9 +100,18 @@ pub fn connect(socket: &Path) -> Result<UnixStream> {
 }
 
 pub fn rpc(socket: &Path, request: Request) -> Result<serde_json::Value> {
+    rpc_within(socket, request, Duration::from_secs(30))
+}
+/// As `rpc`, for a request the daemon answers only after slow work on a host (archiving
+/// or restoring a workspace): wait up to `patience` for the reply.
+pub fn rpc_within(
+    socket: &Path,
+    request: Request,
+    patience: Duration,
+) -> Result<serde_json::Value> {
     let data = encode_request(request)?;
     let mut stream = connect(socket)?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_read_timeout(Some(patience))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     stream.write_all(&data)?;
     let mut line = Vec::new();

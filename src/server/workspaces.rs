@@ -66,6 +66,7 @@ impl Server {
                 let call = Call {
                     op: op.clone(),
                     held: self.held_on(h),
+                    env: h.env.clone(),
                 };
                 (h.clone(), call)
             })
@@ -159,7 +160,7 @@ fn merge(op: &Op, answers: Vec<(String, Result<Value>)>) -> Result<Value> {
         Op::List { .. } | Op::Scan {} => {
             Ok(json!({"workspaces": rows("workspaces"), "hosts": hosts}))
         }
-        Op::Pin { name, .. } => {
+        Op::Pin { name, .. } | Op::Restore { name, .. } => {
             let done: Vec<Value> = reached
                 .iter()
                 .filter(|(_, v)| v.get("not_found").is_none())
@@ -173,7 +174,12 @@ fn merge(op: &Op, answers: Vec<(String, Result<Value>)>) -> Result<Value> {
                 let failed = errors();
                 ensure!(failed.is_empty(), "{failed}");
                 anyhow::bail!(
-                    "no workspace named {name} on {}",
+                    "no {} named {name} on {}",
+                    if matches!(op, Op::Restore { .. }) {
+                        "archive of a workspace"
+                    } else {
+                        "workspace"
+                    },
                     reached
                         .iter()
                         .map(|(h, _)| h.as_str())
