@@ -160,6 +160,28 @@ fn merge(op: &Op, answers: Vec<(String, Result<Value>)>) -> Result<Value> {
         Op::List { .. } | Op::Scan {} => {
             Ok(json!({"workspaces": rows("workspaces"), "hosts": hosts}))
         }
+        Op::Clean { names, .. } => {
+            ensure!(!reached.is_empty(), "no host answered: {}", errors());
+            // A name is missing only when no host that answered has it.
+            let not_found: Vec<&String> = names
+                .iter()
+                .filter(|n| {
+                    reached.iter().all(|(_, v)| {
+                        v["not_found"]
+                            .as_array()
+                            .is_some_and(|a| a.iter().any(|x| x == n.as_str()))
+                    })
+                })
+                .collect();
+            let freed: u64 = reached
+                .iter()
+                .filter_map(|(_, v)| v["freed_bytes"].as_u64())
+                .sum();
+            Ok(
+                json!({"cleaned": rows("cleaned"), "refused": rows("refused"),
+                "not_found": not_found, "freed_bytes": freed, "hosts": hosts}),
+            )
+        }
         Op::Pin { name, .. } | Op::Restore { name, .. } => {
             let done: Vec<Value> = reached
                 .iter()
@@ -195,6 +217,40 @@ fn merge(op: &Op, answers: Vec<(String, Result<Value>)>) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn clean(names: &[&str]) -> Op {
+        Op::Clean {
+            names: names.iter().map(|n| n.to_string()).collect(),
+            owners: vec![],
+            older_than_ms: None,
+            purge: false,
+        }
+    }
+
+    #[test]
+    fn a_name_is_missing_only_when_no_host_has_it() {
+        let merged = merge(
+            &clean(&["om/a", "om/b"]),
+            vec![
+                (
+                    "mini".into(),
+                    Ok(json!({"cleaned": [{"name": "om/a", "freed_bytes": 5}],
+                    "refused": [], "not_found": ["om/b"], "freed_bytes": 5})),
+                ),
+                (
+                    "emu".into(),
+                    Ok(json!({"cleaned": [], "refused": [],
+                    "not_found": ["om/a", "om/b"], "freed_bytes": 0})),
+                ),
+                ("far".into(), Err(anyhow::anyhow!("ssh: no route"))),
+            ],
+        )
+        .unwrap();
+        assert_eq!(merged["not_found"], json!(["om/b"]));
+        assert_eq!(merged["cleaned"][0]["host"], "mini");
+        assert_eq!(merged["freed_bytes"], 5);
+        assert_eq!(merged["hosts"][2]["error"], "ssh: no route");
+    }
 
     #[test]
     fn a_named_request_fails_when_no_host_has_the_workspace() {

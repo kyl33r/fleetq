@@ -621,6 +621,18 @@ pub enum Op {
         name: String,
         pinned: bool,
     },
+    /// Evict the named workspaces, or those matching `owners` and `older_than_ms`.
+    /// A lane is archived unless `purge`; caches and job directories are deleted.
+    Clean {
+        #[serde(default)]
+        names: Vec<String>,
+        #[serde(default)]
+        owners: Vec<String>,
+        #[serde(default)]
+        older_than_ms: Option<u64>,
+        #[serde(default)]
+        purge: bool,
+    },
     Restore {
         name: String,
         #[serde(default)]
@@ -632,6 +644,24 @@ impl Op {
         match self {
             Op::Pin { name, .. } | Op::Restore { name, .. } => {
                 ensure!(valid_name(name), "{name:?} is not a workspace name")
+            }
+            Op::Clean {
+                names,
+                owners,
+                older_than_ms,
+                ..
+            } => {
+                for name in names {
+                    ensure!(valid_name(name), "{name:?} is not a workspace name");
+                }
+                ensure!(
+                    !names.is_empty() || !owners.is_empty() || older_than_ms.is_some(),
+                    "clean needs workspace names, --mine or --older-than"
+                );
+                ensure!(
+                    names.is_empty() || (owners.is_empty() && older_than_ms.is_none()),
+                    "clean takes workspace names or --mine/--older-than, not both"
+                );
             }
             Op::List { .. } | Op::Scan {} => {}
         }
@@ -669,6 +699,12 @@ pub fn run(root: &Path, call: &Call) -> Result<Value> {
                 None => json!({"not_found": name}),
             })
         }),
+        Op::Clean {
+            names,
+            owners,
+            older_than_ms,
+            purge,
+        } => clean(&store, &call.held, names, owners, *older_than_ms, *purge),
         Op::Restore { name, no_setup } => restore(&store, name, !*no_setup, &call.env),
     }
 }
@@ -842,6 +878,140 @@ fn remove_tree(path: &Path) -> Result<()> {
         std::fs::remove_dir_all(path).with_context(|| format!("remove {}", path.display()))?;
     }
     Ok(())
+}
+
+fn clean(
+    store: &Store,
+    held: &[String],
+    names: &[String],
+    owners: &[String],
+    older_than_ms: Option<u64>,
+    purge: bool,
+) -> Result<Value> {
+    let now = wall_ms();
+    let registry = store.load()?;
+    let named = !names.is_empty();
+    let mut not_found = Vec::new();
+    let targets: Vec<Workspace> = if named {
+        names
+            .iter()
+            .filter_map(|n| {
+                let found = registry.workspaces.get(n).cloned();
+                if found.is_none() {
+                    not_found.push(n.clone());
+                }
+                found
+            })
+            .collect()
+    } else {
+        registry
+            .workspaces
+            .values()
+            .filter(|w| w.state == State::Live)
+            .filter(|w| owners.is_empty() || owners.contains(&w.owner))
+            .filter(|w| older_than_ms.is_none_or(|age| now.saturating_sub(w.last_used_ms) >= age))
+            .cloned()
+            .collect()
+    };
+    // Lanes first: a cache an archive then builds on is refused, not purged under it.
+    let mut targets = targets;
+    targets.sort_by_key(|w| w.kind.reproducible());
+    let scene = Scene::new(store, held);
+    let (mut cleaned, mut refused, mut freed) = (Vec::new(), Vec::new(), 0u64);
+    for w in targets {
+        match evict(store, &scene, &w, purge) {
+            Ok(Ok(done)) => {
+                freed += done["freed_bytes"].as_u64().unwrap_or(0);
+                cleaned.push(done);
+            }
+            Ok(Err(reason)) => refused.push(json!({"name": w.name, "reason": reason})),
+            Err(e) => refused.push(json!({"name": w.name, "reason": format!("{e:#}")})),
+        }
+    }
+    Ok(
+        json!({"cleaned": cleaned, "refused": refused, "not_found": not_found, "freed_bytes": freed}),
+    )
+}
+
+/// Evict one workspace, or say why not.
+fn evict(
+    store: &Store,
+    scene: &Scene,
+    w: &Workspace,
+    purge: bool,
+) -> Result<std::result::Result<Value, String>> {
+    if w.pinned {
+        return Ok(Err("pinned".into()));
+    }
+    let path = Path::new(&w.path);
+    match &w.state {
+        State::Purged { .. } => Ok(Err("already purged".into())),
+        State::Archived { .. } if !purge => Ok(Err("already archived".into())),
+        State::Archived { .. } => {
+            let Some(_lock) = store.hold_exclusive(&w.name)? else {
+                return Ok(Err(InUse::Held.to_string()));
+            };
+            let freed = drop_archives(store, &w.name)?;
+            store.update(|r| {
+                if let Some(w) = r.workspaces.get_mut(&w.name) {
+                    w.state = State::Purged {
+                        purged_at_ms: wall_ms(),
+                    };
+                }
+                Ok(())
+            })?;
+            Ok(Ok(
+                json!({"name": w.name, "action": "purged", "freed_bytes": freed}),
+            ))
+        }
+        State::Live => {
+            // Archives made earlier in this sweep count.
+            let _lock = match scene.claim(w, &store.load()?.archives)? {
+                Ok(lock) => lock,
+                Err(why) => return Ok(Err(why.to_string())),
+            };
+            if purge || w.kind.reproducible() {
+                let size = disk_usage(path);
+                remove_tree(path)?;
+                store.update(|r| {
+                    if w.kind.reproducible() {
+                        r.workspaces.remove(&w.name);
+                    } else if let Some(w) = r.workspaces.get_mut(&w.name) {
+                        w.state = State::Purged {
+                            purged_at_ms: wall_ms(),
+                        };
+                        w.size_bytes = None;
+                    }
+                    Ok(())
+                })?;
+                return Ok(Ok(
+                    json!({"name": w.name, "action": "purged", "freed_bytes": size}),
+                ));
+            }
+            Ok(Ok(archive_lane(store, w)?))
+        }
+    }
+}
+
+/// Delete every archive of `workspace`; the bytes that freed.
+fn drop_archives(store: &Store, workspace: &str) -> Result<u64> {
+    let keys: Vec<(String, Archive)> = store
+        .load()?
+        .archives
+        .into_iter()
+        .filter(|(_, a)| a.workspace == workspace)
+        .collect();
+    let mut freed = 0;
+    for (key, a) in keys {
+        archive::release(&a);
+        let _ = std::fs::remove_file(store.archive_file(&key));
+        freed += a.bytes;
+        store.update(|r| {
+            r.archives.remove(&key);
+            Ok(())
+        })?;
+    }
+    Ok(freed)
 }
 
 fn restore(
@@ -1137,6 +1307,135 @@ mod tests {
             },
         );
         assert_eq!(missing["not_found"], "cache/none");
+    }
+
+    #[test]
+    fn a_pinned_workspace_is_not_cleaned_until_unpinned() {
+        let (_tmp, root, spec) = host();
+        begin(&root.join("jobs/j1"), &spec)
+            .unwrap()
+            .unwrap()
+            .end()
+            .unwrap();
+        let pin = |pinned| {
+            call(
+                &root,
+                Op::Pin {
+                    name: "cache/abc".into(),
+                    pinned,
+                },
+            )
+        };
+        let clean = || {
+            call(
+                &root,
+                Op::Clean {
+                    names: vec!["cache/abc".into()],
+                    owners: vec![],
+                    older_than_ms: None,
+                    purge: false,
+                },
+            )
+        };
+        pin(true);
+        let refused = clean();
+        assert_eq!(refused["refused"][0]["reason"], "pinned", "{refused}");
+        assert!(root.join("repos/abc.git").exists());
+        pin(false);
+        let done = clean();
+        assert_eq!(done["cleaned"][0]["action"], "purged", "{done}");
+        assert!(!root.join("repos/abc.git").exists());
+    }
+
+    #[test]
+    fn a_running_jobs_workspaces_are_refused() {
+        let (tmp, root, spec) = host();
+        let held = begin(&root.join("jobs/j1"), &spec).unwrap().unwrap();
+        let refused = call(
+            &root,
+            Op::Clean {
+                names: vec!["demo/l1".into(), "nope/x".into()],
+                owners: vec![],
+                older_than_ms: None,
+                purge: true,
+            },
+        );
+        assert_eq!(
+            refused["refused"][0]["reason"],
+            "in use: a job, clean or restore holds it"
+        );
+        assert_eq!(refused["not_found"], json!(["nope/x"]));
+        assert!(tmp.path().join("home/lanes/l1/data").exists());
+        held.end().unwrap();
+    }
+
+    #[test]
+    fn clean_selects_by_owner_and_age_and_spares_what_is_in_use() {
+        let (tmp, root, spec) = host();
+        begin(&root.join("jobs/j1"), &spec)
+            .unwrap()
+            .unwrap()
+            .end()
+            .unwrap();
+        let lane = tmp.path().join("home/lanes/l1");
+        let by_owner = |owner: &str, older_than_ms| Op::Clean {
+            names: vec![],
+            owners: vec![owner.into()],
+            older_than_ms,
+            purge: true,
+        };
+        let none = call(&root, by_owner("pane=other", None));
+        assert_eq!(none["cleaned"].as_array().unwrap().len(), 0, "{none}");
+        let young = call(&root, by_owner("pane=build", Some(3_600_000)));
+        assert_eq!(young["cleaned"].as_array().unwrap().len(), 0, "{young}");
+        // The daemon still keeps the job, a lock file guards the lane: both stay.
+        std::fs::write(lane.join(".fleetq-lock"), "").unwrap();
+        let kept = run(
+            &root,
+            &Call {
+                op: by_owner("pane=build", None),
+                held: vec!["job/j1".into()],
+                env: Default::default(),
+            },
+        )
+        .unwrap();
+        let reasons: BTreeMap<&str, &str> = kept["refused"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["name"].as_str().unwrap(), r["reason"].as_str().unwrap()))
+            .collect();
+        assert_eq!(reasons["job/j1"], "in use: a job the daemon keeps uses it");
+        assert_eq!(reasons["demo/l1"], "in use: lock file .fleetq-lock");
+        assert!(lane.exists() && root.join("jobs/j1").exists());
+        assert_eq!(kept["cleaned"][0]["name"], "cache/abc", "{kept}");
+        std::fs::remove_file(lane.join(".fleetq-lock")).unwrap();
+        // A process whose working directory is inside the lane keeps it too.
+        let mut sleeper = std::process::Command::new("sleep")
+            .arg("30")
+            .current_dir(&lane)
+            .spawn()
+            .unwrap();
+        let busy = call(&root, by_owner("pane=build", None));
+        sleeper.kill().unwrap();
+        sleeper.wait().unwrap();
+        assert!(
+            busy["refused"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["name"] == "demo/l1"
+                    && r["reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("working directory inside")),
+            "{busy}"
+        );
+        let done = call(&root, by_owner("pane=build", None));
+        assert!(!lane.exists(), "{done}");
+        assert!(done["freed_bytes"].as_u64().unwrap() >= 300_000, "{done}");
+        let listing = call(&root, Op::List { owners: vec![] });
+        assert_eq!(row(&listing, "demo/l1")["state"], "purged");
     }
 
     #[test]

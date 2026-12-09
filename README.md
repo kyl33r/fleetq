@@ -340,6 +340,24 @@ restore leaves nothing behind and keeps the archive.
 - A job sent to an archived lane starts it fresh. The archive stays until it is
   restored or purged.
 
+### Clean
+
+```sh
+fleetq clean web/nightly             # archive one lane (--purge deletes it)
+fleetq clean --mine                  # everything this pane or session owns
+fleetq clean --older-than 3d         # everything unused for three days
+```
+
+`clean` frees disk and prints the GiB freed. It refuses anything in use or pinned and
+says why. A sweep (`--mine`, `--older-than`) exits 0 when it spared something; a
+workspace named on the command line that stays makes the command exit 1.
+
+- **A lane is archived, not deleted**, and `fleetq restore` brings it back.
+- **A repo cache or job directory is deleted.** Both can be made again. A cache that an
+  archive builds on is refused until that archive is restored or purged.
+- `--purge` deletes a lane instead of archiving it. On an archived lane it deletes the
+  archives.
+
 ## Safety
 
 - **Environment allowlist.** A job inherits only `PATH, HOME, USER, LOGNAME, SHELL,

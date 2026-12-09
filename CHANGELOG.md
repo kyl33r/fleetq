@@ -20,6 +20,10 @@
   untracked non-ignored files up to 64 MiB, and the lane's `stash` paths. Ignored
   files (`node_modules`, `dist`, `.env`) are never archived, only named in the
   manifest. A restore reproduces HEAD, the diff and the untracked files byte for byte.
+- `fleetq clean --mine | --older-than 3d | <name>... [--purge]` frees disk and prints
+  the GiB freed. It archives lanes and deletes repo caches and job directories; it
+  refuses anything in use (a running job, a job the daemon still serves, a lock file,
+  a process working inside) or pinned, and a cache an archive builds on.
 - A host running an older fleetq keeps no registry: `workspaces` reports it as
   unreached, and jobs run there as before.
 

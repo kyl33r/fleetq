@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Disk as a managed resource, end to end through the CLI, on the local host and on a
 remote one (ssh-shaped fake): lanes, caches and job directories appear in `workspaces`
-with their owner and a size measured in the background; `pin` marks a workspace.
+with their owner and a size measured in the background; `pin` marks a workspace;
+`clean` refuses what is in use or pinned, archives a lane without its ignored bulk and
+reports what it freed; `restore` rebuilds the lane byte for byte and reruns setup.
 Run: python3 tests/disk.py [target/release/fleetq]"""
 import json, os, subprocess, sys, tempfile, time
 from pathlib import Path
@@ -85,6 +87,14 @@ def finished(f, job):
     assert r["data"]["status"] == "passed", (r, f.logs(job, "stderr"))
 
 
+def snapshot(lane):
+    def run(*args):
+        return subprocess.run(["git", "-C", str(lane), *args], check=True, capture_output=True).stdout
+    untracked = [p for p in run("ls-files", "--others", "--exclude-standard", "-z").decode().split("\0") if p]
+    return dict(head=run("rev-parse", "HEAD"), diff=run("diff", "--binary", "HEAD"),
+                untracked={p: (lane / p).read_bytes() for p in untracked})
+
+
 def test_registry(f, repo, far_lane, here_lane):
     # A running job holds its lane: it shows as in use.
     sleeper = lane_job(f, repo, "sleep 2", labels=["far", "pane=alpha"])
@@ -136,6 +146,61 @@ def test_registry(f, repo, far_lane, here_lane):
     assert one(workspaces(f), "far", "demo/l1")["pinned"] is False
     assert "no workspace named nope/x" in cli(f, "pin", "nope/x", code=2, json_out=False).stderr
     print("PASS: pin and unpin mark a workspace on the hosts that have it", flush=True)
+    return local
+
+
+def test_clean_and_restore(f, repo, far_lane, here_lane, remote_home, local):
+    cli(f, "pin", "demo/l1", "--host", "far")
+    refused = json.loads(cli(f, "clean", "demo/l1", "--host", "far", code=1).stdout)
+    assert refused["refused"][0]["reason"] == "pinned" and far_lane.exists(), refused
+    cli(f, "unpin", "demo/l1", "--host", "far")
+    before = snapshot(far_lane)
+    assert before["diff"] and set(before["untracked"]) == {"notes.txt"}, before
+    cleaned = json.loads(cli(f, "clean", "demo/l1", "--host", "far").stdout)
+    done = cleaned["cleaned"][0]
+    assert done["action"] == "archived" and done["host"] == "far", cleaned
+    assert not far_lane.exists(), "the working copy is gone once archived"
+    archive = remote_home / ".local/state/fleetq-remote/archives" / done["archive"]
+    assert archive.stat().st_size == done["archive_bytes"]
+    # The bulk is random bytes: an archive this small cannot hold it.
+    assert done["archive_bytes"] < BULK // 10 and done["freed_bytes"] > BULK * 9 // 10, done
+    assert cleaned["freed_bytes"] == done["freed_bytes"]
+    assert here_lane.exists(), "--host far leaves the same lane on the other host alone"
+    archived = one(workspaces(f), "far", "demo/l1")
+    assert archived["state"] == "archived" and archived["archive_bytes"] == done["archive_bytes"], archived
+    print("PASS: clean refuses a pinned lane, archives it without its ignored bulk and reports what it freed", flush=True)
+
+    restored = json.loads(cli(f, "restore", "demo/l1", "--host", "far").stdout)["done"][0]
+    assert restored["setup"] == "ok" and restored["host"] == "far", restored
+    assert snapshot(far_lane) == before
+    assert (far_lane / ".eval-artifacts/run.json").read_text() == "score-1\n"
+    assert not (far_lane / "node_modules").exists(), "ignored bulk came back"
+    assert (far_lane / ".setup-ran").read_text() == "ready\n", "setup did not rerun"
+    assert not archive.exists() and one(workspaces(f), "far", "demo/l1")["state"] == "live"
+    assert "no archive of a workspace named demo/l1" in cli(f, "restore", "demo/l1", "--host", "far", code=2, json_out=False).stderr
+    print("PASS: restore reproduces HEAD, the diff and the untracked files byte for byte and reruns setup", flush=True)
+
+    # The restored lane takes jobs again; while one runs, clean refuses the lane.
+    sleeper = lane_job(f, repo, "test -f text.txt && test ! -e notes.txt && sleep 2", labels=["far", "pane=alpha"])
+    f.wait(sleeper, state="running", timeout=20)
+    refused = json.loads(cli(f, "clean", "demo/l1", "--host", "far", "--purge", code=1).stdout)
+    assert refused["cleaned"] == [] and refused["refused"][0]["reason"].startswith("in use"), refused
+    finished(f, sleeper)
+    assert far_lane.exists()
+    print("PASS: a running job's lane is refused by clean", flush=True)
+
+    assert json.loads(cli(f, "clean", "--older-than", "1h").stdout)["cleaned"] == []
+    assert far_lane.exists() and here_lane.exists()
+    swept = cli(f, "clean", "--mine", "--purge", env={"FLEETQ_PANE": "alpha"}, json_out=False).stdout
+    assert "purged" in swept and "freed" in swept and swept.rstrip().endswith("GiB"), swept
+    assert not far_lane.exists() and here_lane.exists(), swept
+    assert one(workspaces(f), "far", "demo/l1")["state"] == "purged"
+    own = json.loads(cli(f, "clean", "--mine", "--session", "sess-b").stdout)
+    assert [c["action"] for c in own["cleaned"] if c["name"] == "demo/l1"] == ["archived"], own
+    assert any(r["name"] == f"job/{local['id']}" and "daemon" in r["reason"] for r in own["refused"]), own
+    assert not here_lane.exists()
+    assert "clean needs workspace names" in cli(f, "clean", code=2, json_out=False).stderr
+    print("PASS: clean --older-than spares recent work; clean --mine takes only the caller's, on every host", flush=True)
 
 
 if __name__ == "__main__":
@@ -156,7 +221,8 @@ if __name__ == "__main__":
         fixture.start()
         far_lane = tmp / "remote/far-host/lanes/demo/l1"
         here_lane = tmp / "home/lanes/demo/l1"
-        test_registry(fixture, repo, far_lane, here_lane)
+        local = test_registry(fixture, repo, far_lane, here_lane)
+        test_clean_and_restore(fixture, repo, far_lane, here_lane, tmp / "remote/far-host", local)
     except BaseException:
         print((fixture.root / "server.log").read_text(), file=sys.stderr)
         raise

@@ -590,7 +590,7 @@ impl Adapter {
     }
 
     #[tool(
-        description = "List what takes disk on the hosts: lanes, repo caches and job directories. Each workspace has its host, name, kind, owner (a pane= label or a session), size_bytes (measured in the background; null until measured), last_used_ms, pinned, state (live, archived, purged) and in_use with the reason. hosts lists every host asked; one with ok=false could not be reached and its workspaces are missing.",
+        description = "List what takes disk on the hosts: lanes, repo caches and job directories. Each workspace has its host, name, kind, owner (a pane= label or a session), size_bytes (measured in the background; null until measured), last_used_ms, pinned, state (live, archived, purged) and in_use with the reason. hosts lists every host asked; one with ok=false could not be reached and its workspaces are missing. Free disk with the fleetq clean CLI, which archives lanes and refuses anything in use or pinned.",
         annotations(read_only_hint = true)
     )]
     async fn fleetq_workspaces(

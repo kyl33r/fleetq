@@ -240,6 +240,28 @@ enum Commands {
         #[arg(long)]
         host: Option<String>,
     },
+    /// Free disk. A lane is archived (HEAD, uncommitted changes and untracked files; not
+    /// ignored files such as node_modules) and can be restored; a repo cache or job
+    /// directory is deleted. Anything in use or pinned is refused. Prints GiB freed.
+    Clean {
+        /// Workspaces by name (see `fleetq workspaces`).
+        names: Vec<String>,
+        /// Everything this pane or session owns.
+        #[arg(long)]
+        mine: bool,
+        /// Everything unused for this long, e.g. 3d.
+        #[arg(long)]
+        older_than: Option<String>,
+        /// Delete instead of archiving; for an archived workspace, delete its archives.
+        #[arg(long)]
+        purge: bool,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long, env = "FLEETQ_SESSION")]
+        session: Option<String>,
+        #[arg(long, env = "FLEETQ_PANE")]
+        pane: Option<String>,
+    },
     /// Rebuild an archived workspace where it was, then rerun the repo's setup.
     Restore {
         name: String,
@@ -393,6 +415,43 @@ fn workspaces_text(v: &serde_json::Value) -> String {
     out
 }
 
+/// `clean` for people: what went, what was refused and why, then the total freed.
+fn clean_text(v: &serde_json::Value) -> String {
+    let mut out = String::new();
+    let text = |row: &serde_json::Value, k: &str| row[k].as_str().unwrap_or("?").to_string();
+    for c in v["cleaned"].as_array().into_iter().flatten() {
+        out.push_str(&format!(
+            "{:<8} {:<36} {:<8} freed {}{}\n",
+            text(c, "host"),
+            text(c, "name"),
+            text(c, "action"),
+            size_text(c["freed_bytes"].as_u64().unwrap_or(0)),
+            c["archive"]
+                .as_str()
+                .map_or(String::new(), |a| format!("  archives/{a}"))
+        ));
+    }
+    for r in v["refused"].as_array().into_iter().flatten() {
+        out.push_str(&format!(
+            "{:<8} {:<36} refused: {}\n",
+            text(r, "host"),
+            text(r, "name"),
+            text(r, "reason")
+        ));
+    }
+    for n in v["not_found"].as_array().into_iter().flatten() {
+        out.push_str(&format!(
+            "no workspace named {}\n",
+            n.as_str().unwrap_or("?")
+        ));
+    }
+    out.push_str(&format!(
+        "freed {:.2} GiB\n",
+        v["freed_bytes"].as_u64().unwrap_or(0) as f64 / (1u64 << 30) as f64
+    ));
+    out
+}
+
 fn display(value: &serde_json::Value, json: bool) {
     if json {
         println!("{}", value);
@@ -484,7 +543,8 @@ fn display(value: &serde_json::Value, json: bool) {
         println!("{}", serde_json::to_string_pretty(value).unwrap());
     }
 }
-/// How long `restore` waits for the host: a large lane takes minutes to rebuild.
+/// How long `clean` and `restore` wait for the hosts: a large lane takes minutes to archive
+/// and remove.
 const SLOW_DISK: std::time::Duration = std::time::Duration::from_secs(3600);
 
 fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
@@ -560,6 +620,35 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
                 return Ok(0);
             }
             v
+        }
+        Commands::Clean {
+            names,
+            mine: only_mine,
+            older_than,
+            purge,
+            host,
+            session,
+            pane,
+        } => {
+            let named = !names.is_empty();
+            let action = fleetq::disk::Op::Clean {
+                names,
+                owners: mine(only_mine, session, pane)?,
+                older_than_ms: older_than.as_deref().map(config::duration).transpose()?,
+                purge,
+            };
+            action.validate()?;
+            let v = client::rpc_within(&socket, Request::Disk { host, action }, SLOW_DISK)?;
+            warn_unreached(&v);
+            if cli.json {
+                println!("{v}");
+            } else {
+                print!("{}", clean_text(&v));
+            }
+            // A workspace asked for by name that stayed is a failure; a sweep that spared
+            // what is in use is not.
+            let any = |k: &str| v[k].as_array().is_some_and(|a| !a.is_empty());
+            return Ok(i32::from(named && (any("refused") || any("not_found"))));
         }
         Commands::Restore {
             name,

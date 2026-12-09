@@ -713,6 +713,14 @@ mod tests {
             no_setup,
         }
     }
+    fn clean(names: &[&str], owners: &[&str]) -> Op {
+        Op::Clean {
+            names: names.iter().map(|n| n.to_string()).collect(),
+            owners: owners.iter().map(|o| o.to_string()).collect(),
+            older_than_ms: None,
+            purge: false,
+        }
+    }
 
     /// What a round trip must reproduce: HEAD, the diff against it, and every untracked,
     /// non-ignored file with its bytes, mode and link target.
@@ -1033,5 +1041,78 @@ mod tests {
         std::fs::write(h.lane.join("mine"), "x").unwrap();
         assert!(format!("{:#}", restore().unwrap_err()).contains("exists"));
         assert_eq!(std::fs::read_to_string(h.lane.join("mine")).unwrap(), "x");
+    }
+
+    #[test]
+    fn clean_archives_a_lane_and_spares_the_cache_its_archive_builds_on() {
+        let h = host();
+        Store::new(&h.root)
+            .unwrap()
+            .update(|r| {
+                r.workspaces.insert(
+                    "cache/demo".into(),
+                    Workspace {
+                        name: "cache/demo".into(),
+                        kind: Kind::Cache,
+                        path: h.cache.to_string_lossy().into_owned(),
+                        setup: vec![],
+                        results: vec![],
+                        ..r.workspaces["demo/l1"].clone()
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+        // One sweep over the owner's lane and cache: the lane is archived, and the cache
+        // its archive builds on stays.
+        let swept = call(&h.root, clean(&[], &["pane=build"]));
+        assert_eq!(swept["cleaned"].as_array().unwrap().len(), 1, "{swept}");
+        assert_eq!(swept["cleaned"][0]["action"], "archived", "{swept}");
+        assert!(!h.lane.exists());
+        assert_eq!(swept["refused"][0]["name"], "cache/demo", "{swept}");
+        assert!(
+            swept["refused"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("restores from it"),
+            "{swept}"
+        );
+        assert!(h.cache.exists());
+        let again = call(&h.root, clean(&["demo/l1"], &[]));
+        assert_eq!(again["refused"][0]["reason"], "already archived", "{again}");
+        // With the archive restored, the cache is an ordinary cache again.
+        call(&h.root, restore_op(true));
+        let purged = call(&h.root, clean(&["cache/demo"], &[]));
+        assert_eq!(purged["cleaned"][0]["action"], "purged", "{purged}");
+        assert!(!h.cache.exists());
+    }
+
+    #[test]
+    fn purging_an_archived_lane_deletes_its_archive() {
+        let h = host();
+        let archived = archive(&h);
+        let file = h
+            .root
+            .join("archives")
+            .join(archived["archive"].as_str().unwrap());
+        let purged = call(
+            &h.root,
+            Op::Clean {
+                names: vec!["demo/l1".into()],
+                owners: vec![],
+                older_than_ms: None,
+                purge: true,
+            },
+        );
+        assert_eq!(purged["cleaned"][0]["action"], "purged", "{purged}");
+        assert_eq!(purged["freed_bytes"], archived["archive_bytes"]);
+        assert!(!file.exists());
+        assert_eq!(
+            text(git(&h.cache, &["for-each-ref", "refs/fleetq-archive"], None).unwrap()),
+            ""
+        );
+        let listing = call(&h.root, Op::List { owners: vec![] });
+        assert_eq!(listing["workspaces"][0]["state"], "purged", "{listing}");
+        assert_eq!(call(&h.root, restore_op(true))["not_found"], "demo/l1");
     }
 }
