@@ -214,16 +214,20 @@ def test_clean_and_restore(f, repo, far_lane, here_lane, remote_home, local):
     assert "purged" in swept and "freed" in swept and swept.rstrip().endswith("GiB"), swept
     assert not far_lane.exists() and here_lane.exists(), swept
     assert one(workspaces(f), "far", "demo/l1")["state"] == "purged"
-    # A job sent to an archived lane gets the lane back first, and no archive is left behind.
+    # A job sent to an archived lane starts it fresh. The archive holds the lane's work,
+    # so it stays, listed under its own name, until someone restores or purges it.
     finished(f, lane_job(f, repo, "echo one > one.txt", labels=["far", "pane=alpha"]))
-    json.loads(cli(f, "clean", "demo/l1", "--host", "far").stdout)["cleaned"][0]
-    assert not far_lane.exists()
-    finished(f, lane_job(f, repo, "true", labels=["far", "pane=alpha"]))
-    rows = workspaces(f, "--host", "far")
-    assert one(rows, "far", "demo/l1")["state"] == "live" and not [w for w in rows if w["kind"] == "archive"], rows
-    assert json.loads(cli(f, "archives", "--host", "far").stdout)["archives"] == []
+    first = json.loads(cli(f, "clean", "demo/l1", "--host", "far").stdout)["cleaned"][0]
+    finished(f, lane_job(f, repo, "echo two > two.txt", labels=["far", "pane=alpha"]))
+    names = {w["name"]: w for w in workspaces(f, "--host", "far")}
+    stamp = first["archive"][len("demo/l1-"):-len(".tar.zst")]
+    assert names[f"demo/l1@{stamp}"]["kind"] == "archive" and names["demo/l1"]["state"] == "live", names
+    kept = json.loads(cli(f, "archives", "--host", "far").stdout)["archives"]
+    assert [a["archive"] for a in kept] == [first["archive"]], kept
+    assert (remote_home / ".local/state/fleetq-remote/archives" / first["archive"]).exists()
     cli(f, "clean", "demo/l1", "--host", "far", "--purge")
-    print("PASS: a job sent to an archived lane gets it restored first, and no archive is left behind", flush=True)
+    assert not [w for w in workspaces(f, "--host", "far") if w["kind"] == "archive"]
+    print("PASS: a job sent to an archived lane starts fresh and the archive stays, under its own name, until purged", flush=True)
 
     own = json.loads(cli(f, "clean", "--mine", "--session", "sess-b").stdout)
     assert [c["action"] for c in own["cleaned"] if c["name"] == "demo/l1"] == ["archived"], own
@@ -253,8 +257,10 @@ def test_adopt(f, repo, remote_home):
     # Only a repo's own lane root is adopted without --force.
     refused = cli(f, "adopt", "legacy", "--repo", "demo", "--host", "far", code=2, json_out=False).stderr
     assert "legacy is not the lanes.root of repo demo (lanes/demo); --force adopts it anyway" in refused, refused
-    lane_root = json.loads(cli(f, "adopt", "lanes/demo", "--repo", "demo", "--host", "far").stdout)["done"][0]
-    assert lane_root["adopted"] == [] and [k["name"] for k in lane_root["kept"]] == ["demo/l1"], lane_root
+    # The lane root is the same place written relative to the home or in full.
+    for written in ("lanes/demo", str(remote_home / "lanes/demo")):
+        lane_root = json.loads(cli(f, "adopt", written, "--repo", "demo", "--host", "far").stdout)["done"][0]
+        assert lane_root["adopted"] == [] and [k["name"] for k in lane_root["kept"]] == ["demo/l1"], lane_root
     would = json.loads(cli(f, "adopt", "legacy", "--repo", "demo", "--host", "far", "--force", "--dry-run").stdout)["done"][0]
     assert [a["name"] for a in would["adopted"]] == ["demo/old-1"] and would["dry_run"] is True, would
     assert "demo/old-1" not in {w["name"] for w in workspaces(f, "--host", "far")}
@@ -309,6 +315,15 @@ def test_gc(f, repo, far_lane, remote_home, adopted=None):
     assert [a["workspace"] for a in json.loads(cli(f, "archives", "--mine", "--pane", "alpha").stdout)["archives"]] == ["demo/l1"]
     table = cli(f, "archives", json_out=False).stdout
     assert table.startswith("HOST") and "demo/l1@" in table, table
+    # Every archive is now over the budget and past its age. The lane's archive holds an
+    # untracked file, so GC must leave it: only an operator purges work.
+    far_policy('archive_budget = "1"\narchive_max_age = "1s"\n')
+    time.sleep(2.5)
+    still = json.loads(cli(f, "archives", "--host", "far").stdout)["archives"]
+    assert {a["workspace"] for a in still} == set(lanes), still
+    kept = json.loads(cli(f, "gc", "--dry-run", "--host", "far").stdout)["gc"][0]
+    assert any(s["name"].startswith("demo/l1@") and "holds uncommitted work" in s["reason"] for s in kept["spared"]), kept
+    far_policy()
     if adopted:
         assert (adopted.parent / "notes").exists(), "GC only touches what is registered"
         # Pinned, so GC leaves the restored copy alone.

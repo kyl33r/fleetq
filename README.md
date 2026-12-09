@@ -357,13 +357,11 @@ restore leaves nothing behind and keeps the archive.
 - Setup runs with the host's `[hosts.env]`, without `setup_env` values. A step that
   needs one fails; the result says `setup: failed: …` and the working copy stays. The
   lane's next job runs setup in full.
-- A job sent to an archived lane gets the lane restored first (without the setup rerun,
-  which the job does itself), so an eviction never leaves a job without the lane's work
-  and no archive is left behind.
-- An archive its lane no longer points at (the lane was made again by hand, or archived
-  again) is listed by `fleetq workspaces` under its own name, `<repo>/<lane>@<time>`
-  (kind `archive`). `fleetq restore web/nightly@20261209T010203Z` restores that archive;
-  `fleetq restore web/nightly` restores the newest.
+- A job sent to an archived lane starts it fresh, as a lane job always resets its lane.
+  The archive stays, and `fleetq workspaces` lists it under its own name,
+  `<repo>/<lane>@<time>` (kind `archive`), until someone restores or purges it.
+  `fleetq restore web/nightly@20261209T010203Z` restores that archive; `fleetq restore
+  web/nightly` restores the newest.
 - An archive is created only when every ref and HEAD can come back from the cache or
   the bundle. The file is readable by its owner only.
 - Result paths under a symlinked directory are not archived (the manifest lists them as
@@ -404,13 +402,15 @@ disk_high_water = "50GiB"       # GC evicts while free disk is below this
 min_age = "3d"                  # GC leaves anything used more recently alone
 adopted_min_age = "14d"         # the same for adopted lanes
 archive_budget = "20GiB"        # the most the archives may take
-archive_max_age = "30d"         # a superseded archive older than this is purged
+archive_max_age = "30d"         # an archive that holds no work is purged past this
 archive_untracked_cap = "64MiB" # untracked files an archive keeps, in total
 ```
 
 **GC never destroys the only copy of uncommitted work.** A lane is archived, never
-deleted, and the archive a lane would be restored from is purged only when someone asks
-for it by name (`fleetq clean <name> --purge`).
+deleted, and GC purges an archive only when the archive holds nothing that exists nowhere
+else: no diff, no untracked or result files, and every commit it carries is in a repo
+cache on the host. Any other archive goes only when someone asks for it by name
+(`fleetq clean <name> --purge`), whatever has happened to its lane since.
 
 - **Below the high-water mark** GC evicts workspaces until free disk is back above it:
   repo caches first, then job directories, then adopted lanes and lanes with no owner,
@@ -421,27 +421,32 @@ for it by name (`fleetq clean <name> --purge`).
   pin or an edit that lands while GC runs is seen. GC also leaves alone:
   - a workspace used within `min_age`, or for an adopted lane within `adopted_min_age`
     (default `14d`). fleetq cannot see an adopted lane being used, so there it also looks
-    at the change times of the lane's files;
+    at the change times of the lane's files (not in `.git`, `node_modules`, `target`,
+    `dist`, `build`, `.venv` or `.next`). A lane with more than 50,000 files is too large
+    to look through and is left for `fleetq clean <name>`;
   - a repo cache a live lane on the host was cloned from (purged first, that lane's
     archive would have to carry the whole history);
   - a workspace on another volume than the fleetq root, since evicting it frees nothing
     there.
 - **It stops** when free disk is back above the mark, or when what it freed covers the
   shortfall measured at the start (free space does not always rise when files go).
-- **Archives.** Only a superseded archive is purged: one whose lane is live again or has
-  a newer archive. Such an archive goes when it is older than `archive_max_age`, or,
-  oldest first, while the archives are over `archive_budget`; never within `min_age` of
-  being made. The archives of a pinned workspace stay and do not count against the
-  budget.
-- **A full budget stops lane evictions.** When the budget is full of archives that are
-  each the only copy of a lane, GC archives no more lanes and says so (in its output and
-  in the notice) until some are restored or purged, or `archive_budget` is raised.
+- **Archives.** An archive that holds no work goes when it is older than
+  `archive_max_age`, or, oldest first, while the archives are over `archive_budget`;
+  never within `min_age` of being made. An archive made before v0.1.7 has no record of
+  what it holds and is treated as holding work. The archives of a pinned workspace stay
+  and do not count against the budget.
+- **A full budget stops lane evictions.** When the budget is full of archives GC may not
+  purge, it archives no more lanes and lists those archives with the reason (in its
+  output and in the notice) until some are restored or purged, or `archive_budget` is
+  raised.
 - **One run at a time** per host. A second `fleetq gc` answers that GC is already
   running.
 - **`disk_gc`** (top level) turns the daemon's own runs on or off; `fleetq gc` works
   either way. The default is on for the daemon on its standard state directory and off
   for a daemon started with another `--state-dir`, which shares the machine's lanes but
-  not the standard daemon's locks.
+  not the standard daemon's locks. Setting `disk_gc = true` on such a daemon lets it
+  archive lanes at paths the standard daemon's jobs use, without seeing their locks: do
+  that only where the two share no lane root.
 
 When GC cannot bring free disk back above the floor (`min_free_disk`), the host has
 `~/fleetq/NEEDS-DISK`: a Markdown file whose first line is a one-line summary, followed by
@@ -463,12 +468,12 @@ fleetq adopt om-offload/lanes --repo om --host mini
 `adopt` registers each git checkout directly under the directory (relative to the host's
 home, or absolute) that the registry lacks, as kind `adopted` with owner `unknown`. Its
 last use is the newest change time of the directory, `.git/HEAD`, `.git/index` and the
-files in the lane. From then on `clean` and GC treat it like a lane, with the repo's
+files in the lane (a lane too large to look through counts as used now). From then on `clean` and GC treat it like a lane, with the repo's
 `stash` paths and setup steps for its archive, except that GC waits `adopted_min_age`
 (default `14d`) instead of `min_age`.
 
-- The directory must be the `lanes.root` of the `--repo` repo. `adopt` refuses any other
-  directory, and any directory that is or holds the home directory or the fleetq root:
+- The directory must be the `lanes.root` of the `--repo` repo, written relative to the
+  home, as `~/…` or as the absolute path. `adopt` refuses any other directory, and any directory that is or holds the home directory or the fleetq root:
   those hold checkouts people work in. `--force` overrides both.
 
 - Nothing is deleted, moved or changed in the lanes.

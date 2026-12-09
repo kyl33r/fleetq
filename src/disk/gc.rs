@@ -64,7 +64,7 @@ fn rank(w: &Workspace) -> u8 {
         Kind::Adopted => 2,
         Kind::Lane if w.owner == UNKNOWN_OWNER => 2,
         Kind::Lane => 3,
-        Kind::Unknown => 4,
+        Kind::Unknown(_) => 4,
     }
 }
 
@@ -86,37 +86,83 @@ fn budgeted(registry: &Registry, gone: &[String]) -> u64 {
 }
 
 /// The invariant, in one place: unattended GC never destroys the only copy of uncommitted
-/// work. Why GC must keep the archive `key`, or `None` when it is superseded (its
-/// workspace is live again, or archived as a newer archive), unpinned and past `min_age`.
-/// An archive a workspace would restore from is only ever purged by an operator, by name.
-fn keeps_archive(registry: &Registry, key: &str, policy: &Policy, now: u64) -> Option<String> {
+/// work. Why GC must keep the archive `key`, or `None` when the archive holds nothing
+/// that exists nowhere else: no diff, no untracked or result files, and every commit and
+/// ref it carries is in a repo cache on this host now.
+///
+/// What the registry says about the workspace does not enter into it. A lane that is
+/// live again may be a fresh clone made over the eviction, with its work still only in
+/// the archive. An archive that holds work is purged only by an operator, by name.
+fn keeps_archive(
+    store: &Store,
+    registry: &Registry,
+    key: &str,
+    policy: &Policy,
+    now: u64,
+) -> Option<String> {
     let a = registry.archives.get(key)?;
-    let workspace = registry.workspaces.get(&a.workspace);
-    let superseded = workspace
-        .is_some_and(|w| !matches!(&w.state, State::Archived { archive } if archive == key));
-    if !superseded {
-        return Some(format!(
-            "the only copy of {}: restore it, or purge it by name",
-            a.workspace
-        ));
-    }
-    if workspace.is_some_and(|w| w.pinned) {
+    if registry
+        .workspaces
+        .get(&a.workspace)
+        .is_some_and(|w| w.pinned)
+    {
         return Some("pinned".into());
     }
     let made = now.saturating_sub(a.created_ms);
-    (made < policy.min_age_ms).then(|| {
-        format!(
+    if made < policy.min_age_ms {
+        return Some(format!(
             "made {} ago, inside min_age {}",
             age(made),
             age(policy.min_age_ms)
-        )
-    })
+        ));
+    }
+    let by_name = "restore it, or purge it by name";
+    let Some(content) = &a.content else {
+        return Some(format!(
+            "it may hold uncommitted work (made before v0.1.7 recorded what is in an archive): {by_name}"
+        ));
+    };
+    if content.diff_bytes > 0 || content.files > 0 {
+        return Some(format!(
+            "it holds uncommitted work ({} bytes of changes, {} untracked or result files): {by_name}",
+            content.diff_bytes, content.files
+        ));
+    }
+    // The cache the archive builds on, or for an archive that stands alone any cache here.
+    let caches: Vec<PathBuf> = match &a.base {
+        Some(base) => vec![PathBuf::from(base)],
+        None => std::fs::read_dir(store.root().join("repos"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect(),
+    };
+    let tips: std::collections::BTreeSet<String> = content.tips.iter().cloned().collect();
+    let in_a_cache = !tips.is_empty()
+        && caches
+            .iter()
+            .filter(|c| c.is_dir())
+            .any(|cache| archive::present(cache, &tips).is_ok_and(|found| found == tips));
+    (!in_a_cache).then(|| format!("it holds commits no repo cache on this host has: {by_name}"))
 }
 
-/// The newest change under `path`, looking at no more than `WALK_LIMIT` entries and not
-/// inside `.git` or `node_modules`. fleetq sees no use of an adopted lane, so its files
-/// say whether someone still works in it.
-fn newest_change(path: &Path) -> u64 {
+/// The directories a look for recent edits does not enter: git's own, and bulk that is
+/// built or installed, not written by hand.
+const NOT_WALKED: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    ".venv",
+    "build",
+    ".next",
+];
+
+/// The newest change under `path`, or `None` when the lane has more than `limit` entries
+/// outside `NOT_WALKED`: too large to tell, which must not read as idle. fleetq sees no
+/// use of an adopted lane, so its files say whether someone still works in it.
+fn newest_change(path: &Path, limit: usize) -> Option<u64> {
     let mut newest = [
         path.to_path_buf(),
         path.join(".git/HEAD"),
@@ -131,13 +177,12 @@ fn newest_change(path: &Path) -> u64 {
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             seen += 1;
-            if seen > WALK_LIMIT {
-                return newest;
+            if seen > limit {
+                return None;
             }
             let Ok(meta) = entry.metadata() else { continue };
-            let name = entry.file_name();
             if meta.is_dir() {
-                if name != ".git" && name != "node_modules" {
+                if !NOT_WALKED.iter().any(|skip| entry.file_name() == *skip) {
                     dirs.push(entry.path());
                 }
                 continue;
@@ -145,11 +190,14 @@ fn newest_change(path: &Path) -> u64 {
             newest = newest.max(modified(&entry.path()).unwrap_or(0));
         }
     }
-    newest
+    Some(newest)
 }
 
 /// Why GC leaves the live workspace `w` alone, by its own rules (clean's rules come on
-/// top). `registry` is the registry as it is now.
+/// top). `registry` is the registry as it is now. The cheap checks come first; the look
+/// through an adopted lane's files is last, and with `remember` what it finds becomes the
+/// lane's last use, so a lane with a recent edit is not walked again until that ages.
+#[allow(clippy::too_many_arguments)]
 fn spares(
     store: &Store,
     registry: &Registry,
@@ -157,18 +205,18 @@ fn spares(
     policy: &Policy,
     host: &Host,
     now: u64,
+    remember: bool,
 ) -> Option<String> {
     let (min_age, key) = match w.kind {
-        Kind::Unknown => return Some("a kind this fleetq does not know".into()),
+        Kind::Unknown(_) => return Some("a kind this fleetq does not know".into()),
         Kind::Adopted => (policy.adopted_min_age_ms, "adopted_min_age"),
         _ => (policy.min_age_ms, "min_age"),
     };
-    let idle = now.saturating_sub(w.last_used_ms);
-    if idle < min_age {
+    if !w.kind.reproducible() && budgeted(registry, &[]) >= policy.archive_budget {
         return Some(format!(
-            "used {} ago, inside {key} {}",
-            age(idle),
-            age(min_age)
+            "the {} archive budget is full of archives GC may not purge: restore or purge \
+             some, or raise archive_budget",
+            size(policy.archive_budget)
         ));
     }
     let path = Path::new(&w.path);
@@ -176,16 +224,6 @@ fn spares(
         return Some(
             "on another volume than the fleetq root: evicting it frees nothing here".into(),
         );
-    }
-    if w.kind == Kind::Adopted {
-        let changed = now.saturating_sub(newest_change(path));
-        if changed < min_age {
-            return Some(format!(
-                "a file in it changed {} ago, inside {key} {}",
-                age(changed),
-                age(min_age)
-            ));
-        }
     }
     if w.kind == Kind::Cache {
         // Purged first, a cache would make the archive of a lane cloned from it carry
@@ -201,12 +239,40 @@ fn spares(
             return Some("a lane on this host was cloned from it".into());
         }
     }
-    if !w.kind.reproducible() && budgeted(registry, &[]) >= policy.archive_budget {
+    let idle = now.saturating_sub(w.last_used_ms);
+    if idle < min_age {
         return Some(format!(
-            "the {} archive budget is full, and every archive left is the only copy of its \
-             workspace: restore or purge some, or raise archive_budget",
-            size(policy.archive_budget)
+            "used {} ago, inside {key} {}",
+            age(idle),
+            age(min_age)
         ));
+    }
+    if w.kind == Kind::Adopted {
+        let Some(newest) = newest_change(path, WALK_LIMIT) else {
+            return Some(format!(
+                "too large to tell whether it is still edited (over {WALK_LIMIT} files): \
+                 clean it by name"
+            ));
+        };
+        let changed = now.saturating_sub(newest);
+        if changed < min_age {
+            if remember && newest > w.last_used_ms {
+                let noted = store.update(|r| {
+                    if let Some(w) = r.workspaces.get_mut(&w.name) {
+                        w.last_used_ms = w.last_used_ms.max(newest);
+                    }
+                    Ok(())
+                });
+                if let Err(e) = noted {
+                    eprintln!("fleetq: noting the last change of {}: {e:#}", w.name);
+                }
+            }
+            return Some(format!(
+                "a file in it changed {} ago, inside {key} {}",
+                age(changed),
+                age(min_age)
+            ));
+        }
     }
     None
 }
@@ -228,9 +294,7 @@ pub fn run(store: &Store, call: &Call, dry_run: bool, host: &Host) -> Result<Val
     let mut errors: Vec<String> = Vec::new();
     let (mut evicted, mut spared, mut purged) = (Vec::new(), Vec::new(), Vec::new());
     if !dry_run {
-        if let Err(e) = finish_removals(store) {
-            errors.push(format!("finishing an interrupted eviction: {e:#}"));
-        }
+        errors.extend(finish_removals(store));
     }
 
     // The archives first, so a lane evicted below has the room they leave. Only
@@ -257,7 +321,7 @@ pub fn run(store: &Store, call: &Call, dry_run: bool, host: &Host) -> Result<Val
                     }
                     (false, false) => return None,
                 };
-                Some(match keeps_archive(registry, &key, policy, now) {
+                Some(match keeps_archive(store, registry, &key, policy, now) {
                     Some(kept) => Err(kept),
                     None => Ok(why),
                 })
@@ -328,8 +392,9 @@ pub fn run(store: &Store, call: &Call, dry_run: bool, host: &Host) -> Result<Val
             .filter(|w| w.state == State::Live)
             .collect();
         candidates.sort_by_key(|w| (rank(w), w.last_used_ms, w.name.clone()));
-        let rules =
-            |registry: &Registry, w: &Workspace| spares(store, registry, w, policy, host, now);
+        let rules = |registry: &Registry, w: &Workspace| {
+            spares(store, registry, w, policy, host, now, !dry_run)
+        };
         for w in candidates {
             if free >= policy.high_water || gained >= shortfall {
                 break;
@@ -478,10 +543,7 @@ fn notice_text(
         out.push_str(&format!(
             "| {} | {} | {} | {} | {} | {} |\n",
             w.name,
-            serde_json::to_value(w.kind)
-                .ok()
-                .and_then(|k| k.as_str().map(String::from))
-                .unwrap_or_default(),
+            w.kind.name(),
             w.owner,
             w.size_bytes.map_or("not measured".into(), size),
             age(now.saturating_sub(w.last_used_ms)),
@@ -562,6 +624,8 @@ pub struct Adoption<'a> {
     pub repo: &'a str,
     pub setup: &'a [String],
     pub results: &'a [String],
+    /// Each configured repo's `lanes.root`, by repo name.
+    pub roots: &'a BTreeMap<String, String>,
     pub dry_run: bool,
     pub force: bool,
 }
@@ -576,6 +640,7 @@ pub fn adopt(store: &Store, held: &[String], adoption: &Adoption) -> Result<Valu
         repo,
         setup,
         results,
+        roots,
         dry_run,
         force,
     } = *adoption;
@@ -601,6 +666,30 @@ pub fn adopt(store: &Store, held: &[String], adoption: &Adoption) -> Result<Valu
             "{} is or holds {what}, so it is not a lane root; --force adopts it anyway",
             base.display()
         );
+    }
+    // Only the repo's own lane root is adopted without --force: any other directory may
+    // hold checkouts people work in. Compared as directories on this host, so a relative
+    // root, `~/root` and the absolute path all name the same place.
+    if !force {
+        let place = |root: &str| {
+            std::fs::canonicalize(match root.strip_prefix("~/") {
+                Some(rest) => home.join(rest),
+                None => home.join(root),
+            })
+            .ok()
+        };
+        let own = roots.get(repo);
+        if own.and_then(|root| place(root)).as_ref() != Some(&base) {
+            match roots.iter().find(|(_, root)| place(root).as_ref() == Some(&base)) {
+                Some((other, _)) => bail!(
+                    "{dir} is the lanes.root of repo {other}, not {repo}: adopt it with --repo {other}"
+                ),
+                None => bail!(
+                    "{dir} is not the lanes.root of repo {repo} ({}); --force adopts it anyway",
+                    own.map_or("it has none", String::as_str)
+                ),
+            }
+        }
     }
     let registry = store.load()?;
     let known: Vec<PathBuf> = registry
@@ -645,9 +734,10 @@ pub fn adopt(store: &Store, held: &[String], adoption: &Adoption) -> Result<Valu
         }
         // The newest of the directory, HEAD, the index and the files in the lane: an
         // edit in a subdirectory changes none of the first three.
-        let last_used_ms = match newest_change(&path) {
-            0 => wall_ms(),
-            newest => newest,
+        // A lane too large to look through counts as used now.
+        let last_used_ms = match newest_change(&path, WALK_LIMIT) {
+            Some(newest) if newest > 0 => newest,
+            _ => wall_ms(),
         };
         let busy = if held.contains(&name) {
             Some(InUse::Daemon.to_string())
@@ -836,12 +926,69 @@ mod tests {
         out.sort();
         out
     }
+    /// A repo cache on the host with one commit: its path and the commit.
+    fn repo_cache(f: &Fixture) -> (PathBuf, String) {
+        let cache = f.store.root().join("repos/base.git");
+        std::fs::create_dir_all(f.top.join("src")).unwrap();
+        sh(
+            &f.top.join("src"),
+            "git init -q -b main . && echo x > f && git add -A && git commit -qm base",
+        );
+        sh(
+            &f.top,
+            "git init -q --bare root/repos/base.git && git -C root/repos/base.git fetch -q ../../../src HEAD:refs/keep",
+        );
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&cache)
+            .args(["rev-parse", "refs/keep"])
+            .output()
+            .unwrap();
+        (
+            cache,
+            String::from_utf8(out.stdout).unwrap().trim().to_string(),
+        )
+    }
+    /// What a test archive is recorded to hold.
+    enum Holds {
+        /// A diff and files: work that exists nowhere else.
+        Work,
+        /// No diff, no files, and its one commit is in this cache.
+        Nothing(PathBuf, String),
+        /// Made before contents were recorded.
+        Unrecorded,
+    }
     /// Record a 1 MiB archive of `workspace` made `age_days` ago.
-    fn add_archive(f: &Fixture, workspace: &str, stamp: &str, age_days: u64) -> PathBuf {
+    fn add_archive(
+        f: &Fixture,
+        workspace: &str,
+        stamp: &str,
+        age_days: u64,
+        holds: Holds,
+    ) -> PathBuf {
         let key = format!("{workspace}-{stamp}.tar.zst");
         let file = f.store.archive_file(&key);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, vec![0u8; MIB as usize]).unwrap();
+        let (base, content) = match holds {
+            Holds::Work => (
+                None,
+                Some(Content {
+                    diff_bytes: 120,
+                    files: 2,
+                    tips: Vec::new(),
+                }),
+            ),
+            Holds::Nothing(cache, tip) => (
+                Some(cache.to_string_lossy().into_owned()),
+                Some(Content {
+                    diff_bytes: 0,
+                    files: 0,
+                    tips: vec![tip],
+                }),
+            ),
+            Holds::Unrecorded => (None, None),
+        };
         f.store
             .update(|r| {
                 r.archives.insert(
@@ -852,8 +999,9 @@ mod tests {
                         bytes: MIB,
                         created_ms: wall_ms() - age_days * DAY,
                         owner: "pane=a".into(),
-                        base: None,
+                        base,
                         anchor: None,
+                        content,
                     },
                 );
                 Ok(())
@@ -989,8 +1137,9 @@ mod tests {
         p.high_water = 100 * MIB;
         p.floor = Some(50 * MIB);
         f.free.store(MIB, Ordering::SeqCst);
-        // An archive GC would purge: superseded (its lane is live again) and past its age.
-        let old = add_archive(&f, "demo/idle", "old", 40);
+        // An archive GC would purge: it holds no work and is past its age.
+        let (base, tip) = repo_cache(&f);
+        let old = add_archive(&f, "demo/idle", "old", 40, Holds::Nothing(base, tip));
         let before = std::fs::read(f.store.root().join(REGISTRY)).unwrap();
         let files = tree(&f.top);
         let run = f.gc(&p, &[], true);
@@ -1117,6 +1266,7 @@ mod tests {
                 owner: "pane=x".into(),
                 base: None,
                 anchor: None,
+                content: None,
             },
         );
         let policy = Policy {
@@ -1188,33 +1338,31 @@ this file when it is.
     }
 
     #[test]
-    fn only_superseded_archives_are_purged_for_age_or_budget_oldest_first() {
+    fn gc_purges_only_archives_that_hold_no_work_oldest_first() {
         let f = Fixture::new();
-        // demo/one is archived as `b`, so `a` is superseded. demo/two is live again, so
-        // both its archives are superseded. demo/kept is pinned.
-        let a = add_archive(&f, "demo/one", "a", 40);
-        let b = add_archive(&f, "demo/one", "b", 35);
-        add_archive(&f, "demo/kept", "c", 10);
-        let d = add_archive(&f, "demo/two", "d", 5);
-        let e = add_archive(&f, "demo/two", "e", 1);
+        let (base, tip) = repo_cache(&f);
+        let nothing = || Holds::Nothing(base.clone(), tip.clone());
+        // Every lane is live again: what the registry says about a lane decides nothing.
+        let work = add_archive(&f, "demo/one", "a", 40, Holds::Work);
+        let old = add_archive(&f, "demo/one", "b", 35, nothing());
+        let unrecorded = add_archive(&f, "demo/two", "c", 20, Holds::Unrecorded);
+        let over = add_archive(&f, "demo/two", "d", 10, nothing());
+        let lost = "0123456789012345678901234567890123456789".to_string();
+        let uncached = add_archive(&f, "demo/two", "e", 8, Holds::Nothing(base.clone(), lost));
+        let young = add_archive(&f, "demo/two", "g", 1, nothing());
+        add_archive(&f, "demo/kept", "p", 9, nothing());
         for name in ["demo/one", "demo/two", "demo/kept"] {
             f.add(name, Kind::Lane, "pane=a", 0);
         }
-        set(&f, "demo/one", |w| {
-            w.state = State::Archived {
-                archive: "demo/one-b.tar.zst".into(),
-            }
-        });
         set(&f, "demo/kept", |w| w.pinned = true);
         let mut p = policy();
         p.archive_max_age_ms = 30 * DAY;
         p.archive_budget = MIB;
         let run = f.gc(&p, &[], false);
-        // `a` for its age. Then b, d and e are over the budget: `d` is the oldest that is
-        // superseded and past min_age. `b` is past the age and over the budget too, and stays.
+        // `b` for its age, then `d`, the oldest left that holds nothing, for the budget.
         assert_eq!(
             names(&run["archives_purged"]),
-            ["demo/one@a", "demo/two@d"],
+            ["demo/one@b", "demo/two@d"],
             "{run}"
         );
         assert!(run["archives_purged"][0]["reason"]
@@ -1225,25 +1373,32 @@ this file when it is.
             .as_str()
             .unwrap()
             .contains("budget"));
-        assert!(!a.exists() && !d.exists() && b.exists() && e.exists());
+        assert!(!old.exists() && !over.exists());
+        // Past the age and over the budget, and still there: each may be the only copy.
+        assert!(work.exists() && unrecorded.exists() && uncached.exists() && young.exists());
         assert_eq!(
-            reason(&run, "demo/one@b"),
-            "the only copy of demo/one: restore it, or purge it by name"
+            reason(&run, "demo/one@a"),
+            "it holds uncommitted work (120 bytes of changes, 2 untracked or result files): \
+             restore it, or purge it by name"
         );
-        assert_eq!(reason(&run, "demo/kept@c"), "pinned");
-        assert_eq!(reason(&run, "demo/two@e"), "made 1d ago, inside min_age 3d");
+        assert!(reason(&run, "demo/two@c").starts_with("it may hold uncommitted work"));
         assert_eq!(
-            names(&archives(&f.store, &[]).unwrap()["archives"]),
-            ["demo/one@b", "demo/kept@c", "demo/two@e"]
+            reason(&run, "demo/two@e"),
+            "it holds commits no repo cache on this host has: restore it, or purge it by name"
         );
+        assert_eq!(reason(&run, "demo/two@g"), "made 1d ago, inside min_age 3d");
+        assert_eq!(reason(&run, "demo/kept@p"), "pinned");
     }
 
     #[test]
     fn a_pinned_workspaces_archives_do_not_count_against_the_budget() {
         let f = Fixture::new();
-        add_archive(&f, "demo/kept", "p1", 10);
-        add_archive(&f, "demo/kept", "p2", 9);
-        let spare = add_archive(&f, "demo/two", "s", 10);
+        let (base, tip) = repo_cache(&f);
+        let nothing = || Holds::Nothing(base.clone(), tip.clone());
+        add_archive(&f, "demo/kept", "p1", 10, nothing());
+        add_archive(&f, "demo/kept", "p2", 9, nothing());
+        // GC could purge this one, and would if the pinned ones counted.
+        let spare = add_archive(&f, "demo/two", "s", 10, nothing());
         for name in ["demo/two", "demo/kept"] {
             f.add(name, Kind::Lane, "pane=a", 0);
         }
@@ -1274,8 +1429,8 @@ this file when it is.
             reason(&run, "demo/second").contains("archive budget is full"),
             "{run}"
         );
-        // Run after run, over the budget and past every age: the archive is still the
-        // only copy of the lane, so it stays and the lane can be restored.
+        // Run after run, over the budget and past every age: the archive holds commits
+        // that are in no cache, so it stays and the lane can be restored.
         p.archive_max_age_ms = 0;
         p.min_age_ms = 0;
         let run = f.gc(&p, &[], false);
@@ -1289,7 +1444,11 @@ this file when it is.
         // The notice says why GC is stuck.
         let text = std::fs::read_to_string(&f.host.notice).unwrap();
         assert!(text.contains("archive budget is full"), "{text}");
-        assert!(text.contains("the only copy of demo/first"), "{text}");
+        assert!(
+            text.contains("demo/first@")
+                && text.contains("it holds commits no repo cache on this host has"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -1318,7 +1477,8 @@ this file when it is.
     #[test]
     fn a_pin_that_lands_while_gc_waits_for_an_archive_is_honoured() {
         let f = Fixture::new();
-        let file = add_archive(&f, "demo/two", "old", 40);
+        let (base, tip) = repo_cache(&f);
+        let file = add_archive(&f, "demo/two", "old", 40, Holds::Nothing(base, tip));
         f.add("demo/two", Kind::Lane, "pane=a", 0);
         // GC decides to purge, then waits for the registry lock held here.
         let registry = flock(&f.store.root().join(REGISTRY_LOCK), libc::LOCK_EX)
@@ -1478,6 +1638,46 @@ this file when it is.
         f.gc(&policy(), &[], false);
         assert!(!lane.exists(), "the next run finishes the removal");
         assert!(!f.store.load().unwrap().workspaces["demo/idle"].removing);
+        // A process working in what is left keeps it, and that does not stop the others.
+        let half_evicted = |name: &str| {
+            let path = f.add(name, Kind::Lane, "pane=a", 30);
+            let w = f.store.load().unwrap().workspaces[name].clone();
+            let made = archive::create(&f.store, &w).unwrap();
+            f.store
+                .update(|r| {
+                    r.archives.insert(made.key.clone(), made.record.clone());
+                    let w = r.workspaces.get_mut(name).unwrap();
+                    w.state = State::Archived {
+                        archive: made.key.clone(),
+                    };
+                    w.removing = true;
+                    Ok(())
+                })
+                .unwrap();
+            path
+        };
+        let (entered, plain) = (half_evicted("demo/a-entered"), half_evicted("demo/b-plain"));
+        let mut sleeper = std::process::Command::new("sleep")
+            .arg("30")
+            .current_dir(&entered)
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let run = f.gc(&policy(), &[], false);
+        sleeper.kill().unwrap();
+        sleeper.wait().unwrap();
+        assert!(
+            entered.exists(),
+            "a leftover a process works in was removed"
+        );
+        assert!(!plain.exists(), "one stuck removal stopped the next");
+        assert!(
+            run["errors"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("finishing the eviction of demo/a-entered: in use: process"),
+            "{run}"
+        );
         // Without the mark, a directory at an archived lane's path is someone's: it stays.
         std::fs::create_dir_all(lane.join("theirs")).unwrap();
         f.gc(&policy(), &[], false);
@@ -1502,6 +1702,52 @@ this file when it is.
             "a file in it changed 2d ago, inside adopted_min_age 14d"
         );
         assert!(edited.exists() && !idle.exists());
+        // What the look found is the lane's last use now, so the next run need not look.
+        let noted = f.store.load().unwrap().workspaces["demo/edited"].last_used_ms;
+        assert_eq!(noted, modified(&edited.join("src/wip.rs")).unwrap());
+        let run = f.gc(&policy(), &[], false);
+        assert_eq!(
+            reason(&run, "demo/edited"),
+            "used 2d ago, inside adopted_min_age 14d"
+        );
+    }
+
+    #[test]
+    fn the_cheap_rules_come_before_the_look_through_a_lanes_files() {
+        let f = Fixture::new();
+        let edited = f.add("demo/edited", Kind::Adopted, UNKNOWN_OWNER, 60);
+        std::fs::write(edited.join("wip.rs"), "").unwrap();
+        add_archive(&f, "demo/other", "a", 10, Holds::Work);
+        f.free.store(0, Ordering::SeqCst);
+        let mut p = policy();
+        p.archive_budget = 1;
+        // The full budget already decides it: the lane's files are not looked at.
+        let run = f.gc(&p, &[], false);
+        assert!(
+            reason(&run, "demo/edited").contains("archive budget is full"),
+            "{run}"
+        );
+    }
+
+    #[test]
+    fn a_lane_too_large_to_look_through_is_not_taken_for_idle() {
+        let f = Fixture::new();
+        let lane = f.add("demo/big", Kind::Adopted, UNKNOWN_OWNER, 60);
+        for i in 0..6 {
+            std::fs::write(lane.join(format!("file-{i}")), "").unwrap();
+        }
+        // Built or installed trees are not written by hand: their times say nothing.
+        std::fs::create_dir_all(lane.join("target/debug")).unwrap();
+        std::fs::write(lane.join("target/debug/out"), "").unwrap();
+        std::fs::create_dir_all(lane.join(".venv")).unwrap();
+        std::fs::write(lane.join(".venv/bin"), "").unwrap();
+        backdate(&lane, wall_ms() - 60 * DAY);
+        let old = modified(&lane).unwrap();
+        set_modified(&lane.join("target/debug/out"), wall_ms());
+        set_modified(&lane.join(".venv/bin"), wall_ms());
+        assert_eq!(newest_change(&lane, WALK_LIMIT), Some(old));
+        // Past the limit there is no answer, and no answer is not "idle".
+        assert_eq!(newest_change(&lane, 3), None);
     }
 
     #[test]
@@ -1515,8 +1761,14 @@ this file when it is.
         std::fs::write(&file, text).unwrap();
         assert_eq!(
             f.store.load().unwrap().workspaces["demo/odd"].kind,
-            Kind::Unknown
+            Kind::Unknown("snapshot")
         );
+        // Written back, the registry still says what the newer fleetq wrote.
+        set(&f, "demo/odd", |w| w.pinned = false);
+        set(&f, "demo/odd", |w| w.last_used_ms -= 1);
+        assert!(std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("\"kind\":\"snapshot\""));
         f.free.store(0, Ordering::SeqCst);
         let run = f.gc(&policy(), &[], false);
         assert_eq!(reason(&run, "demo/odd"), "a kind this fleetq does not know");
@@ -1576,6 +1828,10 @@ this file when it is.
                 repo: "om",
                 setup: &["bun install".to_string()],
                 results: &[".eval-artifacts".to_string()],
+                roots: &BTreeMap::from([
+                    ("om".to_string(), "legacy".to_string()),
+                    ("eval".to_string(), "~/eval-lanes/".to_string()),
+                ]),
                 dry_run,
                 force,
             },
@@ -1723,6 +1979,35 @@ this file when it is.
         assert!(f.store.load().unwrap().workspaces.is_empty());
         let forced = adopt_dir(&f, ".", &[], true, true).unwrap();
         assert_eq!(forced["dry_run"], true);
+    }
+
+    #[test]
+    fn only_the_repos_own_lane_root_is_adopted_without_force() {
+        let f = Fixture::new();
+        legacy(&f);
+        for dir in ["eval-lanes", "projects"] {
+            std::fs::create_dir_all(f.top.join("home").join(dir)).unwrap();
+        }
+        let refused = |dir: &str| {
+            adopt_dir(&f, dir, &[], true, false)
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            refused("eval-lanes"),
+            "eval-lanes is the lanes.root of repo eval, not om: adopt it with --repo eval"
+        );
+        assert_eq!(
+            refused("projects"),
+            "projects is not the lanes.root of repo om (legacy); --force adopts it anyway"
+        );
+        assert!(adopt_dir(&f, "projects", &[], true, true).is_ok());
+        // The same place, however it is written.
+        let absolute = f.top.join("home/legacy");
+        for dir in ["legacy", "~/legacy/", absolute.to_str().unwrap()] {
+            let done = adopt_dir(&f, dir, &[], true, false).unwrap();
+            assert_eq!(names(&done["adopted"]), ["om/a", "om/b"], "{dir}");
+        }
     }
 
     #[test]

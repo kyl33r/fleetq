@@ -47,16 +47,57 @@ fn hold_wait() -> Duration {
         .map_or(HOLD_WAIT, Duration::from_millis)
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Lane,
     Cache,
     Job,
     Adopted,
-    /// A kind a newer fleetq wrote. This one keeps the record and never evicts it.
-    #[serde(other)]
-    Unknown,
+    /// A kind a newer fleetq wrote, by the name it wrote. This one keeps the record as
+    /// it is and never evicts it.
+    Unknown(&'static str),
+}
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Lane => "lane",
+            Self::Cache => "cache",
+            Self::Job => "job",
+            Self::Adopted => "adopted",
+            Self::Unknown(name) => name,
+        }
+    }
+}
+impl Serialize for Kind {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(self.name())
+    }
+}
+impl<'de> Deserialize<'de> for Kind {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let name = String::deserialize(d)?;
+        Ok(match name.as_str() {
+            "lane" => Self::Lane,
+            "cache" => Self::Cache,
+            "job" => Self::Job,
+            "adopted" => Self::Adopted,
+            // Kept by name, so writing the registry back does not lose it. Each distinct
+            // name is stored once for the life of the process, which keeps `Kind` `Copy`.
+            other => {
+                static NAMES: std::sync::Mutex<Vec<&'static str>> =
+                    std::sync::Mutex::new(Vec::new());
+                let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+                Self::Unknown(match names.iter().find(|n| **n == other) {
+                    Some(known) => known,
+                    None => {
+                        let kept: &'static str = Box::leak(other.to_string().into_boxed_str());
+                        names.push(kept);
+                        kept
+                    }
+                })
+            }
+        })
+    }
 }
 impl Kind {
     /// Caches and job directories can be made again, so eviction deletes them. A lane
@@ -124,6 +165,21 @@ pub struct Archive {
     /// Ref prefix in `base` that keeps the commits the bundle builds on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<String>,
+    /// What the archive holds, for deciding whether GC may ever purge it. `None` for an
+    /// archive made before this was recorded: it is then taken to hold work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<Content>,
+}
+
+/// What an archive holds that may exist nowhere else.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Content {
+    /// Bytes of `git diff --binary HEAD`: the uncommitted changes to tracked files.
+    pub diff_bytes: u64,
+    /// Untracked and result files in the archive.
+    pub files: usize,
+    /// HEAD and every ref target: the commits the lane had.
+    pub tips: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -483,37 +539,31 @@ fn claim_for_job(job_dir: &Path, spec: &RunSpec) -> Result<Option<Held>> {
         ensure!(valid_name(&w.name), "lane workspace name {:?}", w.name);
         used.push(w);
     }
-    // A job sent to an archived lane gets the lane back first: an eviction is never the
-    // reason work is missing, and no archive is left behind unreachable.
-    for w in used.iter().filter(|w| w.kind == Kind::Lane) {
-        let archived = store
-            .load()?
-            .workspaces
-            .get(&w.name)
-            .is_some_and(|known| matches!(known.state, State::Archived { .. }));
-        if archived {
-            match restore(&store, &w.name, false, &BTreeMap::new()) {
-                Ok(_) => eprintln!("fleetq: restored the archived lane {} for this job", w.name),
-                Err(e) => eprintln!(
-                    "fleetq: could not restore the archived lane {}: {e:#}; the job starts it fresh",
-                    w.name
-                ),
-            }
-        }
-    }
     let mut locks = Vec::new();
     for w in &used {
         locks.push(store.hold_shared(&w.name)?);
+    }
+    // An eviction of this workspace that was interrupted is finished before the job makes
+    // it again: the archive already has what the half-removed copy held.
+    for w in &used {
+        if store
+            .load()?
+            .workspaces
+            .get(&w.name)
+            .is_some_and(|known| known.removing)
+        {
+            remove_tree(Path::new(&w.path))?;
+        }
     }
     store.update(|r| {
         for w in used.iter().cloned() {
             match r.workspaces.get_mut(&w.name) {
                 Some(old) => {
-                    old.kind = if old.kind == Kind::Adopted {
-                        Kind::Adopted
-                    } else {
-                        w.kind
-                    };
+                    // An adopted lane stays adopted, and a kind this fleetq does not
+                    // know stays what it is.
+                    if !matches!(old.kind, Kind::Adopted | Kind::Unknown(_)) {
+                        old.kind = w.kind;
+                    }
                     old.path = w.path;
                     old.last_used_ms = now;
                     old.state = State::Live;
@@ -795,6 +845,9 @@ pub enum Op {
         setup: Vec<String>,
         #[serde(default)]
         results: Vec<String>,
+        /// Each configured repo's `lanes.root`, by repo name: the daemon fills it in.
+        #[serde(default)]
+        roots: BTreeMap<String, String>,
         #[serde(default)]
         dry_run: bool,
         /// Adopt a directory that is not a repo's lane root, or that holds the home
@@ -950,6 +1003,7 @@ pub fn run(root: &Path, call: &Call) -> Result<Value> {
             repo,
             setup,
             results,
+            roots,
             dry_run,
             force,
         } => {
@@ -963,6 +1017,7 @@ pub fn run(root: &Path, call: &Call) -> Result<Value> {
                     repo,
                     setup,
                     results,
+                    roots,
                     dry_run: *dry_run,
                     force: *force,
                 },
@@ -1164,28 +1219,43 @@ pub fn archive_lane(store: &Store, w: &Workspace, untracked_cap: u64) -> Result<
 }
 
 /// Finish the removal of every archived workspace whose eviction was interrupted.
-pub(crate) fn finish_removals(store: &Store) -> Result<()> {
-    for w in store.load()?.workspaces.values().filter(|w| w.removing) {
-        let Some(_lock) = store.take(&w.name)? else {
-            continue;
-        };
-        // Read again now it is held: a restore may have finished the job already.
-        let still = store
-            .load()?
-            .workspaces
-            .get(&w.name)
-            .is_some_and(|now| now.removing && matches!(now.state, State::Archived { .. }));
-        if still {
+pub(crate) fn finish_removals(store: &Store) -> Vec<String> {
+    let mut errors = Vec::new();
+    let Ok(registry) = store.load() else {
+        return vec!["the registry could not be read".into()];
+    };
+    for w in registry.workspaces.values().filter(|w| w.removing) {
+        // One workspace's trouble does not stop the others.
+        let finished = (|| -> Result<()> {
+            let Some(_lock) = store.take(&w.name)? else {
+                return Ok(());
+            };
+            // Read again now it is held: a restore or a job may have finished it already.
+            let fresh = store.load()?;
+            let still = fresh
+                .workspaces
+                .get(&w.name)
+                .is_some_and(|now| now.removing && matches!(now.state, State::Archived { .. }));
+            if !still {
+                return Ok(());
+            }
+            // The same checks as an eviction: a process may be working in what is left.
+            if let Some(why) = used_by(w, &fresh.archives, &process_cwds()) {
+                bail!("{why}");
+            }
             remove_tree(Path::new(&w.path))?;
             store.update(|r| {
                 if let Some(w) = r.workspaces.get_mut(&w.name) {
                     w.removing = false;
                 }
                 Ok(())
-            })?;
+            })
+        })();
+        if let Err(e) = finished {
+            errors.push(format!("finishing the eviction of {}: {e:#}", w.name));
         }
     }
-    Ok(())
+    errors
 }
 
 fn remove_tree(path: &Path) -> Result<()> {
@@ -1982,6 +2052,69 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(left, ["workspaces.json"]);
+    }
+
+    #[test]
+    fn a_job_finishes_an_interrupted_eviction_before_it_uses_the_lane() {
+        let (tmp, root, spec) = host();
+        begin(&root.join("jobs/j1"), &spec)
+            .unwrap()
+            .unwrap()
+            .end()
+            .unwrap();
+        let lane = tmp.path().join("home/lanes/l1");
+        // The lane was archived and its removal stopped part way: `data` is what is left.
+        Store::new(&root)
+            .unwrap()
+            .update(|r| {
+                let w = r.workspaces.get_mut("demo/l1").unwrap();
+                w.state = State::Archived {
+                    archive: "demo/l1-x.tar.zst".into(),
+                };
+                w.removing = true;
+                Ok(())
+            })
+            .unwrap();
+        begin(&root.join("jobs/j1"), &spec)
+            .unwrap()
+            .unwrap()
+            .end()
+            .unwrap();
+        assert!(
+            !lane.join("data").exists(),
+            "the job would start in a half-removed lane"
+        );
+        let now = Store::new(&root).unwrap().load().unwrap().workspaces["demo/l1"].clone();
+        assert!(now.state == State::Live && !now.removing);
+    }
+
+    #[test]
+    fn a_job_leaves_a_kind_it_does_not_know_as_it_is() {
+        let (_tmp, root, spec) = host();
+        begin(&root.join("jobs/j1"), &spec)
+            .unwrap()
+            .unwrap()
+            .end()
+            .unwrap();
+        // A newer fleetq recorded this lane as a kind this one has no name for.
+        let file = root.join(REGISTRY);
+        let text = std::fs::read_to_string(&file)
+            .unwrap()
+            .replace("\"kind\":\"lane\"", "\"kind\":\"snapshot\"");
+        std::fs::write(&file, text).unwrap();
+        begin(&root.join("jobs/j1"), &spec)
+            .unwrap()
+            .unwrap()
+            .end()
+            .unwrap();
+        let store = Store::new(&root).unwrap();
+        assert_eq!(
+            store.load().unwrap().workspaces["demo/l1"].kind,
+            Kind::Unknown("snapshot")
+        );
+        assert!(std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("\"kind\":\"snapshot\""));
     }
 
     #[test]

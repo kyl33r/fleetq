@@ -4,49 +4,11 @@
 use super::*;
 use crate::disk::{Call, LaneUse, Op, Usage};
 
-fn same_dir(a: &Path, b: &Path) -> bool {
+/// Whether a daemon on `state` runs GC on its own: what `disk_gc` says, and without it
+/// only on the standard state directory.
+fn gc_scheduled(disk_gc: Option<bool>, state: &Path, standard: &Path) -> bool {
     let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    real(a) == real(b)
-}
-
-/// The repo `dir` may be adopted for. Without `force` only the repo's own `lanes.root` is
-/// adopted: any other directory may hold checkouts people work in.
-fn adoptable<'a>(
-    repos: &'a [crate::checks::RepoConfig],
-    repo: &str,
-    dir: &str,
-    force: bool,
-) -> Result<&'a crate::checks::RepoConfig> {
-    let known = repos
-        .iter()
-        .find(|r| r.name == repo)
-        .with_context(|| format!("no repo named {repo} in the configuration"))?;
-    let lane_root = |r: &crate::checks::RepoConfig| {
-        r.lanes.as_ref().map(|l| {
-            l.root
-                .trim_start_matches("~/")
-                .trim_end_matches('/')
-                .to_string()
-        })
-    };
-    let asked = dir.trim_start_matches("~/").trim_end_matches('/');
-    if force || lane_root(known).as_deref() == Some(asked) {
-        return Ok(known);
-    }
-    match repos
-        .iter()
-        .find(|r| lane_root(r).as_deref() == Some(asked))
-    {
-        Some(other) => anyhow::bail!(
-            "{dir} is the lanes.root of repo {}, not {repo}: adopt it with --repo {}",
-            other.name,
-            other.name
-        ),
-        None => anyhow::bail!(
-            "{dir} is not the lanes.root of repo {repo} ({}); --force adopts it anyway",
-            lane_root(known).unwrap_or_else(|| "it has none".into())
-        ),
-    }
+    disk_gc.unwrap_or_else(|| real(state) == real(standard))
 }
 
 /// The answer to the daemon's periodic GC while `disk_gc = false`.
@@ -86,9 +48,7 @@ impl Server {
     /// Whether the daemon runs GC on its own: `disk_gc`, or by default only the daemon
     /// on the standard state directory.
     fn gc_scheduled(&self) -> bool {
-        self.cfg
-            .disk_gc
-            .unwrap_or_else(|| same_dir(&self.state, &native::state_dir()))
+        gc_scheduled(self.cfg.disk_gc, &self.state, &native::state_dir())
     }
     /// The in-loop half of a registry request: validate it and choose its hosts.
     pub(super) fn begin_disk(&self, host: Option<String>, mut op: Op) -> Result<DiskCall> {
@@ -109,22 +69,33 @@ impl Server {
             "{GC_OFF}"
         );
         if let Op::Adopt {
-            dir,
             repo,
             setup,
             results,
-            force,
+            roots,
             ..
         } = &mut op
         {
+            let known = self
+                .cfg
+                .repos
+                .iter()
+                .find(|r| r.name == *repo)
+                .with_context(|| format!("no repo named {repo} in the configuration"))?;
             // What an archive of an adopted lane keeps, and the setup a restore reruns.
-            let known = adoptable(&self.cfg.repos, repo, dir, *force)?;
             *setup = known.setup.clone();
             *results = known
                 .lanes
                 .as_ref()
                 .map(|l| l.stash.clone())
                 .unwrap_or_default();
+            // The host checks the directory against the lane roots: it knows its home.
+            *roots = self
+                .cfg
+                .repos
+                .iter()
+                .filter_map(|r| Some((r.name.clone(), r.lanes.as_ref()?.root.clone())))
+                .collect();
         }
         let targets: Vec<_> = self
             .cfg
@@ -410,50 +381,16 @@ mod tests {
     }
 
     #[test]
-    fn only_a_repos_own_lane_root_is_adopted_without_force() {
-        let repos: Vec<crate::checks::RepoConfig> = ["om", "eval"]
-            .iter()
-            .map(|name| {
-                toml::from_str(&format!(
-                    "name = \"{name}\"\nmatch = \"x/{name}\"\nlanes = {{ root = \"{name}-offload/lanes\" }}"
-                ))
-                .unwrap()
-            })
-            .collect();
-        let refused =
-            |repo: &str, dir: &str| adoptable(&repos, repo, dir, false).unwrap_err().to_string();
-        assert_eq!(
-            adoptable(&repos, "om", "~/om-offload/lanes/", false)
-                .unwrap()
-                .name,
-            "om"
-        );
-        assert_eq!(
-            refused("om", "eval-offload/lanes"),
-            "eval-offload/lanes is the lanes.root of repo eval, not om: adopt it with --repo eval"
-        );
-        assert_eq!(
-            refused("om", "projects"),
-            "projects is not the lanes.root of repo om (om-offload/lanes); --force adopts it anyway"
-        );
-        assert_eq!(
-            refused("nope", "x"),
-            "no repo named nope in the configuration"
-        );
-        assert_eq!(
-            adoptable(&repos, "om", "projects", true).unwrap().name,
-            "om"
-        );
-    }
-
-    #[test]
-    fn only_the_daemon_on_the_standard_state_directory_runs_gc_by_default() {
+    fn only_the_daemon_on_its_standard_state_directory_runs_gc_unless_told() {
         let tmp = tempfile::tempdir().unwrap();
-        let (standard, other) = (tmp.path().join("state"), tmp.path().join("dev"));
+        let (standard, dev) = (tmp.path().join("state"), tmp.path().join("dev"));
         std::fs::create_dir_all(&standard).unwrap();
-        std::fs::create_dir_all(&other).unwrap();
-        assert!(same_dir(&standard.join("../state"), &standard));
-        assert!(!same_dir(&other, &standard));
+        std::fs::create_dir_all(&dev).unwrap();
+        assert!(gc_scheduled(None, &standard.join("../state"), &standard));
+        assert!(!gc_scheduled(None, &dev, &standard));
+        // The key decides when it is set, either way.
+        assert!(gc_scheduled(Some(true), &dev, &standard));
+        assert!(!gc_scheduled(Some(false), &standard, &standard));
     }
 
     #[test]

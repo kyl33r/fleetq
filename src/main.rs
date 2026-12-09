@@ -841,6 +841,7 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
                 repo,
                 setup: Vec::new(),
                 results: Vec::new(),
+                roots: Default::default(),
                 dry_run,
                 force,
             };

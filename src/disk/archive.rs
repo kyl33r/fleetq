@@ -11,7 +11,7 @@
 //!
 //! Ignored files (`node_modules`, `dist`, build caches) are never read.
 
-use super::{Archive, Store, Workspace};
+use super::{Archive, Content, Store, Workspace};
 use crate::model::wall_ms;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -157,7 +157,7 @@ fn private_dirs(dir: &Path) -> Result<()> {
 }
 
 /// Of `ids`, the commits (or tags) the repository in `dir` has.
-fn present(dir: &Path, ids: &BTreeSet<String>) -> Result<BTreeSet<String>> {
+pub(super) fn present(dir: &Path, ids: &BTreeSet<String>) -> Result<BTreeSet<String>> {
     if ids.is_empty() {
         return Ok(BTreeSet::new());
     }
@@ -371,14 +371,19 @@ pub fn create_capped(store: &Store, w: &Workspace, cap: u64) -> Result<Created> 
         owner: w.owner.clone(),
         base: base.map(|b| b.to_string_lossy().into_owned()),
         anchor,
+        content: None,
     };
     let written = write(
         &scratch, &file, lane, w, &record, head, branch, refs, bundle, cap,
     );
     match written {
-        Ok(bytes) => Ok(Created {
+        Ok((bytes, content)) => Ok(Created {
             key,
-            record: Archive { bytes, ..record },
+            record: Archive {
+                bytes,
+                content: Some(content),
+                ..record
+            },
             cache_hold,
         }),
         Err(e) => {
@@ -420,8 +425,9 @@ fn write(
     refs: BTreeMap<String, String>,
     bundle: bool,
     cap: u64,
-) -> Result<u64> {
+) -> Result<(u64, Content)> {
     let diff = git(lane, DIFF_ARGS, None)?;
+    let tips: BTreeSet<String> = refs.values().cloned().chain([head.clone()]).collect();
     // Result paths first: they are archived whole, ignored or not.
     let mut results = BTreeSet::new();
     let mut skipped = Vec::new();
@@ -539,7 +545,12 @@ fn write(
     let out = tar.into_inner()?.finish()?;
     out.sync_all()?;
     std::fs::rename(&partial, file)?;
-    Ok(std::fs::metadata(file)?.len())
+    let content = Content {
+        diff_bytes: diff.len() as u64,
+        files: keep.len(),
+        tips: tips.into_iter().collect(),
+    };
+    Ok((std::fs::metadata(file)?.len(), content))
 }
 
 /// Drop the refs that keep an archive's base commits alive in its repo cache.
@@ -1324,22 +1335,75 @@ mod tests {
         );
     }
 
+    /// Run GC with a policy under which every archive is over the budget and past every age.
+    fn gc_at_its_most_eager(h: &Host) -> serde_json::Value {
+        let machine = super::super::gc::Host {
+            free: Box::new(|| Ok(u64::MAX)),
+            device: Box::new(|_| Some(1)),
+            notice: h.top.join("NEEDS-DISK"),
+        };
+        let call = Call {
+            op: Op::Gc {
+                dry_run: false,
+                scheduled: false,
+            },
+            held: Vec::new(),
+            env: Default::default(),
+            policy: super::super::Policy {
+                archive_budget: 1,
+                archive_max_age_ms: 0,
+                min_age_ms: 0,
+                ..Default::default()
+            },
+        };
+        super::super::gc::run(&Store::new(&h.root).unwrap(), &call, false, &machine).unwrap()
+    }
+
     #[test]
-    fn a_job_sent_to_an_archived_lane_gets_the_lane_back_first() {
+    fn a_job_sent_to_an_archived_lane_starts_fresh_and_leaves_the_archive_intact() {
         let h = host();
         dirty(&h.lane);
         let before = snapshot(&h.lane);
-        archive(&h);
-        assert!(!h.lane.exists());
+        let archived = archive(&h);
+        let file = h
+            .root
+            .join("archives")
+            .join(archived["archive"].as_str().unwrap());
         job_uses_the_lane(&h);
-        assert_eq!(
-            snapshot(&h.lane),
-            before,
-            "the job found the lane as it was"
+        clone_lane(&h.top);
+        // The lane is live again over a fresh clone. Its work is only in the archive,
+        // which GC must not take however full the budget or old the archive.
+        let run = gc_at_its_most_eager(&h);
+        assert_eq!(run["archives_purged"], serde_json::json!([]), "{run}");
+        assert!(
+            run["spared"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("it holds uncommitted work"),
+            "{run}"
         );
-        let registry = Store::new(&h.root).unwrap().load().unwrap();
-        assert_eq!(registry.workspaces["demo/l1"].state, State::Live);
-        assert!(registry.archives.is_empty(), "no archive is left behind");
+        assert!(file.exists());
+        // And an operator can still get the work back.
+        std::fs::remove_dir_all(&h.lane).unwrap();
+        call(&h.root, restore_op(true));
+        assert_eq!(snapshot(&h.lane), before);
+    }
+
+    #[test]
+    fn an_archive_with_no_work_whose_commits_are_in_the_cache_is_purged_by_gc() {
+        let h = host();
+        // Nothing uncommitted, nothing untracked, and HEAD came from the cache.
+        let archived = archive(&h);
+        let file = h
+            .root
+            .join("archives")
+            .join(archived["archive"].as_str().unwrap());
+        let run = gc_at_its_most_eager(&h);
+        assert_eq!(
+            run["archives_purged"][0]["action"], "purged",
+            "nothing is lost with this archive: {run}"
+        );
+        assert!(!file.exists());
         assert_eq!(archive_refs(&h), "");
     }
 
