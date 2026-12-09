@@ -216,6 +216,10 @@ pub fn disk(
     local_root: &Path,
     call: &crate::disk::Call,
 ) -> Result<serde_json::Value> {
+    // GC on this machine runs in the daemon, so it ends with the daemon.
+    if host.is_local() && matches!(call.op, crate::disk::Op::Gc { .. }) {
+        return crate::disk::run(local_root, call);
+    }
     let mut cmd = match host.ssh_command_with(&["-o", "ConnectTimeout=10"]) {
         Some(mut ssh) => {
             ssh.arg(format!(

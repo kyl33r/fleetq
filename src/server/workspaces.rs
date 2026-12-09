@@ -4,6 +4,9 @@
 use super::*;
 use crate::disk::{Call, LaneUse, Op, Usage};
 
+/// The answer to the daemon's periodic GC while `disk_gc = false`.
+pub const GC_OFF: &str = "disk_gc is off: GC runs only when asked (fleetq gc)";
+
 /// A registry request with the hosts it goes to, ready to run off the loop.
 pub(super) struct DiskCall {
     op: Op,
@@ -42,6 +45,17 @@ impl Server {
             !matches!(op, Op::Scan {}),
             "workspaces are scanned in the background"
         );
+        ensure!(
+            self.cfg.disk_gc
+                || !matches!(
+                    op,
+                    Op::Gc {
+                        scheduled: true,
+                        ..
+                    }
+                ),
+            "{GC_OFF}"
+        );
         let targets: Vec<_> = self
             .cfg
             .hosts
@@ -52,10 +66,11 @@ impl Server {
                     op: op.clone(),
                     held: self.held_on(h),
                     env: h.env.clone(),
+                    policy: h.disk_policy()?,
                 };
-                (h.clone(), call)
+                Ok((h.clone(), call))
             })
-            .collect();
+            .collect::<Result<_>>()?;
         ensure!(
             !targets.is_empty(),
             "no host named {}",
@@ -185,6 +200,12 @@ fn merge(op: &Op, answers: Vec<(String, Result<Value>)>) -> Result<Value> {
                 "not_found": not_found, "freed_bytes": freed, "hosts": hosts}),
             )
         }
+        Op::Gc { .. } => {
+            ensure!(!reached.is_empty(), "no host answered: {}", errors());
+            let runs: Vec<&Value> = reached.iter().map(|(_, v)| v).collect();
+            Ok(json!({"gc": runs, "hosts": hosts}))
+        }
+        Op::Archives { .. } => Ok(json!({"archives": rows("archives"), "hosts": hosts})),
         Op::Pin { name, .. } | Op::Restore { name, .. } => {
             let done: Vec<Value> = reached
                 .iter()

@@ -16,8 +16,9 @@ from checks import check, git, result_when  # noqa: E402
 BULK = 3_000_000
 
 
-def config(remote_bin):
+def config(remote_bin, far_disk="", top=""):
     return f"""disk_scan_interval = "200ms"
+{top}
 [[hosts]]
 name = "here"
 max_load = 1000
@@ -28,6 +29,7 @@ max_load = 1000
 ssh = "far-host"
 bin = "{remote_bin}"
 runners = 2
+{far_disk}
 [[rules]]
 name = "far-only"
 when = {{ labels = "far" }}
@@ -231,6 +233,60 @@ def test_clean_and_restore(f, repo, far_lane, here_lane, remote_home, local):
     print("PASS: clean --older-than spares recent work; clean --mine takes only the caller's, on every host", flush=True)
 
 
+def until(what, check, timeout=30):
+    deadline = time.monotonic() + timeout
+    while True:
+        value = check()
+        if value:
+            return value
+        assert time.monotonic() < deadline, f"never: {what}"
+        time.sleep(.1)
+
+
+def test_gc(f, repo, far_lane, remote_home):
+    finished(f, lane_job(f, repo, "echo kept > kept.txt; mkdir -p node_modules; echo x > node_modules/x",
+                         labels=["far", "pane=alpha"]))
+    lanes = {"demo/l1": far_lane}
+    # The default policy leaves fresh work alone; a dry run says so.
+    dry = json.loads(cli(f, "gc", "--dry-run", "--host", "far").stdout)["gc"][0]
+    assert dry["dry_run"] is True and dry["host"] == "far" and dry["evicted"] == [], dry
+    assert all(path.exists() for path in lanes.values())
+
+    # Free disk can never reach this high-water mark, so GC evicts everything idle for a second.
+    def far_policy(extra="", top=""):
+        f.configure(extra=config(BIN, 'disk_high_water = "900000000GiB"\nmin_age = "1s"\n' + extra, top),
+                    queues='["10s", "30s"]', cap="1GiB", runners=3)
+        f.rpc("reload")
+    # With the daemon's own GC off, a dry run shows the plan and nothing moves.
+    far_policy(top="disk_gc = false")
+    time.sleep(1.5)
+    plan = json.loads(cli(f, "gc", "--dry-run", "--host", "far").stdout)["gc"][0]
+    assert set(lanes) <= {e["name"] for e in plan["evicted"]} and plan["notice"] == "none", plan
+    assert {e["action"] for e in plan["evicted"]} <= {"would archive", "would purge"}, plan
+    time.sleep(1)
+    assert all(path.exists() for path in lanes.values()), "disk_gc = false, yet GC ran"
+    far_policy()
+    until("GC archives the idle lanes on its own",
+          lambda: all(one(workspaces(f), "far", n)["state"] == "archived" for n in lanes))
+    assert not any(path.exists() for path in lanes.values())
+    listed = json.loads(cli(f, "archives", "--host", "far").stdout)["archives"]
+    assert {a["workspace"] for a in listed} == set(lanes) and all(a["bytes"] > 0 for a in listed), listed
+    assert [a["workspace"] for a in json.loads(cli(f, "archives", "--mine", "--pane", "alpha").stdout)["archives"]] == ["demo/l1"]
+    table = cli(f, "archives", json_out=False).stdout
+    assert table.startswith("HOST") and "demo/l1@" in table, table
+    print("PASS: below the high-water mark GC archives idle lanes and archives lists them", flush=True)
+
+    notice = remote_home / "fleetq/NEEDS-DISK"
+    assert not notice.exists(), "no floor, no notice"
+    far_policy('min_free_disk = "800000000GiB"\n')
+    text = until("the notice below the floor", lambda: notice.exists() and notice.read_text())
+    assert text.startswith("fleetq: far needs disk: "), text
+    assert "## Top users" in text and "- host: far\n" in text and "floor (min_free_disk): 800000000.0 GiB" in text, text
+    far_policy('min_free_disk = "1MiB"\n')
+    until("the notice removed above the floor", lambda: not notice.exists())
+    print("PASS: the NEEDS-DISK notice appears while free disk is below the floor and goes when it is back", flush=True)
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="jq-disk-", dir="/tmp")).resolve()
     (tmp / "bin").mkdir()
@@ -253,6 +309,7 @@ if __name__ == "__main__":
         local = test_registry(fixture, repo, far_lane, here_lane)
         test_held_lane_requeues(fixture, repo)
         test_clean_and_restore(fixture, repo, far_lane, here_lane, tmp / "remote/far-host", local)
+        test_gc(fixture, repo, far_lane, tmp / "remote/far-host")
     except BaseException:
         print((fixture.root / "server.log").read_text(), file=sys.stderr)
         raise

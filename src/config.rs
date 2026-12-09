@@ -69,8 +69,11 @@ pub struct FileConfig {
     pub stall_requires_pressure: bool,
     /// Attempts per job by default; a watchdog kill with attempts left is retried at low priority.
     pub max_attempts: u32,
-    /// How often each host's workspaces are found and measured, in the background.
+    /// How often each host's workspaces are found and measured, in the background, and
+    /// its GC runs.
     pub disk_scan_interval: String,
+    /// Run GC on every host each `disk_scan_interval`. False: only `fleetq gc` runs it.
+    pub disk_gc: bool,
     /// Execution hosts. Empty: the local machine only, with `runners`.
     pub hosts: Vec<HostConfig>,
     /// Placement rules, evaluated as pipeline stages.
@@ -104,6 +107,7 @@ impl Default for FileConfig {
             stall_requires_pressure: true,
             max_attempts: 2,
             disk_scan_interval: "5m".into(),
+            disk_gc: true,
             hosts: Vec::new(),
             rules: Vec::new(),
             repos: Vec::new(),
@@ -135,6 +139,7 @@ pub struct Config {
     pub stall_requires_pressure: bool,
     pub max_attempts: u32,
     pub disk_scan_ms: u64,
+    pub disk_gc: bool,
     pub hosts: Vec<HostConfig>,
     /// Hosts were configured explicitly, so their live room is probed and enforced.
     pub probe_hosts: bool,
@@ -224,6 +229,7 @@ impl Config {
                 raw.max_attempts
             },
             disk_scan_ms: duration(&raw.disk_scan_interval).context("disk_scan_interval")?,
+            disk_gc: raw.disk_gc,
             hosts: {
                 let hosts = if raw.hosts.is_empty() {
                     vec![HostConfig::local("local", runners)]

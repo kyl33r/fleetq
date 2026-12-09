@@ -10,6 +10,7 @@
 //! workspace, or a process has its working directory inside it.
 
 pub mod archive;
+pub mod gc;
 
 use crate::model::{wall_ms, RunSpec};
 use anyhow::{bail, ensure, Context, Result};
@@ -712,6 +713,21 @@ pub enum Op {
         #[serde(default)]
         no_setup: bool,
     },
+    /// Free disk by policy: below the high-water mark evict idle workspaces, oldest use
+    /// first; keep the archives within their budget and age; write or clear the host's
+    /// NEEDS-DISK notice. `dry_run` only reports what would happen.
+    Gc {
+        #[serde(default)]
+        dry_run: bool,
+        /// The daemon's own periodic run, which `disk_gc = false` turns off.
+        #[serde(default)]
+        scheduled: bool,
+    },
+    /// Every archive on the host. `owners` narrows the listing.
+    Archives {
+        #[serde(default)]
+        owners: Vec<String>,
+    },
 }
 impl Op {
     pub fn validate(&self) -> Result<()> {
@@ -746,7 +762,7 @@ impl Op {
                     "clean takes workspace names or --mine/--older-than, not both"
                 );
             }
-            Op::List { .. } | Op::Scan {} => {}
+            Op::List { .. } | Op::Scan {} | Op::Gc { .. } | Op::Archives { .. } => {}
         }
         Ok(())
     }
@@ -764,6 +780,58 @@ pub struct Call {
     /// The host's configured job environment (its PATH, say), for a restore's setup steps.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// The host's disk policy, from its configuration.
+    #[serde(default)]
+    pub policy: Policy,
+}
+
+/// A host's disk policy: when GC evicts, how much archives may take, and what an archive
+/// keeps. Sizes in bytes, ages in milliseconds.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Policy {
+    /// The host's name in the daemon's configuration, for the NEEDS-DISK notice.
+    pub host: String,
+    /// GC evicts while free disk is below this (`disk_high_water`).
+    pub high_water: u64,
+    /// Placement holds jobs below this (`min_free_disk`); GC writes the notice below it.
+    pub floor: Option<u64>,
+    /// GC leaves a workspace alone until it has been unused this long (`min_age`).
+    pub min_age_ms: u64,
+    /// The archives may take this much in total (`archive_budget`); the oldest go first.
+    pub archive_budget: u64,
+    /// An archive older than this is purged (`archive_max_age`).
+    pub archive_max_age_ms: u64,
+    /// Untracked files are archived up to this many bytes in total
+    /// (`archive_untracked_cap`).
+    pub untracked_cap: u64,
+}
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            host: String::new(),
+            high_water: 50 << 30,
+            floor: None,
+            min_age_ms: 3 * 24 * 3_600_000,
+            archive_budget: 20 << 30,
+            archive_max_age_ms: 30 * 24 * 3_600_000,
+            untracked_cap: archive::UNTRACKED_CAP,
+        }
+    }
+}
+
+/// Free bytes on the file system that holds `path`.
+pub fn free_disk(path: &Path) -> Result<u64> {
+    let c_path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()))?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: statvfs fills the struct for a NUL-terminated path.
+    ensure!(
+        unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } == 0,
+        "statvfs {}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+    Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
 }
 
 /// Run one request against the registry under `root`. Only this host's fleetq calls it.
@@ -789,8 +857,10 @@ pub fn run(root: &Path, call: &Call) -> Result<Value> {
             owners,
             older_than_ms,
             purge,
-        } => clean(&store, &call.held, names, owners, *older_than_ms, *purge),
+        } => clean(&store, call, names, owners, *older_than_ms, *purge),
         Op::Restore { name, no_setup } => restore(&store, name, !*no_setup, &call.env),
+        Op::Gc { dry_run, .. } => gc::run(&store, call, *dry_run, &gc::Host::real(&store)?),
+        Op::Archives { owners } => gc::archives(&store, owners),
     }
 }
 
@@ -945,10 +1015,10 @@ fn scan(store: &Store) -> Result<Value> {
 
 /// Archive the lane `w`, then remove its working copy. The caller holds the workspace.
 /// The archive is on disk and in the registry before the working copy goes.
-pub fn archive_lane(store: &Store, w: &Workspace) -> Result<Value> {
+pub fn archive_lane(store: &Store, w: &Workspace, untracked_cap: u64) -> Result<Value> {
     let path = Path::new(&w.path);
     let size = disk_usage(path);
-    let made = archive::create(store, w)?;
+    let made = archive::create_capped(store, w, untracked_cap)?;
     let (key, record) = (made.key, made.record);
     let recorded = store.update(|r| {
         r.archives.insert(key.clone(), record.clone());
@@ -993,7 +1063,7 @@ fn remove_tree(path: &Path) -> Result<()> {
 
 fn clean(
     store: &Store,
-    held: &[String],
+    call: &Call,
     names: &[String],
     owners: &[String],
     older_than_ms: Option<u64>,
@@ -1032,7 +1102,14 @@ fn clean(
     for name in targets {
         let evicted = match name.contains('@') {
             true => purge_archive(store, &name, purge),
-            false => evict(store, held, &name, purge),
+            false => evict(
+                store,
+                &call.held,
+                &name,
+                purge,
+                call.policy.untracked_cap,
+                true,
+            ),
         };
         match evicted {
             Ok(Ok(done)) => {
@@ -1050,12 +1127,15 @@ fn clean(
 
 /// Evict the workspace `name`, or say why not. Everything that decides is read after the
 /// workspace is held: its record (a pin may have landed since the sweep began), the
-/// host's archives and the processes' working directories.
+/// host's archives and the processes' working directories. With `act` false nothing is
+/// removed: the answer is what would happen, with the last measured size as the gain.
 fn evict(
     store: &Store,
     held: &[String],
     name: &str,
     purge: bool,
+    untracked_cap: u64,
+    act: bool,
 ) -> Result<std::result::Result<Value, String>> {
     if held.iter().any(|h| h == name) {
         return Ok(Err(InUse::Daemon.to_string()));
@@ -1095,6 +1175,14 @@ fn evict(
             if let Some(why) = used_by(w, &registry.archives, &process_cwds()) {
                 return Ok(Err(why.to_string()));
             }
+            if !act {
+                let action = match purge || w.kind.reproducible() {
+                    true => "would purge",
+                    false => "would archive",
+                };
+                return Ok(Ok(json!({"name": name, "action": action,
+                    "freed_bytes": w.size_bytes.unwrap_or(0)})));
+            }
             if w.kind.reproducible() {
                 let size = disk_usage(path);
                 remove_tree(path)?;
@@ -1112,7 +1200,7 @@ fn evict(
                 mark_purged()?;
                 return Ok(Ok(purged(size + archives)));
             }
-            Ok(Ok(archive_lane(store, w)?))
+            Ok(Ok(archive_lane(store, w, untracked_cap)?))
         }
     }
 }
@@ -1282,6 +1370,7 @@ mod tests {
                 op,
                 held: Vec::new(),
                 env: Default::default(),
+                policy: Default::default(),
             },
         )
         .unwrap()
@@ -1406,6 +1495,7 @@ mod tests {
                     op: Op::List { owners: vec![] },
                     held: held.iter().map(|h| h.to_string()).collect(),
                     env: Default::default(),
+                    policy: Default::default(),
                 },
             )
             .unwrap();
@@ -1567,6 +1657,7 @@ mod tests {
                 op: by_owner("pane=build", None),
                 held: vec!["job/j1".into()],
                 env: Default::default(),
+                policy: Default::default(),
             },
         )
         .unwrap();
@@ -1661,6 +1752,7 @@ mod tests {
                 },
                 held: vec![],
                 env: Default::default(),
+                policy: Default::default(),
             },
         );
         assert!(format!("{:#}", late.unwrap_err()).contains("being cleaned"));

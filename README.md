@@ -387,6 +387,46 @@ workspace named on the command line that stays makes the command exit 1.
   `FLEETQ_HOLD_WAIT` on the host), then goes back to the queue without using up an
   attempt.
 
+### GC
+
+The daemon runs GC on every host each `disk_scan_interval`, starting one interval after
+it starts. `fleetq gc [--host h]` runs it now, and `fleetq gc --dry-run` changes nothing
+and reports what it would evict and what it would spare, with the reason for each.
+
+```toml
+[[hosts]]
+name = "mini"
+min_free_disk = "15GiB"         # the floor: placement holds jobs below it
+disk_high_water = "50GiB"       # GC evicts while free disk is below this
+min_age = "3d"                  # GC leaves anything used more recently alone
+archive_budget = "20GiB"        # the most the archives may take
+archive_max_age = "30d"         # an older archive is purged
+archive_untracked_cap = "64MiB" # untracked files an archive keeps, in total
+```
+
+- **Below the high-water mark** GC evicts workspaces until free disk is back above it:
+  repo caches first, then job directories, then adopted lanes and lanes with no owner,
+  then owned lanes, and within each the one unused longest first. Caches and job
+  directories are deleted. A lane is archived, never deleted.
+- **GC goes through `clean`**, so it never takes a workspace that is pinned, in use, or
+  that an archive builds on. It also leaves a workspace used within `min_age`, and a
+  repo cache a live lane on the host was cloned from (purged first, that lane's archive
+  would have to carry the whole history).
+- **Archives** past `archive_max_age` are purged, then the oldest until the total is
+  within `archive_budget`. An archive of a pinned workspace stays.
+- **`disk_gc = false`** (top level) turns the daemon's own runs off. `fleetq gc` still
+  works.
+
+When GC cannot bring free disk back above the floor (`min_free_disk`), the host has
+`~/fleetq/NEEDS-DISK`: a Markdown file whose first line is a one-line summary, followed by
+the free space, the floor and the high water, the largest workspaces with owner and idle
+time, what GC did and what it could not evict. fleetq removes the file once free disk is
+back above the floor. A notice written for another fleetq root on the same machine is
+never overwritten or removed.
+
+`fleetq archives [--host h] [--mine]` lists the archives, oldest first, with owner, size
+and age.
+
 ## Safety
 
 - **Environment allowlist.** A job inherits only `PATH, HOME, USER, LOGNAME, SHELL,
@@ -425,13 +465,15 @@ Top level:
 | `priority_aging` | `20m` | A waiting job rises one priority level per interval. |
 | `stall_after`, `stall_min_cpu`, `stall_requires_pressure` | `5m`, `1s`, `true` | Stall detection; `stall_after = "off"` disables it. |
 | `env_allow`, `allow_secret_env`, `[env]` | | Environment policy. |
-| `disk_scan_interval` | `5m` | How often each host's workspaces are found and measured (see Disk). |
+| `disk_scan_interval` | `5m` | How often each host's workspaces are found and measured, and its GC runs (see Disk). |
+| `disk_gc` | `true` | Whether the daemon runs GC on its own. |
 
 The tables:
 
 - `[[hosts]]`: `name`, `ssh`, `ssh_options`, `bin`, `root`, `tags`, `runners`,
   `heavy_runners`, `memory_cap`, `max_load`, `max_load_high`, `min_free_disk`,
-  `[hosts.env]`, and `[[hosts.hooks]]` with `name`, `when`, `at`, `on_start`, `on_end`.
+  `disk_high_water`, `min_age`, `archive_budget`, `archive_max_age`,
+  `archive_untracked_cap` (see GC), `[hosts.env]`, and `[[hosts.hooks]]` with `name`, `when`, `at`, `on_start`, `on_end`.
   `setup_env_from` (ssh hosts) maps a variable name to a command run on that host just
   before a repo's setup; its output is the variable's value for the setup steps of repos
   that list it in `setup_env`, never logged, and unset before the check.

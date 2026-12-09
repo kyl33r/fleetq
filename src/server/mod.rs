@@ -36,6 +36,7 @@ mod placement;
 mod recovery;
 mod workspaces;
 use recovery::*;
+pub use workspaces::GC_OFF;
 
 const REQUEST_LIMIT: usize = 4 * 1024 * 1024;
 struct Runner {
@@ -406,8 +407,11 @@ pub fn run(
         s.facts
             .spawn_prober(s.state.join("jobs"), Duration::from_secs(5));
     }
-    s.facts
-        .spawn_scanner(s.state.clone(), Duration::from_millis(s.cfg.disk_scan_ms));
+    s.facts.spawn_scanner(
+        s.state.clone(),
+        Duration::from_millis(s.cfg.disk_scan_ms),
+        socket.clone(),
+    );
     let stop = Arc::new(AtomicBool::new(false));
     for sig in [libc::SIGINT, libc::SIGTERM] {
         signal_hook::flag::register(sig, stop.clone())?;

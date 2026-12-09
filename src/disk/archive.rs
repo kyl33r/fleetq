@@ -174,7 +174,7 @@ fn present(dir: &Path, ids: &BTreeSet<String>) -> Result<BTreeSet<String>> {
 }
 
 /// The host repo cache `lane` was cloned from, when it is one of this root's caches.
-fn cache_of(store: &Store, lane: &Path) -> Option<PathBuf> {
+pub(super) fn cache_of(store: &Store, lane: &Path) -> Option<PathBuf> {
     let url = text(git(lane, &["config", "--get", "remote.origin.url"], None).ok()?);
     let cache = std::fs::canonicalize(url).ok()?;
     (cache.parent()? == store.root().join("repos")).then_some(cache)
@@ -216,7 +216,7 @@ pub struct Created {
     pub cache_hold: Option<File>,
 }
 
-pub(super) fn create_capped(store: &Store, w: &Workspace, cap: u64) -> Result<Created> {
+pub fn create_capped(store: &Store, w: &Workspace, cap: u64) -> Result<Created> {
     let lane = Path::new(&w.path);
     ensure!(
         lane.join(".git").exists(),
@@ -787,6 +787,7 @@ mod tests {
                 op,
                 held: Vec::new(),
                 env: Default::default(),
+                policy: Default::default(),
             },
         )
         .unwrap()
@@ -795,7 +796,7 @@ mod tests {
     fn archive(h: &Host) -> serde_json::Value {
         let store = Store::new(&h.root).unwrap();
         let lane = store.load().unwrap().workspaces["demo/l1"].clone();
-        super::super::archive_lane(&store, &lane).unwrap()
+        super::super::archive_lane(&store, &lane, UNTRACKED_CAP).unwrap()
     }
     fn restore_op(no_setup: bool) -> Op {
         Op::Restore {
@@ -1165,6 +1166,7 @@ mod tests {
                     op: restore_op(true),
                     held: vec![],
                     env: Default::default(),
+                    policy: Default::default(),
                 },
             )
         };
@@ -1420,7 +1422,7 @@ mod tests {
         let lane = store.load().unwrap().workspaces["demo/l1"].clone();
         // The registry cannot be read or written: what a full disk does to the update.
         std::fs::write(h.root.join(super::super::REGISTRY), "{").unwrap();
-        assert!(super::super::archive_lane(&store, &lane).is_err());
+        assert!(super::super::archive_lane(&store, &lane, UNTRACKED_CAP).is_err());
         assert!(h.lane.join("notes dir/deep/plain text.txt").exists());
         let mut left = BTreeSet::new();
         files_under(&h.root, &h.root.join("archives"), &mut left);

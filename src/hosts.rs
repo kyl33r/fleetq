@@ -51,6 +51,21 @@ pub struct HostConfig {
     /// Start no job while free disk under `root` is below this (`15GiB`).
     #[serde(default)]
     pub min_free_disk: Option<String>,
+    /// GC evicts idle workspaces while free disk is below this. Default `50GiB`.
+    #[serde(default)]
+    pub disk_high_water: Option<String>,
+    /// GC leaves a workspace alone until it has been unused this long. Default `3d`.
+    #[serde(default)]
+    pub min_age: Option<String>,
+    /// The most this host's archives may take; the oldest are purged first. Default `20GiB`.
+    #[serde(default)]
+    pub archive_budget: Option<String>,
+    /// An archive older than this is purged. Default `30d`.
+    #[serde(default)]
+    pub archive_max_age: Option<String>,
+    /// An archive keeps untracked files up to this much in total. Default `64MiB`.
+    #[serde(default)]
+    pub archive_untracked_cap: Option<String>,
     /// Environment set for every job on this host, after the remote login's PATH/HOME
     /// (for example a PATH that includes ~/.cargo/bin).
     #[serde(default)]
@@ -90,6 +105,11 @@ impl HostConfig {
             max_load_high: None,
             setup_env_from: Default::default(),
             min_free_disk: None,
+            disk_high_water: None,
+            min_age: None,
+            archive_budget: None,
+            archive_max_age: None,
+            archive_untracked_cap: None,
             env: Default::default(),
             hooks: Vec::new(),
         }
@@ -131,13 +151,9 @@ impl HostConfig {
             "host {}: setup_env_from applies to ssh hosts only",
             self.name
         );
-        for (field, value) in [
-            ("memory_cap", &self.memory_cap),
-            ("min_free_disk", &self.min_free_disk),
-        ] {
-            if let Some(v) = value {
-                crate::config::bytes(v).with_context(|| format!("host {}: {field}", self.name))?;
-            }
+        self.disk_policy()?;
+        if let Some(v) = &self.memory_cap {
+            crate::config::bytes(v).with_context(|| format!("host {}: memory_cap", self.name))?;
         }
         for h in &self.hooks {
             ensure!(
@@ -150,6 +166,44 @@ impl HostConfig {
                 .with_context(|| format!("host {}: hook {}", self.name, h.name))?;
         }
         Ok(())
+    }
+    /// The host's disk policy: its configured keys over the defaults.
+    pub fn disk_policy(&self) -> Result<crate::disk::Policy> {
+        let mut policy = crate::disk::Policy {
+            host: self.name.clone(),
+            ..Default::default()
+        };
+        let size = |field: &str, value: &Option<String>| -> Result<Option<u64>> {
+            value
+                .as_deref()
+                .map(crate::config::bytes)
+                .transpose()
+                .with_context(|| format!("host {}: {field}", self.name))
+        };
+        let span = |field: &str, value: &Option<String>| -> Result<Option<u64>> {
+            value
+                .as_deref()
+                .map(crate::config::duration)
+                .transpose()
+                .with_context(|| format!("host {}: {field}", self.name))
+        };
+        policy.floor = size("min_free_disk", &self.min_free_disk)?;
+        if let Some(v) = size("disk_high_water", &self.disk_high_water)? {
+            policy.high_water = v;
+        }
+        if let Some(v) = size("archive_budget", &self.archive_budget)? {
+            policy.archive_budget = v;
+        }
+        if let Some(v) = size("archive_untracked_cap", &self.archive_untracked_cap)? {
+            policy.untracked_cap = v;
+        }
+        if let Some(v) = span("min_age", &self.min_age)? {
+            policy.min_age_ms = v;
+        }
+        if let Some(v) = span("archive_max_age", &self.archive_max_age)? {
+            policy.archive_max_age_ms = v;
+        }
+        Ok(policy)
     }
     /// `ssh [options] destination`, ready for the remote command.
     pub fn ssh_command(&self) -> Option<Command> {
@@ -314,13 +368,23 @@ impl FactCache {
 impl FactCache {
     /// Every `every`, have each host's own fleetq find and measure its workspaces
     /// (`<root>/workspaces.json`), so a listing never waits for a `du`.
-    pub fn spawn_scanner(&self, local_root: std::path::PathBuf, every: Duration) {
+    ///
+    /// After each wait it asks the daemon (over its own socket, like any client) to run
+    /// GC on each host, so GC sees the jobs the daemon has placed. The first GC is one
+    /// interval after the daemon starts.
+    pub fn spawn_scanner(
+        &self,
+        local_root: std::path::PathBuf,
+        every: Duration,
+        socket: std::path::PathBuf,
+    ) {
         let hosts = self.hosts.clone();
         std::thread::spawn(move || {
             let scan = crate::disk::Call {
                 op: crate::disk::Op::Scan {},
                 held: Vec::new(),
                 env: Default::default(),
+                policy: Default::default(),
             };
             let mut failing: HashMap<String, String> = HashMap::new();
             loop {
@@ -347,6 +411,40 @@ impl FactCache {
                     }
                 }
                 std::thread::sleep(every);
+                for h in &visit {
+                    let gc = crate::model::Request::Disk {
+                        host: Some(h.name.clone()),
+                        action: crate::disk::Op::Gc {
+                            dry_run: false,
+                            scheduled: true,
+                        },
+                    };
+                    // A large lane takes minutes to archive.
+                    let patience = Duration::from_secs(3600);
+                    match crate::client::rpc_within(&socket, gc, patience) {
+                        Ok(v) => {
+                            for run in v["gc"].as_array().into_iter().flatten() {
+                                let did = |k: &str| run[k].as_array().map_or(0, Vec::len);
+                                if did("evicted") + did("archives_purged") > 0
+                                    || run["notice"] == "written"
+                                {
+                                    eprintln!("fleetq: gc on {}: {run}", h.name);
+                                }
+                            }
+                            failing.remove(&format!("gc {}", h.name));
+                        }
+                        Err(e) => {
+                            let error = format!("{e:#}");
+                            let key = format!("gc {}", h.name);
+                            if !error.contains(crate::server::GC_OFF)
+                                && failing.get(&key) != Some(&error)
+                            {
+                                eprintln!("fleetq: gc on {}: {error}", h.name);
+                                failing.insert(key, error);
+                            }
+                        }
+                    }
+                }
             }
         });
     }

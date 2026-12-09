@@ -273,6 +273,30 @@ enum Commands {
         #[arg(long)]
         no_setup: bool,
     },
+    /// The archives on the hosts: name, owner, size and age. Restore one with
+    /// `fleetq restore <name>`; delete one with `fleetq clean <name> --purge`.
+    Archives {
+        #[arg(long)]
+        host: Option<String>,
+        /// Only archives of this pane's or session's workspaces.
+        #[arg(long)]
+        mine: bool,
+        #[arg(long, env = "FLEETQ_SESSION")]
+        session: Option<String>,
+        #[arg(long, env = "FLEETQ_PANE")]
+        pane: Option<String>,
+    },
+    /// Run GC now: below a host's `disk_high_water`, evict idle workspaces (caches and
+    /// job directories are deleted, lanes archived), keep the archives within their
+    /// budget, and write or clear the host's NEEDS-DISK notice. The daemon does this on
+    /// its own every `disk_scan_interval`.
+    Gc {
+        /// Change nothing: report what GC would evict and what it would spare.
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        host: Option<String>,
+    },
     #[command(name = "__remote", hide = true)]
     Remote {
         host: String,
@@ -412,6 +436,71 @@ fn workspaces_text(v: &serde_json::Value) -> String {
             size,
             age_text(now.saturating_sub(w["last_used_ms"].as_u64().unwrap_or(now))),
             state
+        ));
+    }
+    out
+}
+
+/// `gc` for people, per host: the free space, what went (or would), what was spared.
+fn gc_text(v: &serde_json::Value) -> String {
+    let mut out = String::new();
+    let text = |row: &serde_json::Value, k: &str| row[k].as_str().unwrap_or("?").to_string();
+    for run in v["gc"].as_array().into_iter().flatten() {
+        let bytes = |k: &str| run[k].as_u64().unwrap_or(0);
+        out.push_str(&format!(
+            "{}: {} free{}, high water {}, floor {}{}\n",
+            text(run, "host"),
+            size_text(bytes("free_bytes_before")),
+            if run["dry_run"] == true {
+                " (dry run)"
+            } else {
+                ""
+            },
+            size_text(bytes("high_water_bytes")),
+            run["floor_bytes"].as_u64().map_or("none".into(), size_text),
+            match run["notice"].as_str() {
+                Some("none") | None => String::new(),
+                Some(n) => format!("; NEEDS-DISK notice: {n}"),
+            }
+        ));
+        for key in ["evicted", "archives_purged"] {
+            for r in run[key].as_array().into_iter().flatten() {
+                out.push_str(&format!(
+                    "  {:<14} {:<40} {}\n",
+                    text(r, "action"),
+                    text(r, "name"),
+                    size_text(r["freed_bytes"].as_u64().unwrap_or(0))
+                ));
+            }
+        }
+        for r in run["spared"].as_array().into_iter().flatten() {
+            out.push_str(&format!(
+                "  {:<14} {:<40} {}\n",
+                "spared",
+                text(r, "name"),
+                text(r, "reason")
+            ));
+        }
+    }
+    out
+}
+
+/// `archives` for people: one row per archive, oldest first.
+fn archives_text(v: &serde_json::Value) -> String {
+    let now = wall_ms();
+    let mut out = format!(
+        "{:<8} {:<48} {:<18} {:>10} {:>5}\n",
+        "HOST", "NAME", "OWNER", "SIZE", "AGE"
+    );
+    for a in v["archives"].as_array().into_iter().flatten() {
+        let text = |k: &str| a[k].as_str().unwrap_or("?");
+        out.push_str(&format!(
+            "{:<8} {:<48} {:<18} {:>10} {:>5}\n",
+            text("host"),
+            text("name"),
+            text("owner"),
+            size_text(a["bytes"].as_u64().unwrap_or(0)),
+            age_text(now.saturating_sub(a["created_ms"].as_u64().unwrap_or(now)))
         ));
     }
     out
@@ -651,6 +740,41 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
             // what is in use is not.
             let any = |k: &str| v[k].as_array().is_some_and(|a| !a.is_empty());
             return Ok(i32::from(named && (any("refused") || any("not_found"))));
+        }
+        Commands::Archives {
+            host,
+            mine: only_mine,
+            session,
+            pane,
+        } => {
+            let v = client::rpc(
+                &socket,
+                Request::Disk {
+                    host,
+                    action: fleetq::disk::Op::Archives {
+                        owners: mine(only_mine, session, pane)?,
+                    },
+                },
+            )?;
+            warn_unreached(&v);
+            if !cli.json {
+                print!("{}", archives_text(&v));
+                return Ok(0);
+            }
+            v
+        }
+        Commands::Gc { dry_run, host } => {
+            let action = fleetq::disk::Op::Gc {
+                dry_run,
+                scheduled: false,
+            };
+            let v = client::rpc_within(&socket, Request::Disk { host, action }, SLOW_DISK)?;
+            warn_unreached(&v);
+            if !cli.json {
+                print!("{}", gc_text(&v));
+                return Ok(0);
+            }
+            v
         }
         Commands::Restore {
             name,
