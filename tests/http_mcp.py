@@ -95,7 +95,7 @@ def test(f, h):
     assert h.request(key=h.key, headers={'Host':'evil.example'})[0] == 403
     assert not f.rpc('jobs')['jobs']
     initialize(h)
-    assert len(h.rpc('tools/list')['tools']) == 11
+    assert len(h.rpc('tools/list')['tools']) == 12
     assert h.request(key=h.key, headers={'Origin':'https://trusted.example'}, message=dict(jsonrpc='2.0',id=1,method='tools/list'))[0] == 200
     assert h.request('GET',key=h.key)[0] == 405
     assert h.request(key=h.key, raw=b'x'*(1024*1024+1))[0] == 413
@@ -140,7 +140,7 @@ def test(f, h):
     print('PASS: live token rotation/revocation and fail-closed reload', flush=True)
 
     f.stop()
-    assert len(h.rpc('tools/list')['tools']) == 11
+    assert len(h.rpc('tools/list')['tools']) == 12
     assert h.call('fleetq_queues', error=True)['error']['code'] == 'daemon_unavailable'
     f.start()
     args.update(submission_token=secrets.token_hex(16), argv=['/bin/sleep','1'])

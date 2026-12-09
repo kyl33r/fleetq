@@ -209,6 +209,54 @@ fn run_job(host: &HostConfig, mut spec: RunSpec, local_dir: &Path) -> Result<i32
     fetched
 }
 
+/// One request to a host's workspace registry, answered by the host's own fleetq: over ssh,
+/// or as a child process on this machine (`local_root` is this daemon's state directory).
+pub fn disk(
+    host: &HostConfig,
+    local_root: &Path,
+    call: &crate::disk::Call,
+) -> Result<serde_json::Value> {
+    let mut cmd = match host.ssh_command_with(&["-o", "ConnectTimeout=10"]) {
+        Some(mut ssh) => {
+            ssh.arg(format!(
+                "{} __disk {}",
+                shell_word(&host.bin),
+                shell_word(&host.root)
+            ));
+            ssh
+        }
+        None => {
+            let mut own = Command::new(std::env::current_exe()?);
+            own.arg("__disk").arg(local_root);
+            own
+        }
+    };
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("start the host's fleetq")?;
+    child
+        .stdin
+        .take()
+        .context("registry request pipe")?
+        .write_all(&serde_json::to_vec(call)?)?;
+    let out = child.wait_with_output()?;
+    let err = String::from_utf8_lossy(&out.stderr);
+    ensure!(
+        !err.contains("unrecognized subcommand"),
+        "fleetq on {} is older than v0.1.6 and keeps no workspace registry",
+        host.name
+    );
+    ensure!(
+        out.status.success(),
+        "{}",
+        err.trim().trim_start_matches("fleetq: ")
+    );
+    serde_json::from_slice(&out.stdout).context("registry reply")
+}
+
 /// Make `commit` available as `reference` in a bare cache on the host, sending only what
 /// the cache lacks: a git bundle against the cache's existing refs. Returns the cache's
 /// absolute path on the host.

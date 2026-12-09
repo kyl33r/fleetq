@@ -64,7 +64,14 @@ pub fn run(dir: &Path) -> Result<()> {
         )?;
         return Ok(());
     }
-    let result = execute(dir, &spec);
+    // The job holds its workspaces (lane, cache, job directory) against clean while it runs.
+    let result = crate::disk::begin(dir, &spec).and_then(|held| {
+        let outcome = execute(dir, &spec);
+        if let Some(Err(e)) = held.map(crate::disk::Held::end) {
+            eprintln!("fleetq: workspace registry: {e:#}");
+        }
+        outcome
+    });
     let outcome = match result {
         Ok(o) => o,
         Err(e) => {

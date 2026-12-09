@@ -214,6 +214,32 @@ enum Commands {
         #[arg(long, requires = "http")]
         allow_remote_http: bool,
     },
+    /// What takes disk on the hosts: lanes, repo caches and job directories, each with
+    /// its owner, size, age and whether it is pinned or archived.
+    Workspaces {
+        /// Only this host.
+        #[arg(long)]
+        host: Option<String>,
+        /// Only workspaces owned by this pane or session.
+        #[arg(long)]
+        mine: bool,
+        #[arg(long, env = "FLEETQ_SESSION")]
+        session: Option<String>,
+        /// The `pane=` label this caller's jobs carry. Default $FLEETQ_PANE.
+        #[arg(long, env = "FLEETQ_PANE")]
+        pane: Option<String>,
+    },
+    /// Keep a workspace: clean refuses it until `unpin`.
+    Pin {
+        name: String,
+        #[arg(long)]
+        host: Option<String>,
+    },
+    Unpin {
+        name: String,
+        #[arg(long)]
+        host: Option<String>,
+    },
     #[command(name = "__remote", hide = true)]
     Remote {
         host: String,
@@ -225,6 +251,10 @@ enum Commands {
     },
     #[command(name = "__hold", hide = true)]
     Hold,
+    #[command(name = "__disk", hide = true)]
+    Disk {
+        root: PathBuf,
+    },
     #[command(name = "__supervise", hide = true)]
     Supervise {
         dir: PathBuf,
@@ -266,6 +296,90 @@ fn explain_text(v: &serde_json::Value) -> String {
             why.join("; ")
         };
         out.push_str(&format!("  {name:<8} {verdict}\n"));
+    }
+    out
+}
+
+/// The owners `--mine` stands for: the caller's pane label and its session.
+fn mine(mine: bool, session: Option<String>, pane: Option<String>) -> Result<Vec<String>> {
+    if !mine {
+        return Ok(Vec::new());
+    }
+    let owners: Vec<String> = pane
+        .map(|p| format!("pane={p}"))
+        .into_iter()
+        .chain(session)
+        .collect();
+    ensure!(
+        !owners.is_empty(),
+        "--mine needs --pane (or $FLEETQ_PANE) or --session (or $FLEETQ_SESSION)"
+    );
+    Ok(owners)
+}
+
+fn size_text(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1 << 30 => format!("{:.2} GiB", b as f64 / (1u64 << 30) as f64),
+        b if b >= 1 << 20 => format!("{:.1} MiB", b as f64 / (1u64 << 20) as f64),
+        b => format!("{} KiB", b.div_ceil(1024)),
+    }
+}
+
+fn age_text(ms: u64) -> String {
+    match ms / 1000 {
+        s if s >= 86_400 => format!("{}d", s / 86_400),
+        s if s >= 3600 => format!("{}h", s / 3600),
+        s if s >= 60 => format!("{}m", s / 60),
+        s => format!("{s}s"),
+    }
+}
+
+/// A host that could not be asked, on stderr: the listing it is missing from is partial.
+fn warn_unreached(v: &serde_json::Value) {
+    for h in v["hosts"].as_array().into_iter().flatten() {
+        if h["ok"] == false {
+            eprintln!(
+                "fleetq: {}: {}",
+                h["host"].as_str().unwrap_or("?"),
+                h["error"].as_str().unwrap_or("?")
+            );
+        }
+    }
+}
+
+/// `workspaces` for people: one row per workspace, largest first.
+fn workspaces_text(v: &serde_json::Value) -> String {
+    let now = wall_ms();
+    let mut rows: Vec<&serde_json::Value> =
+        v["workspaces"].as_array().into_iter().flatten().collect();
+    rows.sort_by_key(|w| std::cmp::Reverse(w["size_bytes"].as_u64().unwrap_or(0)));
+    let mut out = format!(
+        "{:<8} {:<36} {:<6} {:<18} {:>10} {:>5}  {}\n",
+        "HOST", "NAME", "KIND", "OWNER", "SIZE", "AGE", "STATE"
+    );
+    for w in rows {
+        let text = |k: &str| w[k].as_str().unwrap_or("?");
+        let mut state = text("state").to_string();
+        if w["in_use"] == true {
+            state.push_str(", in use");
+        }
+        if w["pinned"] == true {
+            state.push_str(", pinned");
+        }
+        let size = w["size_bytes"]
+            .as_u64()
+            .or(w["archive_bytes"].as_u64())
+            .map_or("-".to_string(), size_text);
+        out.push_str(&format!(
+            "{:<8} {:<36} {:<6} {:<18} {:>10} {:>5}  {}\n",
+            text("host"),
+            text("name"),
+            text("kind"),
+            text("owner"),
+            size,
+            age_text(now.saturating_sub(w["last_used_ms"].as_u64().unwrap_or(now))),
+            state
+        ));
     }
     out
 }
@@ -363,6 +477,7 @@ fn display(value: &serde_json::Value, json: bool) {
 }
 fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
     let socket = cli.socket.unwrap_or_else(native::socket_path);
+    let pinned_by_command = matches!(cli.command, Commands::Pin { .. });
     let value = match cli.command {
         Commands::Server {
             config,
@@ -379,6 +494,57 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
         }
         Commands::Remote { host, dir } => return fleetq::remote::run(&host, &dir),
         Commands::Hold => return fleetq::hooks::hold(),
+        Commands::Disk { root } => {
+            let call: fleetq::disk::Call =
+                serde_json::from_reader(std::io::stdin().lock()).context("registry request")?;
+            println!("{}", fleetq::disk::run(&root, &call)?);
+            return Ok(0);
+        }
+        Commands::Workspaces {
+            host,
+            mine: only_mine,
+            session,
+            pane,
+        } => {
+            let v = client::rpc(
+                &socket,
+                Request::Disk {
+                    host,
+                    action: fleetq::disk::Op::List {
+                        owners: mine(only_mine, session, pane)?,
+                    },
+                },
+            )?;
+            warn_unreached(&v);
+            if !cli.json {
+                print!("{}", workspaces_text(&v));
+                return Ok(0);
+            }
+            v
+        }
+        Commands::Pin { name, host } | Commands::Unpin { name, host } => {
+            let pinned = pinned_by_command;
+            let v = client::rpc(
+                &socket,
+                Request::Disk {
+                    host,
+                    action: fleetq::disk::Op::Pin { name, pinned },
+                },
+            )?;
+            warn_unreached(&v);
+            if !cli.json {
+                for d in v["done"].as_array().into_iter().flatten() {
+                    println!(
+                        "{} {} {}",
+                        d["host"].as_str().unwrap_or("?"),
+                        d["name"].as_str().unwrap_or("?"),
+                        if pinned { "pinned" } else { "unpinned" }
+                    );
+                }
+                return Ok(0);
+            }
+            v
+        }
         Commands::Setup {
             config,
             no_daemon,

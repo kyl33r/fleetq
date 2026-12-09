@@ -311,6 +311,46 @@ impl FactCache {
     }
 }
 
+impl FactCache {
+    /// Every `every`, have each host's own fleetq find and measure its workspaces
+    /// (`<root>/workspaces.json`), so a listing never waits for a `du`.
+    pub fn spawn_scanner(&self, local_root: std::path::PathBuf, every: Duration) {
+        let hosts = self.hosts.clone();
+        std::thread::spawn(move || {
+            let scan = crate::disk::Call {
+                op: crate::disk::Op::Scan {},
+                held: Vec::new(),
+            };
+            let mut failing: HashMap<String, String> = HashMap::new();
+            loop {
+                let visit = hosts.lock().map(|h| h.clone()).unwrap_or_default();
+                for h in &visit {
+                    // This machine in-process, so no scan outlives the daemon.
+                    let scanned = if h.is_local() {
+                        crate::disk::run(&local_root, &scan)
+                    } else {
+                        crate::remote::disk(h, &local_root, &scan)
+                    };
+                    match scanned {
+                        Ok(_) => {
+                            failing.remove(&h.name);
+                        }
+                        Err(e) => {
+                            let error = format!("{e:#}");
+                            // Said once per failure, not once per round.
+                            if failing.get(&h.name) != Some(&error) {
+                                eprintln!("fleetq: workspace scan on {}: {error}", h.name);
+                                failing.insert(h.name.clone(), error);
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(every);
+            }
+        });
+    }
+}
+
 fn remote_probe(h: &HostConfig) -> Result<Facts, String> {
     let mut cmd = h
         .ssh_command_with(&["-o", "ConnectTimeout=10"])

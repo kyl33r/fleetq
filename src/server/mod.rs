@@ -34,6 +34,7 @@ mod handlers;
 mod lifecycle;
 mod placement;
 mod recovery;
+mod workspaces;
 use recovery::*;
 
 const REQUEST_LIMIT: usize = 4 * 1024 * 1024;
@@ -51,8 +52,15 @@ struct Peer {
     sent: usize,
     handled: bool,
     born: Instant,
-    /// A check request whose git work runs on a worker thread.
-    pending: Option<std::sync::mpsc::Receiver<Result<checks::PreparedCheck>>>,
+    /// A request whose slow part (a check's git work, a host's registry) runs on a worker thread.
+    pending: Option<std::sync::mpsc::Receiver<Result<Deferred>>>,
+}
+/// What a worker thread hands back to the loop.
+enum Deferred {
+    /// A check ready to queue.
+    Check(Box<checks::PreparedCheck>),
+    /// The finished answer.
+    Done(Value),
 }
 pub struct Server {
     cfg: Config,
@@ -70,6 +78,27 @@ pub struct Server {
     pipeline: std::rc::Rc<Pipeline>,
 }
 impl Server {
+    /// Start the slow part of a check or registry request on a worker thread.
+    fn defer(&mut self, request: Request) -> Result<std::sync::mpsc::Receiver<Result<Deferred>>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        match request {
+            Request::Disk { host, action } => {
+                let call = self.begin_disk(host, action)?;
+                std::thread::spawn(move || {
+                    let _ = tx.send(workspaces::run_disk(call).map(Deferred::Done));
+                });
+            }
+            request => {
+                let call = self.begin_check(request)?;
+                let repos = self.cfg.repos.clone();
+                std::thread::spawn(move || {
+                    let prepared = checks::prepare_check(&repos, call);
+                    let _ = tx.send(prepared.map(|c| Deferred::Check(Box::new(c))));
+                });
+            }
+        }
+        Ok(rx)
+    }
     fn update_power(&mut self) {
         self.power.poll();
         self.power.update(
@@ -372,11 +401,13 @@ pub fn run(
         facts: Default::default(),
         pipeline,
     };
+    s.facts.set_hosts(s.cfg.hosts.clone());
     if s.cfg.probe_hosts {
-        s.facts.set_hosts(s.cfg.hosts.clone());
         s.facts
             .spawn_prober(s.state.join("jobs"), Duration::from_secs(5));
     }
+    s.facts
+        .spawn_scanner(s.state.clone(), Duration::from_millis(s.cfg.disk_scan_ms));
     let stop = Arc::new(AtomicBool::new(false));
     for sig in [libc::SIGINT, libc::SIGTERM] {
         signal_hook::flag::register(sig, stop.clone())?;
@@ -478,15 +509,16 @@ pub fn run(
                         Ok(e) if e.version != 1 => {
                             Response::error("version_mismatch", "supported version is 1")
                         }
-                        // A check's git work goes to a worker; the peer is answered when done.
-                        Ok(e) if matches!(e.request, Request::Check { .. }) => {
-                            match s.begin_check(e.request) {
-                                Ok(call) => {
-                                    let repos = s.cfg.repos.clone();
-                                    let (tx, rx) = std::sync::mpsc::channel();
-                                    std::thread::spawn(move || {
-                                        let _ = tx.send(checks::prepare_check(&repos, call));
-                                    });
+                        // A check's git work and a host's registry go to a worker; the peer
+                        // is answered when done.
+                        Ok(e)
+                            if matches!(
+                                e.request,
+                                Request::Check { .. } | Request::Disk { .. }
+                            ) =>
+                        {
+                            match s.defer(e.request) {
+                                Ok(rx) => {
                                     p.pending = Some(rx);
                                     p.input.clear();
                                     keep.push(p);
@@ -510,10 +542,13 @@ pub fn run(
             }
             if let Some(rx) = &p.pending {
                 let done = match rx.try_recv() {
-                    Ok(prepared) => Some(prepared.and_then(|c| s.finish_check(c))),
+                    Ok(done) => Some(done.and_then(|d| match d {
+                        Deferred::Check(c) => s.finish_check(*c),
+                        Deferred::Done(v) => Ok(v),
+                    })),
                     Err(std::sync::mpsc::TryRecvError::Empty) => None,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        Some(Err(anyhow::anyhow!("check preparation stopped")))
+                        Some(Err(anyhow::anyhow!("the request's worker stopped")))
                     }
                 };
                 if let Some(result) = done {
@@ -521,6 +556,8 @@ pub fn run(
                     p.output.push(b'\n');
                     p.handled = true;
                     p.pending = None;
+                    // The peer waited for the worker; its time to read the answer starts now.
+                    p.born = Instant::now();
                 }
             }
             if p.handled {
@@ -914,6 +951,7 @@ mod maintenance_tests {
                 stall_requires_pressure: true,
                 hooks: Vec::new(),
                 hook_env: Default::default(),
+                workspace: None,
             };
             native::atomic_json(&dir.join("spec.json"), &spec).unwrap();
             ids.push(id);

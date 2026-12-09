@@ -79,6 +79,11 @@ impl Executor for Ssh {
             stall_requires_pressure: true,
             hooks: Vec::new(),
             hook_env: Default::default(),
+            // The job's lane and cache are on the host; this side keeps only its own directory.
+            workspace: job.workspace.as_ref().map(|u| crate::disk::Usage {
+                lane: None,
+                ..u.clone()
+            }),
         })
     }
     /// The outcome the host reported, when the helper fetched one.

@@ -413,6 +413,9 @@ pub struct RunSpec {
     pub hooks: Vec<crate::hooks::HookSpec>,
     #[serde(default)]
     pub hook_env: BTreeMap<String, String>,
+    /// What the job uses on its host (its owner, its lane), for the host's workspace registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<crate::disk::Usage>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -543,6 +546,13 @@ pub enum Request {
         offset: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_bytes: Option<u64>,
+    },
+    /// The hosts' workspace registries: list, pin, clean, restore.
+    Disk {
+        /// Only this host. Default: every host.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        action: crate::disk::Op,
     },
 }
 #[derive(Debug, Serialize, Deserialize)]

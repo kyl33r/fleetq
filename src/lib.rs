@@ -3,6 +3,7 @@
 pub mod checks;
 pub mod client;
 pub mod config;
+pub mod disk;
 pub mod env;
 pub mod executor;
 pub mod hooks;

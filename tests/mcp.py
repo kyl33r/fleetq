@@ -132,7 +132,7 @@ class McpClient:
 
 
 TOOLS = {"fleetq_submit", "fleetq_status", "fleetq_jobs", "fleetq_queues", "fleetq_logs", "fleetq_cancel", "fleetq_wait", "fleetq_wait_many",
-         "fleetq_check", "fleetq_result", "fleetq_explain"}
+         "fleetq_check", "fleetq_result", "fleetq_explain", "fleetq_workspaces"}
 
 
 def test(f):
@@ -166,6 +166,8 @@ def test(f):
     b = McpClient(f.sock)
     try:
         assert a.call("fleetq_queues")["config"]["runners"] == 1
+        spaces = a.call("fleetq_workspaces", mine=True)
+        assert spaces["workspaces"] == [] and spaces["hosts"] == [{"host": "local", "ok": True}], spaces
         # Direct argv, cwd, inherited env, server overrides, per-call overrides, stdin and umask.
         code = "import json,os,sys; open('mcp-mode','w').close(); print(json.dumps([os.getcwd(),os.environ['FLEETQ_MCP_BASE'],os.environ['FLEETQ_TEST_OVERRIDE'],sys.argv[1],os.stat('mcp-mode').st_mode & 511,sys.stdin.read()]))"
         j = a.submit(f.root, [sys.executable, "-c", code, "arg with spaces;$HOME"], env={"FLEETQ_TEST_OVERRIDE":"explicit"})

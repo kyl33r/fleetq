@@ -142,6 +142,7 @@ impl Server {
             stall_requires_pressure: self.cfg.stall_requires_pressure,
             hooks: Vec::new(),
             hook_env: Default::default(),
+            workspace: Some(self.usage(j)),
         };
         // Host hooks matching this job run on the host, inside its supervisor.
         let mut spec = spec;

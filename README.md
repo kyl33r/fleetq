@@ -121,6 +121,7 @@ hosts need only the binary (`npx fleetq --version` there, or a release download)
 | `fleetq_queues` / `fleetq_jobs` | The queue across all hosts. |
 | `fleetq_submit` | Raw commands: the escape hatch. |
 | `fleetq_logs` | Log excerpts by offset. |
+| `fleetq_workspaces` | What takes disk on the hosts: lanes, repo caches and job directories, with owner, size and age. Read-only. |
 
 Each MCP connection is one session. Jobs it submitted are cancelled when its heartbeat
 stops (`session_ttl`, default 20 min), unless they were submitted with `keep`.
@@ -276,6 +277,34 @@ fleetq check 'run:bun run eval' --lane nightly --label mac
 - Lanes are per host. A lane job carries the label `lane=<name>`, so one rule pins all
   lane work: `when = { labels = "lane=.*" }`, `require = { host = "mac" }`.
 
+## Disk: workspaces
+
+A workspace is anything fleetq makes on a host that takes disk: a lane, a repo cache
+(`<root>/repos/*.git`) or a job directory (`<root>/jobs/<id>`). Each host keeps a registry
+of its workspaces in `<root>/workspaces.json`. Only the host's own `fleetq` writes it: the
+job supervisor records what each job uses, and a background scan every
+`disk_scan_interval` finds caches and job directories, forgets what is gone and measures
+sizes. A listing never measures, so a workspace has no size until the first scan after
+it was used.
+
+```sh
+fleetq workspaces                    # every host: name, kind, owner, size, age, state
+fleetq workspaces --host mini --mine # this pane's or session's workspaces on one host
+fleetq pin web/nightly               # mark a workspace to keep
+fleetq unpin web/nightly
+```
+
+- **Names.** A lane is `<repo>/<lane>`, a cache `cache/<id>`, a job directory `job/<id>`.
+  The same lane name can exist on several hosts; `--host` narrows a command to one.
+- **Owner.** The `pane=` label of the job that made or last used the workspace
+  (`pane=build`), else that job's session, else `unknown`. `--mine` selects by
+  `--pane` (default `$FLEETQ_PANE`) and `--session` (default `$FLEETQ_SESSION`).
+- **In use.** Never stored, always computed: a job placed on the host uses the
+  workspace; the daemon still serves the job's logs (this machine's job directories,
+  until `retention`);
+  a git lock (`.git/*.lock`) or a `.fleetq-lock` file is inside it; or a process has its
+  working directory inside it.
+
 ## Safety
 
 - **Environment allowlist.** A job inherits only `PATH, HOME, USER, LOGNAME, SHELL,
@@ -314,6 +343,7 @@ Top level:
 | `priority_aging` | `20m` | A waiting job rises one priority level per interval. |
 | `stall_after`, `stall_min_cpu`, `stall_requires_pressure` | `5m`, `1s`, `true` | Stall detection; `stall_after = "off"` disables it. |
 | `env_allow`, `allow_secret_env`, `[env]` | | Environment policy. |
+| `disk_scan_interval` | `5m` | How often each host's workspaces are found and measured (see Disk). |
 
 The tables:
 

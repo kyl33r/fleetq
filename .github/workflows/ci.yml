@@ -54,6 +54,7 @@ jobs:
           python3 tests/waits.py target/release/fleetq
           python3 tests/hosts.py target/release/fleetq
           python3 tests/checks.py target/release/fleetq
+          python3 tests/disk.py target/release/fleetq
       - name: Linux-specific integration tests
         if: runner.os == 'Linux'
         run: |

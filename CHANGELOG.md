@@ -8,6 +8,14 @@
   resubmit with more memory.
 - A repo's `run_memory` sets the memory cap of its `run:` checks that come without
   `--mem`, so callers don't each have to remember how much a lint or gate needs.
+- Disk is a managed resource. Each host keeps a registry of its workspaces (lanes, repo
+  caches, job directories) in `<root>/workspaces.json`, with the owner (the `pane=`
+  label or session of the last job to use it), the last use and a size measured in the
+  background every `disk_scan_interval` (default `5m`). `fleetq workspaces [--host h]
+  [--mine]` lists them across hosts and says which are in use; `fleetq pin <name>` /
+  `unpin` protects one. The MCP tool `fleetq_workspaces` is the same listing.
+- A host running an older fleetq keeps no registry: `workspaces` reports it as
+  unreached, and jobs run there as before.
 
 ## v0.1.5 (2026-12-08)
 

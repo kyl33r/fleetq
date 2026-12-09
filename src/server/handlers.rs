@@ -210,6 +210,9 @@ impl Server {
                 let prepared = super::checks::prepare_check(&self.cfg.repos, call)?;
                 self.finish_check(prepared)
             }
+            Request::Disk { host, action } => {
+                super::workspaces::run_disk(self.begin_disk(host, action)?)
+            }
             Request::Result { id } => self.shaped_result(&id),
             Request::Simulate { config, limit } => {
                 let candidate = Config::load(Some(Path::new(&config)))
