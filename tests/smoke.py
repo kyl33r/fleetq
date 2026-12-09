@@ -184,6 +184,21 @@ def test(f):
     memory = f.submit([sys.executable, "-c", memcode], timeout=2000, memory=48 << 20)
     assert f.wait(memory)["state"] == "memory_exceeded"
 
+    # A memory kill retries under double the cap, up to the host's cap; at that cap the job
+    # ends with a resubmit hint instead of dying again under the same cap.
+    f.configure(attempts=2)
+    f.rpc("reload")
+    grows = f.submit([sys.executable, "-c", "import time; a=bytearray(60*1024*1024); time.sleep(3)"], timeout=10000, memory=48 << 20)
+    result = f.wait(grows, timeout=30)
+    assert result["state"] == "succeeded" and result["attempt"] == 2, result
+    assert result["max_memory_bytes"] == 96 << 20, result
+    capped = f.submit([sys.executable, "-c", "import time; a=bytearray(300*1024*1024); time.sleep(5)"], timeout=10000, memory=192 << 20)
+    result = f.wait(capped, timeout=30)
+    assert result["state"] == "memory_exceeded" and result["attempt"] == 1, result
+    assert "resubmit" in result["outcome"]["message"], result
+    f.configure()
+    f.rpc("reload")
+
     # A tree whose CPU stays flat for the stall window is stopped as stalled, with its
     # SIGTERM-ignoring child; pressure is not required in this configuration.
     f.configure(extra='stall_after = "1s"\nstall_min_cpu = "100ms"\nstall_requires_pressure = false')

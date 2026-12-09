@@ -2,6 +2,8 @@
 
 use super::*;
 
+const GIB: f64 = (1u64 << 30) as f64;
+
 impl Server {
     pub(super) fn reap(&mut self) -> Result<()> {
         let ids: Vec<_> = self.runners.keys().cloned().collect();
@@ -80,13 +82,29 @@ impl Server {
                         o
                     }
                 };
+                let mut outcome = outcome;
                 if outcome.state.is_watchdog_kill() {
                     let j = &self.jobs[i];
-                    let retry =
+                    let mut retry =
                         !quarantine && !j.cancellation_requested && j.attempt < j.max_attempts;
+                    // The cap that killed an attempt would kill its retry too.
+                    let mut memory = j.max_memory_bytes;
+                    if retry && outcome.state == JobState::MemoryExceeded {
+                        match self.retry_memory(i) {
+                            Some(m) => memory = m,
+                            None => {
+                                retry = false;
+                                outcome.message = Some(format!(
+                                    "memory_exceeded at {:.1} GiB (cap {:.1} GiB, the most its host allows); resubmit with a larger --mem on a bigger host",
+                                    outcome.stats.peak_sampled_footprint_bytes as f64 / GIB,
+                                    j.max_memory_bytes as f64 / GIB,
+                                ));
+                            }
+                        }
+                    }
                     self.log_failure(i, &outcome, if retry { "requeued" } else { "final" });
                     if retry {
-                        self.requeue(i, outcome)?;
+                        self.requeue(i, outcome, memory)?;
                         self.runners.remove(&id);
                         continue;
                     }
@@ -111,8 +129,9 @@ impl Server {
     }
     /// Put a watchdog-killed job back in the queue for its next attempt, at low priority.
     /// The attempt's directory (logs, result) is kept as `<id>.attempt-<n>`.
-    pub(super) fn requeue(&mut self, i: usize, outcome: Outcome) -> Result<()> {
+    pub(super) fn requeue(&mut self, i: usize, outcome: Outcome, memory: u64) -> Result<()> {
         let mut j = self.jobs[i].clone();
+        j.max_memory_bytes = memory;
         let dir = self.dir(&j.id);
         let kept = dir.with_file_name(format!("{}.attempt-{}", j.id, j.attempt));
         if dir.exists() {
@@ -139,6 +158,19 @@ impl Server {
         self.store.save(&j)?;
         self.jobs[i] = j;
         Ok(())
+    }
+    /// The cap for the retry of a memory-killed job: double, up to the cap of the host the
+    /// attempt ran on (so a job pinned there can still be placed). `None` at that ceiling.
+    fn retry_memory(&self, i: usize) -> Option<u64> {
+        let j = &self.jobs[i];
+        let ceiling = j
+            .host
+            .as_deref()
+            .and_then(|name| self.cfg.hosts.iter().find(|h| h.name == name))
+            .and_then(|h| self.host_memory_cap(h))
+            .unwrap_or_else(|| self.largest_memory_cap());
+        let next = j.max_memory_bytes.saturating_mul(2).min(ceiling);
+        (next > j.max_memory_bytes).then_some(next)
     }
     /// Append one watchdog kill to `failures.jsonl` in the state directory: when, the
     /// task outline (command, cwd, labels, session, priority), why, and what happened next.

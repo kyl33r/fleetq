@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased (v0.1.6)
+
+- A job killed for exceeding its memory cap is retried with double the cap, up to the cap
+  of the host it ran on. Before, the retry got the same cap and died the same way. At
+  that ceiling the job is not retried. It ends with the peak it reached and a hint to
+  resubmit with more memory.
+
 ## v0.1.5 (2026-12-08)
 
 - Fix: a retried check (for example after a memory kill) failed at once with `is a

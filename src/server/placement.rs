@@ -64,6 +64,17 @@ impl Server {
         env.extend(self.cfg.env.clone());
         env
     }
+    /// The most `host` reserves for one job; `None` while an uncapped remote host is unprobed.
+    pub(super) fn host_memory_cap(&self, host: &crate::hosts::HostConfig) -> Option<u64> {
+        match &host.memory_cap {
+            Some(c) => Some(crate::config::bytes(c).unwrap_or(0)),
+            None if host.is_local() => Some(self.cfg.memory_cap_bytes),
+            None => match self.facts.get(&host.name) {
+                Some(Ok(f)) => Some(f.physical_memory_bytes / 4 * 3),
+                _ => None,
+            },
+        }
+    }
     /// The most any host could reserve for one job; unknown (unprobed) hosts do not limit.
     pub(super) fn largest_memory_cap(&self) -> u64 {
         if !self.cfg.probe_hosts {
@@ -72,14 +83,7 @@ impl Server {
         self.cfg
             .hosts
             .iter()
-            .map(|h| match &h.memory_cap {
-                Some(c) => crate::config::bytes(c).unwrap_or(0),
-                None if h.is_local() => self.cfg.memory_cap_bytes,
-                None => match self.facts.get(&h.name) {
-                    Some(Ok(f)) => f.physical_memory_bytes / 4 * 3,
-                    _ => u64::MAX,
-                },
-            })
+            .map(|h| self.host_memory_cap(h).unwrap_or(u64::MAX))
             .max()
             .unwrap_or(self.cfg.memory_cap_bytes)
     }
