@@ -1,5 +1,5 @@
 //! Disk policy on a host: GC to the high-water mark, the archive budget, the NEEDS-DISK
-//! notice and the archive listing.
+//! notice, the archive listing, and adoption of lanes fleetq did not make.
 //!
 //! GC evicts through the same path as `fleetq clean`, so every guard holds: a workspace is
 //! locked, then read again, and anything pinned, in use or built on by an archive stays.
@@ -334,6 +334,120 @@ pub fn archives(store: &Store, owners: &[String]) -> Result<Value> {
         })
         .collect();
     Ok(json!({"root": store.root(), "archives": rows}))
+}
+
+fn modified(path: &Path) -> Option<u64> {
+    let at = std::fs::symlink_metadata(path).ok()?.modified().ok()?;
+    Some(at.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64)
+}
+
+/// Register the lane directories directly under `dir` that the registry lacks. Only the
+/// entries of `dir` and each one's `.git/HEAD` and `.git/index` are looked at; a symlink
+/// is never followed. A lane something is using is registered pinned.
+#[allow(clippy::too_many_arguments)]
+pub fn adopt(
+    store: &Store,
+    held: &[String],
+    home: &Path,
+    dir: &str,
+    repo: &str,
+    setup: &[String],
+    results: &[String],
+    dry_run: bool,
+) -> Result<Value> {
+    let asked = match dir.strip_prefix("~/") {
+        Some(rest) => home.join(rest),
+        None => home.join(dir),
+    };
+    let Ok(base) = std::fs::canonicalize(&asked) else {
+        return Ok(json!({"not_found": dir}));
+    };
+    if !base.is_dir() {
+        return Ok(json!({"not_found": dir}));
+    }
+    let registry = store.load()?;
+    let known: Vec<PathBuf> = registry
+        .workspaces
+        .values()
+        .filter_map(|w| std::fs::canonicalize(&w.path).ok())
+        .collect();
+    let cwds = process_cwds();
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(&base)?
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+    let (mut adopted, mut kept, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
+    let mut new = Vec::new();
+    for path in entries {
+        let file = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let is_dir = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+        if !is_dir {
+            skipped.push(
+                json!({"path": path, "reason": "not a directory (a symlink is not followed)"}),
+            );
+            continue;
+        }
+        if std::fs::symlink_metadata(path.join(".git")).is_err() {
+            skipped.push(json!({"path": path, "reason": "not a git checkout"}));
+            continue;
+        }
+        let name = lane_name(repo, &file);
+        if known.contains(&path) || registry.workspaces.contains_key(&name) {
+            kept.push(json!({"name": name, "path": path, "reason": "already registered"}));
+            continue;
+        }
+        let last_used_ms = [
+            path.clone(),
+            path.join(".git/HEAD"),
+            path.join(".git/index"),
+        ]
+        .iter()
+        .filter_map(|p| modified(p))
+        .max()
+        .unwrap_or_else(wall_ms);
+        let busy = if held.contains(&name) {
+            Some(InUse::Daemon.to_string())
+        } else if store.hold_exclusive(&name)?.is_none() {
+            Some(InUse::Held.to_string())
+        } else {
+            cwds.iter()
+                .find(|(_, cwd)| cwd.starts_with(&path))
+                .map(|(pid, _)| InUse::Cwd(*pid).to_string())
+        };
+        adopted.push(
+            json!({"name": name, "path": path, "last_used_ms": last_used_ms,
+            "pinned": busy.is_some(), "pinned_because": busy}),
+        );
+        new.push(Workspace {
+            name,
+            kind: Kind::Adopted,
+            path: path.to_string_lossy().into_owned(),
+            repo: None,
+            owner: UNKNOWN_OWNER.into(),
+            size_bytes: None,
+            measured_at_ms: None,
+            last_used_ms,
+            pinned: busy.is_some(),
+            state: State::Live,
+            setup: setup.to_vec(),
+            results: results.to_vec(),
+        });
+    }
+    if !dry_run {
+        store.update(|r| {
+            for w in new {
+                r.workspaces.entry(w.name.clone()).or_insert(w);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(
+        json!({"dir": base, "dry_run": dry_run, "adopted": adopted, "kept": kept, "skipped": skipped}),
+    )
 }
 
 #[cfg(test)]
@@ -828,5 +942,151 @@ this file when it is.
             names(&archives(&f.store, &[]).unwrap()["archives"]),
             ["demo/kept@c", "demo/two@e"]
         );
+    }
+
+    /// A legacy lane root under a home: lanes `a` and `b` (git checkouts), `c` (no git),
+    /// and a symlink to a checkout outside the root.
+    fn legacy(f: &Fixture) -> PathBuf {
+        let root = f.top.join("home/legacy");
+        for lane in ["a", "b"] {
+            std::fs::create_dir_all(root.join(lane).join(".git")).unwrap();
+            std::fs::write(root.join(lane).join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::write(root.join(lane).join(".git/index"), "").unwrap();
+        }
+        std::fs::create_dir_all(root.join("c")).unwrap();
+        std::fs::create_dir_all(f.top.join("outside/secret/.git")).unwrap();
+        std::os::unix::fs::symlink(f.top.join("outside/secret"), root.join("link")).unwrap();
+        root
+    }
+    fn set_modified(path: &Path, ms: u64) {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms))
+            .unwrap();
+    }
+    fn adopt_in(f: &Fixture, held: &[String], dry_run: bool) -> Value {
+        adopt(
+            &f.store,
+            held,
+            &f.top.join("home"),
+            "legacy",
+            "om",
+            &["bun install".to_string()],
+            &[".eval-artifacts".to_string()],
+            dry_run,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn adopt_registers_the_lanes_the_registry_lacks_once_and_reads_nothing_outside() {
+        let f = Fixture::new();
+        let root = legacy(&f);
+        let day_ago = wall_ms() / 1000 * 1000 - DAY;
+        set_modified(&root.join("a"), day_ago - 9 * DAY);
+        set_modified(&root.join("a/.git/HEAD"), day_ago - 5 * DAY);
+        set_modified(&root.join("a/.git/index"), day_ago);
+        // fleetq already tracks `b`, under its own name and owner.
+        let tracked = Workspace {
+            name: "om/night".into(),
+            kind: Kind::Lane,
+            path: root.join("b").to_string_lossy().into_owned(),
+            repo: None,
+            owner: "pane=night".into(),
+            size_bytes: None,
+            measured_at_ms: None,
+            last_used_ms: 42,
+            pinned: false,
+            state: State::Live,
+            setup: Vec::new(),
+            results: Vec::new(),
+        };
+        f.store
+            .update(|r| {
+                r.workspaces.insert(tracked.name.clone(), tracked.clone());
+                Ok(())
+            })
+            .unwrap();
+        let before = std::fs::read(f.store.root().join(REGISTRY)).unwrap();
+        let preview = adopt_in(&f, &[], true);
+        assert_eq!(names(&preview["adopted"]), ["om/a"], "{preview}");
+        assert_eq!(
+            std::fs::read(f.store.root().join(REGISTRY)).unwrap(),
+            before
+        );
+
+        let done = adopt_in(&f, &[], false);
+        assert_eq!(names(&done["adopted"]), ["om/a"], "{done}");
+        assert_eq!(done["kept"][0]["name"], "om/b");
+        let skipped: Vec<&str> = done["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["reason"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            skipped,
+            [
+                "not a git checkout",
+                "not a directory (a symlink is not followed)"
+            ]
+        );
+        let registry = f.store.load().unwrap();
+        let a = &registry.workspaces["om/a"];
+        assert_eq!(
+            (a.kind, a.owner.as_str(), a.pinned),
+            (Kind::Adopted, UNKNOWN_OWNER, false)
+        );
+        assert_eq!(
+            a.last_used_ms, day_ago,
+            "the newest of the dir, HEAD and index"
+        );
+        assert_eq!(a.results, [".eval-artifacts"]);
+        assert_eq!(registry.workspaces["om/night"], tracked);
+        assert_eq!(registry.workspaces.len(), 2);
+        assert!(!registry
+            .workspaces
+            .values()
+            .any(|w| w.path.contains("outside")));
+        // Again: nothing new, and the registry is byte for byte what it was.
+        let after = std::fs::read(f.store.root().join(REGISTRY)).unwrap();
+        let again = adopt_in(&f, &[], false);
+        assert_eq!(again["adopted"], json!([]), "{again}");
+        assert_eq!(std::fs::read(f.store.root().join(REGISTRY)).unwrap(), after);
+    }
+
+    #[test]
+    fn adopt_pins_a_lane_that_is_in_use_and_gc_then_leaves_it() {
+        let f = Fixture::new();
+        let root = legacy(&f);
+        for lane in ["a", "b"] {
+            set_modified(&root.join(lane).join(".git/index"), wall_ms() - 10 * DAY);
+            set_modified(&root.join(lane).join(".git/HEAD"), wall_ms() - 10 * DAY);
+            set_modified(&root.join(lane), wall_ms() - 10 * DAY);
+        }
+        let mut sleeper = std::process::Command::new("sleep")
+            .arg("30")
+            .current_dir(root.join("a"))
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let done = adopt_in(&f, &["om/b".to_string()], false);
+        sleeper.kill().unwrap();
+        sleeper.wait().unwrap();
+        assert_eq!(names(&done["adopted"]), ["om/a", "om/b"], "{done}");
+        assert!(done["adopted"][0]["pinned_because"]
+            .as_str()
+            .unwrap()
+            .contains("working directory inside"));
+        assert_eq!(
+            done["adopted"][1]["pinned_because"],
+            "in use: a job the daemon keeps uses it"
+        );
+        let registry = f.store.load().unwrap();
+        assert!(registry.workspaces["om/a"].pinned && registry.workspaces["om/b"].pinned);
+        f.free.store(0, Ordering::SeqCst);
+        let run = f.gc(&policy(), &[], false);
+        assert_eq!(run["evicted"], json!([]));
+        assert!(root.join("a").exists() && root.join("b").exists());
     }
 }

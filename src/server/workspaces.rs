@@ -39,7 +39,7 @@ impl Server {
         held_on(&self.jobs, h)
     }
     /// The in-loop half of a registry request: validate it and choose its hosts.
-    pub(super) fn begin_disk(&self, host: Option<String>, op: Op) -> Result<DiskCall> {
+    pub(super) fn begin_disk(&self, host: Option<String>, mut op: Op) -> Result<DiskCall> {
         op.validate()?;
         ensure!(
             !matches!(op, Op::Scan {}),
@@ -56,6 +56,27 @@ impl Server {
                 ),
             "{GC_OFF}"
         );
+        if let Op::Adopt {
+            repo,
+            setup,
+            results,
+            ..
+        } = &mut op
+        {
+            // What an archive of an adopted lane keeps, and the setup a restore reruns.
+            let known = self
+                .cfg
+                .repos
+                .iter()
+                .find(|r| r.name == *repo)
+                .with_context(|| format!("no repo named {repo} in the configuration"))?;
+            *setup = known.setup.clone();
+            *results = known
+                .lanes
+                .as_ref()
+                .map(|l| l.stash.clone())
+                .unwrap_or_default();
+        }
         let targets: Vec<_> = self
             .cfg
             .hosts
@@ -206,6 +227,23 @@ fn merge(op: &Op, answers: Vec<(String, Result<Value>)>) -> Result<Value> {
             Ok(json!({"gc": runs, "hosts": hosts}))
         }
         Op::Archives { .. } => Ok(json!({"archives": rows("archives"), "hosts": hosts})),
+        Op::Adopt { dir, .. } => {
+            let done: Vec<Value> = reached
+                .iter()
+                .filter(|(_, v)| v.get("not_found").is_none())
+                .map(|(host, v)| {
+                    let mut row = v.clone();
+                    row["host"] = json!(host);
+                    row
+                })
+                .collect();
+            if done.is_empty() {
+                let failed = errors();
+                ensure!(failed.is_empty(), "{failed}");
+                anyhow::bail!("no directory {dir} on any host asked");
+            }
+            Ok(json!({"done": done, "hosts": hosts}))
+        }
         Op::Pin { name, .. } | Op::Restore { name, .. } => {
             let done: Vec<Value> = reached
                 .iter()

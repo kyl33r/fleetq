@@ -297,6 +297,21 @@ enum Commands {
         #[arg(long)]
         host: Option<String>,
     },
+    /// Register the lane directories under a directory fleetq did not make, so GC and
+    /// clean can archive them. Nothing is deleted or moved. A lane already registered
+    /// keeps its record; a lane in use is registered pinned.
+    Adopt {
+        /// The directory holding the lanes, on the host (relative to its home, or absolute).
+        dir: String,
+        /// The configured repo the lanes belong to.
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        host: Option<String>,
+        /// Register nothing: report what would be adopted.
+        #[arg(long)]
+        dry_run: bool,
+    },
     #[command(name = "__remote", hide = true)]
     Remote {
         host: String,
@@ -502,6 +517,40 @@ fn archives_text(v: &serde_json::Value) -> String {
             size_text(a["bytes"].as_u64().unwrap_or(0)),
             age_text(now.saturating_sub(a["created_ms"].as_u64().unwrap_or(now)))
         ));
+    }
+    out
+}
+
+/// `adopt` for people: each lane adopted (or that would be), kept or skipped.
+fn adopt_text(v: &serde_json::Value) -> String {
+    let now = wall_ms();
+    let mut out = String::new();
+    for d in v["done"].as_array().into_iter().flatten() {
+        let host = d["host"].as_str().unwrap_or("?");
+        let verb = if d["dry_run"] == true {
+            "would adopt"
+        } else {
+            "adopted"
+        };
+        for a in d["adopted"].as_array().into_iter().flatten() {
+            out.push_str(&format!(
+                "{host} {verb} {} (unused {}){}\n",
+                a["name"].as_str().unwrap_or("?"),
+                age_text(now.saturating_sub(a["last_used_ms"].as_u64().unwrap_or(now))),
+                a["pinned_because"]
+                    .as_str()
+                    .map_or(String::new(), |why| format!(", pinned: {why}"))
+            ));
+        }
+        for (key, what) in [("kept", "name"), ("skipped", "path")] {
+            for r in d[key].as_array().into_iter().flatten() {
+                out.push_str(&format!(
+                    "{host} {key} {}: {}\n",
+                    r[what].as_str().unwrap_or("?"),
+                    r["reason"].as_str().unwrap_or("?")
+                ));
+            }
+        }
     }
     out
 }
@@ -772,6 +821,27 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
             warn_unreached(&v);
             if !cli.json {
                 print!("{}", gc_text(&v));
+                return Ok(0);
+            }
+            v
+        }
+        Commands::Adopt {
+            dir,
+            repo,
+            host,
+            dry_run,
+        } => {
+            let action = fleetq::disk::Op::Adopt {
+                dir,
+                repo,
+                setup: Vec::new(),
+                results: Vec::new(),
+                dry_run,
+            };
+            let v = client::rpc_within(&socket, Request::Disk { host, action }, SLOW_DISK)?;
+            warn_unreached(&v);
+            if !cli.json {
+                print!("{}", adopt_text(&v));
                 return Ok(0);
             }
             v

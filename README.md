@@ -427,6 +427,27 @@ never overwritten or removed.
 `fleetq archives [--host h] [--mine]` lists the archives, oldest first, with owner, size
 and age.
 
+### Adopting lanes fleetq did not make
+
+```sh
+fleetq adopt om-offload/lanes --repo om --host mini --dry-run
+fleetq adopt om-offload/lanes --repo om --host mini
+```
+
+`adopt` registers each git checkout directly under the directory (relative to the host's
+home, or absolute) that the registry lacks, as kind `adopted` with owner `unknown`. Its
+last use is the newest change time of the directory, `.git/HEAD` and `.git/index`. From
+then on `clean` and GC treat it like any lane, with the repo's `stash` paths and setup
+steps for its archive.
+
+- Nothing is deleted, moved or changed in the lanes.
+- A lane the registry already has keeps its record and owner, so adopting again changes
+  nothing.
+- A lane something is using (a job, or a process working inside it) is registered
+  pinned, and the output says why. `fleetq unpin` releases it later.
+- Only the directory's own entries are looked at. A symlink is not followed, and a
+  directory without `.git` is skipped.
+
 ## Safety
 
 - **Environment allowlist.** A job inherits only `PATH, HOME, USER, LOGNAME, SHELL,

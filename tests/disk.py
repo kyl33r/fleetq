@@ -243,10 +243,36 @@ def until(what, check, timeout=30):
         time.sleep(.1)
 
 
-def test_gc(f, repo, far_lane, remote_home):
+def test_adopt(f, repo, remote_home):
+    # A lane fleetq made, and a legacy lane root it did not: one git checkout, one plain directory.
+    finished(f, lane_job(f, repo, "true", labels=["far", "pane=alpha"]))
+    legacy = remote_home / "legacy"
+    subprocess.run(["git", "clone", "-q", str(repo), str(legacy / "old-1")], check=True)
+    (legacy / "old-1" / "wip.txt").write_text("work in progress\n")
+    (legacy / "notes").mkdir()
+    would = json.loads(cli(f, "adopt", "legacy", "--repo", "demo", "--host", "far", "--dry-run").stdout)["done"][0]
+    assert [a["name"] for a in would["adopted"]] == ["demo/old-1"] and would["dry_run"] is True, would
+    assert "demo/old-1" not in {w["name"] for w in workspaces(f, "--host", "far")}
+    adopted = json.loads(cli(f, "adopt", "legacy", "--repo", "demo", "--host", "far").stdout)["done"][0]
+    assert [a["name"] for a in adopted["adopted"]] == ["demo/old-1"], adopted
+    assert [s["reason"] for s in adopted["skipped"]] == ["not a git checkout"], adopted
+    row = one(workspaces(f), "far", "demo/old-1")
+    assert row["kind"] == "adopted" and row["owner"] == "unknown" and row["state"] == "live", row
+    assert one(workspaces(f), "far", "demo/l1")["owner"] == "pane=alpha", "a lane fleetq tracks keeps its record"
+    again = json.loads(cli(f, "adopt", "legacy", "--repo", "demo", "--host", "far").stdout)["done"][0]
+    assert again["adopted"] == [] and again["kept"][0]["name"] == "demo/old-1", again
+    assert "no repo named nope" in cli(f, "adopt", "legacy", "--repo", "nope", code=2, json_out=False).stderr
+    print("PASS: adopt registers a legacy lane once, as adopted and unowned, and keeps what fleetq already tracks", flush=True)
+    return legacy / "old-1"
+
+
+def test_gc(f, repo, far_lane, remote_home, adopted=None):
+    """GC on the far host. `adopted` is a legacy lane registered by `adopt`, if any."""
     finished(f, lane_job(f, repo, "echo kept > kept.txt; mkdir -p node_modules; echo x > node_modules/x",
                          labels=["far", "pane=alpha"]))
     lanes = {"demo/l1": far_lane}
+    if adopted:
+        lanes[f"demo/{adopted.name}"] = adopted
     # The default policy leaves fresh work alone; a dry run says so.
     dry = json.loads(cli(f, "gc", "--dry-run", "--host", "far").stdout)["gc"][0]
     assert dry["dry_run"] is True and dry["host"] == "far" and dry["evicted"] == [], dry
@@ -274,6 +300,12 @@ def test_gc(f, repo, far_lane, remote_home):
     assert [a["workspace"] for a in json.loads(cli(f, "archives", "--mine", "--pane", "alpha").stdout)["archives"]] == ["demo/l1"]
     table = cli(f, "archives", json_out=False).stdout
     assert table.startswith("HOST") and "demo/l1@" in table, table
+    if adopted:
+        assert (adopted.parent / "notes").exists(), "GC only touches what is registered"
+        # Pinned, so GC leaves the restored copy alone.
+        cli(f, "pin", f"demo/{adopted.name}", "--host", "far")
+        cli(f, "restore", f"demo/{adopted.name}", "--host", "far", "--no-setup")
+        assert (adopted / "wip.txt").read_text() == "work in progress\n"
     print("PASS: below the high-water mark GC archives idle lanes and archives lists them", flush=True)
 
     notice = remote_home / "fleetq/NEEDS-DISK"
@@ -309,7 +341,8 @@ if __name__ == "__main__":
         local = test_registry(fixture, repo, far_lane, here_lane)
         test_held_lane_requeues(fixture, repo)
         test_clean_and_restore(fixture, repo, far_lane, here_lane, tmp / "remote/far-host", local)
-        test_gc(fixture, repo, far_lane, tmp / "remote/far-host")
+        legacy_lane = test_adopt(fixture, repo, tmp / "remote/far-host")
+        test_gc(fixture, repo, far_lane, tmp / "remote/far-host", legacy_lane)
     except BaseException:
         print((fixture.root / "server.log").read_text(), file=sys.stderr)
         raise

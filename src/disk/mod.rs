@@ -728,6 +728,19 @@ pub enum Op {
         #[serde(default)]
         owners: Vec<String>,
     },
+    /// Register each lane directory directly under `dir` that the registry lacks, as kind
+    /// `adopted` with owner `unknown`. Nothing is deleted or moved.
+    Adopt {
+        dir: String,
+        /// The repo the lanes belong to; the daemon fills `setup` and `results` from it.
+        repo: String,
+        #[serde(default)]
+        setup: Vec<String>,
+        #[serde(default)]
+        results: Vec<String>,
+        #[serde(default)]
+        dry_run: bool,
+    },
 }
 impl Op {
     pub fn validate(&self) -> Result<()> {
@@ -760,6 +773,13 @@ impl Op {
                 ensure!(
                     names.is_empty() || (owners.is_empty() && older_than_ms.is_none()),
                     "clean takes workspace names or --mine/--older-than, not both"
+                );
+            }
+            Op::Adopt { dir, repo, .. } => {
+                ensure!(!dir.is_empty(), "adopt needs a directory");
+                ensure!(
+                    valid_name(&segment(repo)) && !repo.is_empty(),
+                    "adopt needs --repo"
                 );
             }
             Op::List { .. } | Op::Scan {} | Op::Gc { .. } | Op::Archives { .. } => {}
@@ -861,6 +881,25 @@ pub fn run(root: &Path, call: &Call) -> Result<Value> {
         Op::Restore { name, no_setup } => restore(&store, name, !*no_setup, &call.env),
         Op::Gc { dry_run, .. } => gc::run(&store, call, *dry_run, &gc::Host::real(&store)?),
         Op::Archives { owners } => gc::archives(&store, owners),
+        Op::Adopt {
+            dir,
+            repo,
+            setup,
+            results,
+            dry_run,
+        } => {
+            let home = std::env::var_os("HOME").context("no HOME to find the directory under")?;
+            gc::adopt(
+                &store,
+                &call.held,
+                Path::new(&home),
+                dir,
+                repo,
+                setup,
+                results,
+                *dry_run,
+            )
+        }
     }
 }
 
