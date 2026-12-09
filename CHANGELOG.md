@@ -6,6 +6,8 @@
   of the host it ran on. Before, the retry got the same cap and died the same way. At
   that ceiling the job is not retried. It ends with the peak it reached and a hint to
   resubmit with more memory.
+- A repo's `run_memory` sets the memory cap of its `run:` checks that come without
+  `--mem`, so callers don't each have to remember how much a lint or gate needs.
 
 ## v0.1.5 (2026-12-08)
 

@@ -331,7 +331,8 @@ The tables:
   `lanes` (`root`, `stash`, `stash_dir`, `keep`), `toolchain` (each `name`,
   `version_file`, `command`: the checkout's pinned version must equal the command's
   output, or the check fails as `setup_failed` with both versions), `setup_env`
-  (variables the setup steps get from the host's `setup_env_from`), and
+  (variables the setup steps get from the host's `setup_env_from`), `run_memory` (the
+  memory cap of a `run:` check submitted without `--mem`), and
   `[repos.checks.<name>]` with `run`, `parser` (`tsc`, `bun`, `cargo`, `generic`),
   `heavy`, `heavy_over`, `timeout`, `memory`.
 

@@ -89,6 +89,9 @@ pub struct RepoConfig {
     /// unset, so setup can fall back (`if [ -n "${NPM_TOKEN:-}" ]; then …; else …; fi`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub setup_env: Vec<String>,
+    /// Memory cap for `run:` checks without `--mem` (default: the daemon's default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_memory: Option<String>,
 }
 
 /// Job variables carrying a host's `setup_env_from` commands (`<prefix><NAME>`).
@@ -190,6 +193,10 @@ impl RepoConfig {
                     self.name
                 );
             }
+        }
+        if let Some(m) = &self.run_memory {
+            crate::config::bytes(m)
+                .with_context(|| format!("repos {}: run_memory {m:?}", self.name))?;
         }
         for (name, c) in &self.checks {
             for (field, v) in [
@@ -430,7 +437,7 @@ pub fn plan(repo: RepoAt, cfg: &RepoConfig, what: &What) -> Result<Plan> {
                 heavy: false,
                 heavy_over: None,
                 timeout: None,
-                memory: None,
+                memory: cfg.run_memory.clone(),
                 memory_heavy: None,
             };
             &run_check
@@ -768,6 +775,17 @@ mod tests {
             )
             .unwrap()
             .key
+        );
+        let run = What::Run {
+            command: "make docs".into(),
+        };
+        assert_eq!(plan(at(), &cfg, &run).unwrap().memory_bytes, None);
+        let mut sized = repo_cfg();
+        sized.run_memory = Some("8GiB".into());
+        assert_eq!(
+            plan(at(), &sized, &run).unwrap().memory_bytes,
+            Some(8 << 30),
+            "a run check takes the repo's run_memory"
         );
         assert!(plan(
             at(),
