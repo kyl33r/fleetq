@@ -1,35 +1,5 @@
 # Changelog
 
-## Unreleased (v0.1.6)
-
-- A job killed for exceeding its memory cap is retried with double the cap, up to the cap
-  of the host it ran on. Before, the retry got the same cap and died the same way. At
-  that ceiling the job is not retried. It ends with the peak it reached and a hint to
-  resubmit with more memory.
-- A repo's `run_memory` sets the memory cap of its `run:` checks that come without
-  `--mem`, so callers don't each have to remember how much a lint or gate needs.
-- Disk is a managed resource. Each host keeps a registry of its workspaces (lanes, repo
-  caches, job directories) in `<root>/workspaces.json`, with the owner (the `pane=`
-  label or session of the last job to use it), the last use and a size measured in the
-  background every `disk_scan_interval` (default `5m`). `fleetq workspaces [--host h]
-  [--mine]` lists them across hosts and says which are in use; `fleetq pin <name>` /
-  `unpin` protects one. The MCP tool `fleetq_workspaces` is the same listing.
-- `fleetq restore <name>` rebuilds an archived lane where it was and reruns the repo's
-  setup. An archive (`<root>/archives/<name>-<time>.tar.zst`) holds HEAD and the refs
-  with a bundle of the commits the repo cache lacks, `git diff --binary HEAD`,
-  untracked non-ignored files up to 64 MiB, and the lane's `stash` paths. Ignored
-  files (`node_modules`, `dist`, `.env`) are never archived, only named in the
-  manifest. A restore reproduces HEAD, the diff and the untracked files byte for byte.
-- `fleetq clean --mine | --older-than 3d | <name>... [--purge]` frees disk and prints
-  the GiB freed. It archives lanes and deletes repo caches and job directories; it
-  refuses anything in use (a running job, a job the daemon still serves, a lock file,
-  a process working inside) or pinned, and a cache an archive builds on.
-- An archive that its lane no longer points at (a job reused the lane) is listed as
-  `<name>@<time>` and can be restored or purged by that name. `clean --purge` on a lane
-  deletes every archive of it.
-- A host running an older fleetq keeps no registry: `workspaces` reports it as
-  unreached, and jobs run there as before.
-
 ## v0.1.5 (2026-12-08)
 
 - Fix: a retried check (for example after a memory kill) failed at once with `is a
