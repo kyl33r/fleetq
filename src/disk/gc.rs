@@ -811,6 +811,12 @@ mod tests {
             .env("GIT_AUTHOR_EMAIL", "t@t")
             .env("GIT_COMMITTER_NAME", "t")
             .env("GIT_COMMITTER_EMAIL", "t@t")
+            // No detached maintenance that changes the checkout behind the test.
+            .env("GIT_CONFIG_COUNT", "2")
+            .env("GIT_CONFIG_KEY_0", "gc.auto")
+            .env("GIT_CONFIG_VALUE_0", "0")
+            .env("GIT_CONFIG_KEY_1", "maintenance.auto")
+            .env("GIT_CONFIG_VALUE_1", "false")
             .output()
             .unwrap();
         assert!(
@@ -913,15 +919,25 @@ mod tests {
             run(&self.store, &call, dry_run, &self.host).unwrap()
         }
     }
-    /// Set the change time of `path` and everything under it.
+    /// Set the change time of `path` and everything under it. git leaves short-lived
+    /// files in a fresh checkout (`.git/*.lock`, temporary objects) that can be gone
+    /// between the listing and the visit: an entry that vanished is passed over.
     fn backdate(path: &Path, ms: u64) {
+        let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
         if path.is_dir() && !path.is_symlink() {
-            for entry in std::fs::read_dir(path).unwrap().flatten() {
-                backdate(&entry.path(), ms);
+            match std::fs::read_dir(path) {
+                Ok(entries) => entries
+                    .flatten()
+                    .for_each(|entry| backdate(&entry.path(), ms)),
+                Err(e) if gone(&e) => return,
+                Err(e) => panic!("list {}: {e}", path.display()),
             }
         }
         if !path.is_symlink() {
-            set_modified(path, ms);
+            match try_set_modified(path, ms) {
+                Err(e) if !gone(&e) => panic!("backdate {}: {e}", path.display()),
+                _ => {}
+            }
         }
     }
     /// Every path under `dir`, for "nothing was created or removed".
@@ -1828,11 +1844,13 @@ this file when it is.
         std::os::unix::fs::symlink(f.top.join("outside/secret"), root.join("link")).unwrap();
         root
     }
-    fn set_modified(path: &Path, ms: u64) {
-        std::fs::File::open(path)
-            .unwrap()
+    fn try_set_modified(path: &Path, ms: u64) -> std::io::Result<()> {
+        std::fs::File::open(path)?
             .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms))
-            .unwrap();
+    }
+    /// For a file the test names: it must be there.
+    fn set_modified(path: &Path, ms: u64) {
+        try_set_modified(path, ms).unwrap();
     }
     fn adopt_dir(
         f: &Fixture,
