@@ -1191,21 +1191,45 @@ fn scan(store: &Store) -> Result<Value> {
 
 /// Archive the lane `w`, then remove its working copy. The caller holds the workspace.
 /// The archive is on disk and in the registry before the working copy goes.
-pub fn archive_lane(store: &Store, w: &Workspace, policy: &Policy) -> Result<Value> {
+///
+/// `unattended` is GC: nobody asked for this lane, so if the archive leaves anything out
+/// the archive is undone and the lane stays (`Ok(Err(reason))`). An operator's clean goes
+/// ahead and the answer lists what was dropped.
+pub fn archive_lane(
+    store: &Store,
+    w: &Workspace,
+    policy: &Policy,
+    unattended: bool,
+) -> Result<std::result::Result<Value, String>> {
     let path = Path::new(&w.path);
     let size = disk_usage(path);
-    // What goes with the working copy and is in no archive: said, never silent.
-    let dropped = archive::gaps(store, w, policy.untracked_cap, &policy.bulk)?;
     let made = archive::create_capped(store, w, policy.untracked_cap)?;
     let (key, record) = (made.key, made.record);
+    // What goes with the working copy and is in no archive: said, never silent. Asked
+    // after the archive is made, so a file that appeared since GC last looked is seen.
+    let dropped = archive::gaps(store, w, policy.untracked_cap, &policy.bulk);
+    let undo = || {
+        archive::release(&record);
+        let _ = std::fs::remove_file(store.archive_file(&key));
+    };
+    let dropped = match dropped {
+        Ok(dropped) if unattended && !dropped.is_empty() => {
+            undo();
+            return Ok(Err(leaves_out(&dropped, &w.name)));
+        }
+        Ok(dropped) => dropped,
+        Err(e) => {
+            undo();
+            return Err(e);
+        }
+    };
     let recorded = store.update(|r| {
         r.archives.insert(key.clone(), record.clone());
         Ok(())
     });
     if let Err(e) = recorded {
         // Unrecorded, the file and the commits it keeps in the cache would never be freed.
-        archive::release(&record);
-        let _ = std::fs::remove_file(store.archive_file(&key));
+        undo();
         return Err(e.context("record the archive"));
     }
     // From here the registry keeps the cache: a clean of it sees the archive.
@@ -1229,9 +1253,21 @@ pub fn archive_lane(store: &Store, w: &Workspace, policy: &Policy) -> Result<Val
         }
         Ok(())
     })?;
-    Ok(
+    Ok(Ok(
         json!({"name": w.name, "action": "archived", "archive": key, "dropped": dropped,
         "archive_bytes": record.bytes, "freed_bytes": size.saturating_sub(record.bytes)}),
+    ))
+}
+
+/// Why GC spares a lane whose archive would leave `gaps` out.
+pub(crate) fn leaves_out(gaps: &[String], name: &str) -> String {
+    format!(
+        "its archive would leave out {}{}: `fleetq clean {name}` archives it anyway and says what it drops",
+        gaps.first().map_or("", String::as_str),
+        match gaps.len() {
+            0 | 1 => String::new(),
+            n => format!(" and {} more", n - 1),
+        }
     )
 }
 
@@ -1413,7 +1449,15 @@ fn evict(
             }
             // A cache someone pushed to is not something to delete and make again.
             if w.kind == Kind::Cache && !purge {
-                let foreign = archive::foreign_refs(path);
+                let foreign = match archive::foreign_refs(path) {
+                    Ok(foreign) => foreign,
+                    // Not known to be free of pushed work, so not something to delete.
+                    Err(e) => {
+                        return Ok(Err(format!(
+                            "{e:#}, so it may hold work pushed to it; --purge deletes it"
+                        )))
+                    }
+                };
                 if let Some(first) = foreign.first() {
                     return Ok(Err(format!(
                         "it holds {} refs fleetq did not write ({first}): work was pushed to it; \
@@ -1447,7 +1491,7 @@ fn evict(
                 mark_purged()?;
                 return Ok(Ok(purged(size + archives)));
             }
-            Ok(Ok(archive_lane(store, w, host)?))
+            archive_lane(store, w, host, policy.is_some())
         }
     }
 }

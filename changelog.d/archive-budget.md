@@ -7,3 +7,6 @@ oldest first, while the archives are over `archive_budget` (default `20GiB`). An
 archive goes only when someone purges it by name. When the budget is full of archives
 GC may not purge, it stops archiving lanes and says so. `archive_untracked_cap` sets how
 much untracked data an archive keeps (it was fixed at 64 MiB).
+An archive whose commits all came from the repository the job was sent from counts as
+holding no work, so commits you later rebase away or delete there can be gone once the
+archive is purged. Unpushed Git LFS objects are not detected.

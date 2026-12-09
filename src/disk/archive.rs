@@ -87,6 +87,9 @@ pub struct Manifest {
 
 fn git(dir: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
     let mut child = Command::new("git")
+        // Looking at a checkout must not take its index.lock to save a refreshed index:
+        // a check, a dry run included, would then get in the way of whoever works there.
+        .arg("--no-optional-locks")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -209,15 +212,25 @@ const ANCHOR_REFS: &str = "refs/fleetq-archive/";
 
 /// The refs in `cache` that fleetq did not write. A cache with such refs holds work that
 /// may exist nowhere else, so it is not something to delete and make again.
-pub fn foreign_refs(cache: &Path) -> Vec<String> {
-    git(cache, &["for-each-ref", "--format=%(refname)"], None)
-        .map(|out| {
-            lines(&out)
-                .into_iter()
-                .filter(|r| !r.starts_with(JOB_REFS) && !r.starts_with(ANCHOR_REFS))
-                .collect()
-        })
-        .unwrap_or_default()
+///
+/// When the refs of what looks like a repository cannot be read (a damaged packed-refs,
+/// git refusing the directory, no git at all) that is an error, not "none": the caller
+/// must keep the cache. Only a directory with no `HEAD`, `objects` or `refs` has no refs.
+pub fn foreign_refs(cache: &Path) -> Result<Vec<String>> {
+    match git(cache, &["for-each-ref", "--format=%(refname)"], None) {
+        Ok(out) => Ok(lines(&out)
+            .into_iter()
+            .filter(|r| !r.starts_with(JOB_REFS) && !r.starts_with(ANCHOR_REFS))
+            .collect()),
+        Err(e)
+            if ["HEAD", "objects", "refs"]
+                .iter()
+                .any(|p| cache.join(p).exists()) =>
+        {
+            Err(e.context("its refs could not be read"))
+        }
+        Err(_) => Ok(Vec::new()),
+    }
 }
 
 /// Whether every one of `tips` is a commit reachable from a job ref in `cache`: a commit
@@ -354,7 +367,8 @@ pub fn gaps(store: &Store, w: &Workspace, cap: u64, bulk: &[String]) -> Result<V
     .collect();
     if !lost.is_empty() && !cache_of(store, lane).is_some_and(|cache| covered(&cache, &lost)) {
         gaps.push(format!(
-            "{} commits reachable only from the reflog",
+            "{} commits reachable only from the reflog (this does not pass with time: GC \
+             never takes this lane)",
             lost.len()
         ));
     }
@@ -989,7 +1003,9 @@ mod tests {
     fn archive(h: &Host) -> serde_json::Value {
         let store = Store::new(&h.root).unwrap();
         let lane = store.load().unwrap().workspaces["demo/l1"].clone();
-        super::super::archive_lane(&store, &lane, &super::super::Policy::default()).unwrap()
+        super::super::archive_lane(&store, &lane, &super::super::Policy::default(), false)
+            .unwrap()
+            .unwrap()
     }
     fn restore_op(no_setup: bool) -> Op {
         Op::Restore {
@@ -1640,6 +1656,121 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_appears_after_gc_looked_at_the_lane_keeps_the_lane() {
+        let h = host();
+        let store = Store::new(&h.root).unwrap();
+        // GC's rules pass, and then, before the archive is made, something with no
+        // fleetq lock writes a file the archive will not hold.
+        let lane = h.lane.clone();
+        let passes_then_a_file_lands = move |_: &super::super::Registry, _: &Workspace| {
+            sh(
+                &lane,
+                "echo .env.local >> .git/info/exclude && echo TOKEN=1 > .env.local",
+            );
+            None
+        };
+        let outcome = super::super::evict(
+            &store,
+            &[],
+            "demo/l1",
+            false,
+            &super::super::Policy::default(),
+            true,
+            Some(&passes_then_a_file_lands),
+        )
+        .unwrap();
+        let reason = outcome.unwrap_err();
+        assert!(
+            reason.starts_with("its archive would leave out .env.local"),
+            "{reason}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(h.lane.join(".env.local")).unwrap(),
+            "TOKEN=1\n"
+        );
+        // The archive that was started is undone: no file, no refs, no record.
+        let mut left = BTreeSet::new();
+        files_under(&h.root, &h.root.join("archives"), &mut left);
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(archive_refs(&h), "");
+        let registry = store.load().unwrap();
+        assert!(registry.archives.is_empty());
+        assert_eq!(registry.workspaces["demo/l1"].state, State::Live);
+    }
+
+    #[test]
+    fn a_cache_whose_refs_cannot_be_read_is_spared() {
+        let h = host();
+        Store::new(&h.root)
+            .unwrap()
+            .update(|r| {
+                r.workspaces.insert(
+                    "cache/demo".into(),
+                    Workspace {
+                        name: "cache/demo".into(),
+                        kind: Kind::Cache,
+                        path: h.cache.to_string_lossy().into_owned(),
+                        setup: vec![],
+                        results: vec![],
+                        last_used_ms: 0,
+                        ..r.workspaces["demo/l1"].clone()
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+        std::fs::remove_dir_all(&h.lane).unwrap();
+        // The cache may hold a pushed branch; a damaged packed-refs hides whether it does.
+        std::fs::write(h.cache.join("packed-refs"), "this is not a ref line\n").unwrap();
+        assert!(foreign_refs(&h.cache).is_err());
+        let refused = call(&h.root, clean(&["cache/demo"], &[]));
+        let reason = refused["refused"][0]["reason"].as_str().unwrap();
+        assert!(
+            reason.starts_with("its refs could not be read") && reason.contains("--purge"),
+            "{refused}"
+        );
+        let run = run_gc(&h, 0, |_| {});
+        assert!(
+            spared_reason(&run).starts_with("its refs could not be read"),
+            "{run}"
+        );
+        assert!(h.cache.exists());
+        // A directory that is no repository at all has no refs to lose.
+        let plain = h.top.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(foreign_refs(&plain).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn looking_at_a_lane_does_not_rewrite_an_index() {
+        let h = host();
+        sh(
+            &h.lane,
+            "git init -q ../../sub && echo x > ../../sub/f && git -C ../../sub add f
+             git -C ../../sub commit -qm s
+             git -c protocol.file.allow=always submodule add -q \"$PWD/../../sub\" sub 2>/dev/null
+             git commit -qm 'add sub'",
+        );
+        let sub = h.lane.join("sub");
+        let index = sub.join(text(
+            git(&sub, &["rev-parse", "--git-path", "index"], None).unwrap(),
+        ));
+        // The file's time no longer matches the index: git would refresh the index, and
+        // write it back if it may take the lock.
+        let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
+        std::fs::write(sub.join("f"), "x\n").unwrap();
+        File::open(&index).unwrap().set_modified(long_ago).unwrap();
+        let store = Store::new(&h.root).unwrap();
+        let lane = store.load().unwrap().workspaces["demo/l1"].clone();
+        gaps(&store, &lane, UNTRACKED_CAP, &[]).unwrap();
+        assert_eq!(
+            std::fs::metadata(&index).unwrap().modified().unwrap(),
+            long_ago,
+            "the check wrote the submodule's index"
+        );
+    }
+
+    #[test]
     fn gc_archives_a_lane_whose_only_ignored_files_are_bulk_and_results() {
         let h = host();
         sh(
@@ -1875,7 +2006,8 @@ mod tests {
         // The registry cannot be read or written: what a full disk does to the update.
         std::fs::write(h.root.join(super::super::REGISTRY), "{").unwrap();
         assert!(
-            super::super::archive_lane(&store, &lane, &super::super::Policy::default()).is_err()
+            super::super::archive_lane(&store, &lane, &super::super::Policy::default(), false)
+                .is_err()
         );
         assert!(h.lane.join("notes dir/deep/plain text.txt").exists());
         let mut left = BTreeSet::new();

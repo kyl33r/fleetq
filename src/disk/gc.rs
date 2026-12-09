@@ -278,15 +278,8 @@ fn spares(
     // Last, since it asks git several questions: would the archive hold everything?
     if !w.kind.reproducible() {
         if let Ok(gaps) = archive::gaps(store, w, policy.untracked_cap, &policy.bulk) {
-            if let Some(first) = gaps.first() {
-                return Some(format!(
-                    "its archive would leave out {first}{}: `fleetq clean {}` archives it anyway and says what it drops",
-                    match gaps.len() {
-                        1 => String::new(),
-                        n => format!(" and {} more", n - 1),
-                    },
-                    w.name
-                ));
+            if !gaps.is_empty() {
+                return Some(leaves_out(&gaps, &w.name));
             }
         }
     }
@@ -1643,7 +1636,7 @@ this file when it is.
         let parent = lane.parent().unwrap();
         let locked = std::fs::Permissions::from_mode(0o555);
         std::fs::set_permissions(parent, locked).unwrap();
-        let failed = archive_lane(&f.store, &w, &policy());
+        let failed = archive_lane(&f.store, &w, &policy(), false);
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(failed.is_err());
         let now = f.store.load().unwrap().workspaces["demo/idle"].clone();

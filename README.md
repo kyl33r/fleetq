@@ -416,7 +416,17 @@ deleted, and GC purges an archive only when the archive holds nothing that exist
 else: no diff, no untracked or result files, and every commit it carries is reachable
 from a job's ref (`refs/fleetq/*`) in a repo cache on the host, which means the
 repository the job was sent from has it. A commit only the archive itself keeps in the
-cache, or that someone pushed there, does not count. Any other archive goes only when someone asks for it by name
+cache, or that someone pushed there, does not count.
+
+What this rule does not cover:
+
+- **Committed work you later discard at the source.** An archive whose commits are all
+  reachable from job refs counts as holding no work, because the repository the job
+  came from has them. If you later rebase or delete those commits there, they can be
+  gone for good once the archive is purged. That is committed work you discarded
+  yourself, never uncommitted work.
+- **Git LFS.** LFS objects that were committed in a lane but not pushed are not
+  detected. Any other archive goes only when someone asks for it by name
 (`fleetq clean <name> --purge`), whatever has happened to its lane since.
 
 - **Below the high-water mark** GC evicts workspaces until free disk is back above it:
@@ -440,10 +450,15 @@ cache, or that someone pushed there, does not count. Any other archive goes only
     `skip-worktree` or `assume-unchanged`, commits only the reflog reaches, or an ignored
     path that is not recognised bulk. Bulk is `node_modules`, `target`, `dist`, `build`,
     `.venv`, `.next`, the Python and JS tool caches, and the names in the host's
-    `archive_bulk`. `fleetq clean <name>` archives such a lane anyway and lists what it
-    drops;
+    `archive_bulk`. A bulk name matches a directory or file of that name at any depth
+    (`docs/build/` as well as `build/`), so name only what is never written by hand.
+    `fleetq clean <name>` archives such a lane anyway and lists what it drops. A gap
+    does not pass with time: a lane with commits only its reflog reaches (common for
+    an adopted lane left detached) is spared on every run, and freeing it takes
+    `fleetq clean <name>`;
   - a repo cache that holds refs fleetq did not write: someone pushed work to it from a
-    lane, so it cannot be made again. `fleetq clean <cache> --purge` deletes it.
+    lane, so it cannot be made again. A cache whose refs cannot be read is kept for the
+    same reason. `fleetq clean <cache> --purge` deletes either.
 - **It stops** when free disk is back above the mark, or when what it freed covers the
   shortfall measured at the start (free space does not always rise when files go).
 - **Archives.** An archive that holds no work goes when it is older than
