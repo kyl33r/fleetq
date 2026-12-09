@@ -3,15 +3,32 @@ on:
   push:
     branches: [main, 'feat/**', 'fix/**', 'refactor/**']
   pull_request:
+    # labeled/unlabeled rerun the changelog check when no-changelog is added or removed.
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
   # Pull requests share a group per branch (superseded runs cancel); each main push runs.
-  group: checks-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  # A label change runs only the changelog job, in its own group, so it never cancels the tests.
+  group: checks-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}-${{ endsWith(github.event.action, 'labeled') && 'label' || 'code' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  changelog:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: A user-visible change adds a changelog.d fragment
+        env:
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: scripts/changelog.sh check "$BASE_SHA" "$HEAD_SHA"
   test:
+    if: ${{ !endsWith(github.event.action, 'labeled') }}
     strategy:
       fail-fast: false
       matrix:
