@@ -40,6 +40,27 @@ npx skills add kyl33r/fleetq              # the agent skill
 login (launchd on macOS, a systemd user unit on Linux) and restarts if it exits. Execution
 hosts need only the binary (`npx fleetq --version` there, or a release download).
 
+### Install or upgrade the binary only
+
+`scripts/install.sh` installs a release binary without npm. It picks the bundle for the
+machine's OS and architecture, checks it against the release's `.sha256` and stops on a
+mismatch, then swaps the binary in with one rename. The old binary stays next to it as
+`fleetq.bak-<old version>`.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kyl33r/fleetq/main/scripts/install.sh | sh -s -- latest
+scripts/install.sh v0.1.6 --dest ~/om-work/fleetq/bin   # from a checkout, a pinned version
+```
+
+| Host | Command | Installs to |
+| --- | --- | --- |
+| Laptop (the coordinator) | `scripts/install.sh latest` | `~/.local/bin/fleetq` |
+| Mac mini | `scripts/install.sh latest` | `~/.local/bin/fleetq` |
+| emu | `scripts/install.sh latest --dest ~/om-work/fleetq/bin` | `~/om-work/fleetq/bin/fleetq` |
+
+On the coordinator, restart the daemon after the swap so it runs the new binary. To roll
+back, move `fleetq.bak-<old version>` over `fleetq`.
+
 ## Quickstart
 
 1. Install the binary from a [release](https://github.com/kyl33r/fleetq/releases)
@@ -431,8 +452,52 @@ The tables:
 
 `cargo build --release --locked`. CI runs `cargo fmt --check`, `clippy -D warnings`,
 unit tests, and the Python integration suites (`tests/*.py`) on macOS and Linux. A `v*`
-tag publishes release binaries for Linux x86_64/aarch64 and macOS aarch64 with
-checksums.
+tag publishes release binaries for Linux x86_64/aarch64 and macOS aarch64/x86_64, each
+with a `.sha256`, plus `SHA256SUMS`. The release notes are the version's `CHANGELOG.md`
+section.
+
+## Releasing
+
+Every user-visible change adds a fragment to `changelog.d/` ([format](changelog.d/README.md)).
+To release, on an up-to-date, clean `main`:
+
+```sh
+scripts/release.sh --dry-run 0.1.6   # shows the version bump, the CHANGELOG section and the git commands
+scripts/release.sh 0.1.6
+```
+
+The script refuses an empty `changelog.d`, a dirty tree, a tag that already exists here
+or on `origin`, a version not greater than `Cargo.toml`'s, and a branch other than `main`
+(`--branch` overrides it for testing). It sets the version in `Cargo.toml` and in
+`Cargo.lock`'s `fleetq` entry, rolls the fragments into `CHANGELOG.md` under
+`## v0.1.6 (<date>)`, commits `release: version 0.1.6`, tags `v0.1.6` and pushes `main`
+and the tag together. The tag starts `.github/workflows/release.yml`.
+
+When GitHub Actions cannot run (billing, an outage), build and publish the bundles from
+the hosts after the tag is pushed:
+
+```sh
+scripts/release.sh --local --dry-run 0.1.6   # prints each host's build script and the uploads
+scripts/release.sh --local 0.1.6
+```
+
+`--local` clones the tag from GitHub into a temporary directory on each host over ssh,
+checks the clone is the tagged commit, and builds the same bundles release.yml does
+(`fleetq-vX.Y.Z-<target>.tar.gz` with `fleetq`, `README.md` and `LICENSE`). It copies them
+back with `scp`, writes the `.sha256` files and `SHA256SUMS` into `dist/vX.Y.Z/`, and
+creates the GitHub release with the version's `CHANGELOG.md` section as notes, or replaces
+the assets of an existing one (`gh release upload --clobber`).
+
+| Target | Built on | How |
+| --- | --- | --- |
+| `aarch64-apple-darwin` | Mac mini (`FLEETQ_MAC_HOST`, default `kyler-mini`) | native `cargo` |
+| `x86_64-apple-darwin` | Mac mini | `rustup target add x86_64-apple-darwin`, then `cargo` |
+| `x86_64-unknown-linux-gnu` | emu (`FLEETQ_LINUX_HOST`, default `kyler@emu-box`) | `cargo` if installed, else rootless `podman` with `rust:1-bookworm` |
+| `aarch64-unknown-linux-gnu` | skipped | no arm64 Linux host; only release.yml builds it |
+
+The builds use plain ssh rather than `fleetq submit`. A job's output stays on the host
+under the queue's job directory, so `scp` would need its path anyway, and the release
+path should not depend on the coordinator daemon that the release is about to replace.
 
 ## License
 
