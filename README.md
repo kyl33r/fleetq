@@ -482,11 +482,11 @@ scripts/release.sh --local 0.1.6
 ```
 
 `--local` clones the tag from GitHub into a temporary directory on each host over ssh,
-checks the clone is the tagged commit, and builds the same bundles release.yml does
-(`fleetq-vX.Y.Z-<target>.tar.gz` with `fleetq`, `README.md` and `LICENSE`). It copies them
-back with `scp`, writes the `.sha256` files and `SHA256SUMS` into `dist/vX.Y.Z/`, and
+checks the clone is the tagged commit, and builds and packages each bundle with
+`scripts/package.sh`, the same script release.yml uses. The hosts build in parallel. The
+bundles and their `.sha256` files land in `dist/vX.Y.Z/` with `SHA256SUMS`, and the script
 creates the GitHub release with the version's `CHANGELOG.md` section as notes, or replaces
-the assets of an existing one (`gh release upload --clobber`).
+the assets of an existing one.
 
 | Target | Built on | How |
 | --- | --- | --- |
@@ -495,9 +495,8 @@ the assets of an existing one (`gh release upload --clobber`).
 | `x86_64-unknown-linux-gnu` | emu (`FLEETQ_LINUX_HOST`, default `kyler@emu-box`) | `cargo` if installed, else rootless `podman` with `rust:1-bookworm` |
 | `aarch64-unknown-linux-gnu` | skipped | no arm64 Linux host; only release.yml builds it |
 
-The builds use plain ssh rather than `fleetq submit`. A job's output stays on the host
-under the queue's job directory, so `scp` would need its path anyway, and the release
-path should not depend on the coordinator daemon that the release is about to replace.
+The builds use plain ssh rather than `fleetq submit`: the release path should not depend
+on the coordinator daemon it is about to replace.
 
 ## License
 

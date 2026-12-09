@@ -35,11 +35,7 @@ jobs:
           cargo +stable build --release --locked --target ${{ matrix.target }}
       - name: Package
         shell: bash
-        run: |
-          name=fleetq-${GITHUB_REF_NAME}-${{ matrix.target }}
-          mkdir "$name" && cp target/${{ matrix.target }}/release/fleetq README.md LICENSE "$name"/
-          tar czf "$name.tar.gz" "$name"
-          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+        run: scripts/package.sh ${{ matrix.target }} "$GITHUB_REF_NAME" .
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.target }}
@@ -59,12 +55,10 @@ jobs:
         run: |
           # The release body is this version's CHANGELOG.md section. A release tag without one
           # fails here; a prerelease (v1.2.3-rc.1) has no section of its own.
-          case "$GITHUB_REF_NAME" in
-            *-*) echo "Prerelease of ${GITHUB_REF_NAME%%-*}." > notes.md ;;
-            *) scripts/changelog.sh section "$GITHUB_REF_NAME" > notes.md ;;
-          esac
-          cat dist/fleetq-*.sha256 > dist/SHA256SUMS
           pre=; case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; esac
+          if [ -n "$pre" ]; then echo "Prerelease of ${GITHUB_REF_NAME%%-*}." > notes.md
+          else scripts/changelog.sh section "$GITHUB_REF_NAME" > notes.md; fi
+          cat dist/fleetq-*.sha256 > dist/SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
             --notes-file notes.md $pre dist/fleetq-*.tar.gz dist/fleetq-*.sha256 dist/SHA256SUMS
   npm:

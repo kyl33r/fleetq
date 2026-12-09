@@ -12,9 +12,10 @@ set -euo pipefail
 repo=kyl33r/fleetq
 mac_host=${FLEETQ_MAC_HOST:-kyler-mini}
 linux_host=${FLEETQ_LINUX_HOST:-kyler@emu-box}
-# Each bundle --local builds, and the host that builds it. aarch64-unknown-linux-gnu has no
-# arm64 Linux host here, so only release.yml builds it.
-local_targets="aarch64-apple-darwin:$mac_host x86_64-apple-darwin:$mac_host x86_64-unknown-linux-gnu:$linux_host"
+# The bundles --local builds on each host. aarch64-unknown-linux-gnu has no arm64 Linux host
+# here, so only release.yml builds it.
+mac_targets="aarch64-apple-darwin x86_64-apple-darwin"
+linux_targets="x86_64-unknown-linux-gnu"
 rust_image=docker.io/library/rust:1-bookworm
 
 die() { echo "release: $*" >&2; exit 1; }
@@ -51,7 +52,6 @@ version_gt() {
   return 1
 }
 
-# 0 when the tag is on origin, 2 when it is not, anything else when origin is unreachable.
 remote_tag() { git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; }
 
 cut_release() {
@@ -64,7 +64,7 @@ cut_release() {
   [[ -z $(git status --porcelain) ]] || add "the working tree is dirty"
   notes=$(scripts/changelog.sh render 2>&1) || add "${notes#changelog: }"
   ! git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null || add "tag $tag already exists locally"
-  remote_tag || rc=$?
+  remote_tag || rc=$? # 2: no such tag; any other failure: origin is unreachable
   case $rc in
     0) add "tag $tag already exists on origin" ;;
     2) ;;
@@ -104,8 +104,8 @@ cut_release() {
   ((dry_run)) || echo "release: pushed $tag; release.yml publishes it, or run scripts/release.sh --local $version"
 }
 
-# The script each build host runs: a clean clone of the tag, one build and one bundle per
-# target, the layout release.yml packages. Logs go to stderr; stdout is the work directory.
+# The script each build host runs: a clean clone of the tag, then a build and
+# scripts/package.sh per target. Logs go to stderr; stdout is the work directory.
 host_script() {
   local sha=$1 targets=$2 build
   cat <<EOF
@@ -118,64 +118,70 @@ cd "\$work/src"
 [ "\$(git rev-parse HEAD)" = '$sha' ] || { echo "clone of $tag is not $sha"; exit 1; }
 EOF
   for target in $targets; do
+    build="cargo build --release --locked --target $target"
     case $target in
-      *-apple-darwin) build="rustup target add $target && cargo build --release --locked --target $target" ;;
+      *-apple-darwin) build="rustup target add $target && $build" ;;
       # emu has no Rust toolchain; rootless podman supplies one without installing it.
-      *-linux-gnu) build="if command -v cargo >/dev/null; then cargo build --release --locked --target $target; \
-else podman run --rm -v \"\$PWD\":/src -v fleetq-cargo-registry:/usr/local/cargo/registry -w /src \
-$rust_image cargo build --release --locked --target $target; fi" ;;
+      *-linux-gnu) build="if command -v cargo >/dev/null; then $build; else podman run --rm -v \"\$PWD\":/src \
+-v fleetq-cargo-registry:/usr/local/cargo/registry -w /src $rust_image $build; fi" ;;
     esac
-    cat <<EOF
-$build
-name=fleetq-$tag-$target
-mkdir "\$work/\$name" && cp target/$target/release/fleetq README.md LICENSE "\$work/\$name/"
-tar -C "\$work" -czf "\$work/\$name.tar.gz" "\$name"
-EOF
+    # shellcheck disable=SC2016 # $work expands on the host
+    printf '%s\nscripts/package.sh %s %s "$work"\n' "$build" "$target" "$tag"
   done
-  # shellcheck disable=SC2016 # expands on the host
+  # shellcheck disable=SC2016
   echo 'echo "$work" >&3'
 }
 
+# Builds on one host and copies its bundles and their .sha256 files into $out.
+build_on() {
+  local host=$1 targets=$2 script work
+  script=$(host_script "$sha" "$targets")
+  if ((dry_run)); then
+    printf '\n== %s builds %s\n%s\n' "$host" "$targets" "$script"
+    work='<work dir>'
+  else
+    work=$(ssh -o BatchMode=yes "$host" "bash -c $(printf %q "$script")" | tail -1)
+    [[ -n $work ]] || die "$host printed no work directory"
+  fi
+  run scp -q "$host:$work/fleetq-$tag-*" "$out/"
+  run ssh -o BatchMode=yes "$host" rm -rf "$work"
+}
+
 build_local() {
-  local sha rc=0 out host targets entry work script notes files bundles
+  local rc=0 notes bundles mac linux
   sha=$(git ls-remote origin "refs/tags/$tag^{}" | cut -f1) || rc=$?
   if [[ -z $sha ]]; then
     ((dry_run)) || die "tag $tag is not on origin (exit $rc); push it first"
     echo "release: $tag is not on origin yet; a real run refuses here" >&2
-    sha='<sha of origin/'"$tag"'>'
+    sha="<sha of origin/$tag>"
   fi
   out=${FLEETQ_RELEASE_OUT:-$PWD/dist/$tag}
   run mkdir -p "$out"
-  for host in $mac_host $linux_host; do
-    targets=
-    for entry in $local_targets; do [[ ${entry#*:} == "$host" ]] && targets+="${entry%%:*} "; done
-    script=$(host_script "$sha" "$targets")
-    if ((dry_run)); then
-      printf '\n== %s builds %s\n%s\n' "$host" "$targets" "$script"
-      work='<work dir>'
-    else
-      echo "== $host builds $targets" >&2
-      work=$(ssh -o BatchMode=yes "$host" "bash -c $(printf %q "$script")" | tail -1)
-      [[ -n $work ]] || die "$host printed no work directory"
-    fi
-    for target in $targets; do run scp -q "$host:$work/fleetq-$tag-$target.tar.gz" "$out/"; done
-    run ssh -o BatchMode=yes "$host" rm -rf "$work"
-  done
-  ((dry_run)) && { echo "would checksum $out/*.tar.gz into .sha256 files and SHA256SUMS"; return 0; }
-
-  (cd "$out" && for f in fleetq-"$tag"-*.tar.gz; do shasum -a 256 "$f" >"$f.sha256"; done &&
-    cat fleetq-"$tag"-*.tar.gz.sha256 >SHA256SUMS)
-  notes=$(CHANGELOG=<(git show "$tag:CHANGELOG.md") scripts/changelog.sh section "$tag")
-  printf '%s\n' "$notes" >"$out/notes.md"
-  bundles=("$out"/fleetq-"$tag"-*.tar.gz)
-  files=("${bundles[@]}" "$out"/fleetq-"$tag"-*.tar.gz.sha256 "$out/SHA256SUMS")
-  if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
-    gh release upload "$tag" --repo "$repo" --clobber "${files[@]}"
-  else
-    gh release create "$tag" --repo "$repo" --title "$tag" --notes-file "$out/notes.md" "${files[@]}"
+  if ((dry_run)); then
+    build_on "$mac_host" "$mac_targets"
+    build_on "$linux_host" "$linux_targets"
+    echo "would write $out/SHA256SUMS and create or update the $tag release"
+    return 0
   fi
-  echo "release: uploaded ${#bundles[@]} bundles to $tag" \
-    "(aarch64-unknown-linux-gnu is built only by release.yml)"
+
+  # The hosts build in parallel; each one logs to $out/<host>.log.
+  build_on "$mac_host" "$mac_targets" >"$out/$mac_host.log" 2>&1 &
+  mac=$!
+  build_on "$linux_host" "$linux_targets" >"$out/$linux_host.log" 2>&1 &
+  linux=$!
+  wait "$mac" || die "the $mac_host build failed; see $out/$mac_host.log"
+  wait "$linux" || die "the $linux_host build failed; see $out/$linux_host.log"
+
+  (cd "$out" && cat fleetq-"$tag"-*.tar.gz.sha256 >SHA256SUMS)
+  notes=$(CHANGELOG=<(git show "$tag:CHANGELOG.md") scripts/changelog.sh section "$tag")
+  bundles=("$out"/fleetq-"$tag"-*.tar.gz)
+  if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
+    gh release upload "$tag" --repo "$repo" --clobber "${bundles[@]}" "$out"/*.sha256 "$out/SHA256SUMS"
+  else
+    gh release create "$tag" --repo "$repo" --title "$tag" --notes "$notes" \
+      "${bundles[@]}" "$out"/*.sha256 "$out/SHA256SUMS"
+  fi
+  echo "release: uploaded ${#bundles[@]} bundles to $tag"
 }
 
 case $mode in

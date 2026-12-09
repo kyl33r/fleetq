@@ -57,10 +57,7 @@ elif curl -fsSL -o "$tmp/SHA256SUMS" "$base/SHA256SUMS" 2>/dev/null; then
 else
   die "$version publishes no checksum for $asset"
 fi
-case $expected in
-  *[!0-9a-f]*) die "malformed checksum for $asset: '$expected'" ;;
-esac
-[ ${#expected} -eq 64 ] || die "no checksum for $asset in $version"
+printf '%s\n' "$expected" | grep -Eqx '[0-9a-f]{64}' || die "no valid checksum for $asset in $version (got '$expected')"
 actual=$(sha256 "$tmp/$asset")
 [ "$actual" = "$expected" ] || die "checksum mismatch for $asset: expected $expected, got $actual"
 echo "install: $asset sha256 $actual ok"
