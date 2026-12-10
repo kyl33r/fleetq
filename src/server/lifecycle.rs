@@ -3,6 +3,10 @@
 use super::*;
 
 const GIB: f64 = (1u64 << 30) as f64;
+/// How long the retry of an attempt whose connection was lost waits: the host's
+/// supervisor notices the dead connection and ends the old run in that time.
+const LOST_LINK_DELAY: Duration = Duration::from_secs(90);
+const LOST_LINK_DELAY_SEAM: &str = "FLEETQ_LOST_LINK_DELAY_MS";
 
 impl Server {
     pub(super) fn reap(&mut self) -> Result<()> {
@@ -44,6 +48,7 @@ impl Server {
                         r.log_truncated = [stdout_truncated, stderr_truncated];
                     }
                     RunnerEvent::Paused { paused, seq } => confirmations.push((paused, seq)),
+                    RunnerEvent::Alive => {}
                 }
             }
             let exited = r.child.try_wait()?;
@@ -235,6 +240,13 @@ impl Server {
             std::fs::rename(&dir, &kept)
                 .with_context(|| format!("keep attempt directory {}", kept.display()))?;
         }
+        // Its directory on a remote host may still be there, and after a lost
+        // connection the run itself may be: the retry starts later, elsewhere.
+        j.memory.killed_on.push(j.host.clone());
+        j.not_before_ms = outcome.link_lost.then(|| {
+            let delay = native::window(LOST_LINK_DELAY_SEAM, LOST_LINK_DELAY);
+            self.now().saturating_add(delay.as_millis() as u64)
+        });
         j.history.push(AttemptRecord {
             attempt: j.attempt,
             state: outcome.state,

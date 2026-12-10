@@ -1029,6 +1029,42 @@ mod tests {
     }
 
     #[test]
+    fn a_retry_runs_in_its_own_directory_and_waits_after_a_lost_connection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = server(tmp.path());
+        s.cfg.hosts[0].ssh = Some("box-host".into());
+        probe(&s, 10 * G, Pressure::Normal);
+        let i = queue(&mut s, "a", G);
+        start_next(&mut s);
+        // A watchdog kill: the retry may start at once, in the next directory.
+        let mut killed = Outcome::interrupted("queue wall-clock limit exceeded");
+        killed.state = JobState::TimedOut;
+        s.requeue(i, killed, G).unwrap();
+        assert_eq!(s.jobs[i].memory.killed_on, [Some("box".to_string())]);
+        assert_eq!(s.jobs[i].not_before_ms, None);
+        assert_eq!(start_next(&mut s).as_deref(), Some("a"));
+        assert_eq!(
+            super::super::workspaces::held_on(&s.jobs, &s.cfg.hosts[0]),
+            ["job/a", "job/a.rerun-1"]
+        );
+        // A lost connection: the old run may still be ending on the host, so the next
+        // one waits 90 s. Dispatch passes the job over until then.
+        let before = s.now();
+        let mut lost = Outcome::interrupted("connection to box lost");
+        lost.state = JobState::Stalled;
+        lost.link_lost = true;
+        s.requeue(i, lost, G).unwrap();
+        let wait_until = s.jobs[i].not_before_ms.unwrap();
+        assert!((before + 90_000..=s.now() + 90_000).contains(&wait_until));
+        let hosts = s.host_views();
+        assert_eq!(s.pipeline().next(&s.jobs, &hosts, wait_until - 1), None);
+        let placed = s.pipeline().next(&s.jobs, &hosts, wait_until).unwrap();
+        s.place(placed.index, &hosts[placed.host]).unwrap();
+        assert_eq!(s.jobs[i].not_before_ms, None);
+        assert_eq!(s.jobs[i].memory.killed_on.len(), 2);
+    }
+
+    #[test]
     fn a_requeued_job_is_first_for_a_time_only() {
         let tmp = tempfile::tempdir().unwrap();
         let mut s = server(tmp.path());

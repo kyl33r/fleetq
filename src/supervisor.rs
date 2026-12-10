@@ -51,8 +51,24 @@ impl Output {
     }
 }
 
+/// How often a supervisor says that it is alive.
+const KEEPALIVE: Duration = Duration::from_secs(5);
+/// Say so from now until the process ends. A supervisor is silent for minutes at a
+/// time with nothing wrong: waiting for a held workspace before the job starts,
+/// removing a tree, running end hooks. Whoever reads the events must be able to tell
+/// that silence from a dead connection.
+fn keep_alive() {
+    std::thread::spawn(|| loop {
+        let line = b"{\"event\":\"alive\"}\n";
+        // Far below PIPE_BUF: written whole, or not at all when the pipe is full.
+        unsafe { libc::write(1, line.as_ptr().cast(), line.len()) };
+        std::thread::sleep(KEEPALIVE);
+    });
+}
+
 pub fn run(dir: &Path) -> Result<()> {
     native::initialize_supervisor()?;
+    keep_alive();
     let spec: RunSpec = serde_json::from_slice(&std::fs::read(dir.join("spec.json"))?)?;
     // Parent persists our identity before opening the launch gate. EOF before G means no launch.
     let mut gate = [0u8; 1];
@@ -173,10 +189,11 @@ fn hold(dir: &Path, relay: bool, tree: &mut ProcessTree, seq: Option<u8>) -> Res
 }
 
 /// A remote job's helper sends a heartbeat (`H`) every few seconds. Once one has been
-/// seen, this long without any control byte means the daemon side is gone: its ssh can
-/// stay open for many minutes after the machine behind it slept, and a paused job
-/// would sit stopped on the host all that time. A daemon that sends no heartbeat (an
-/// older one, or the local daemon over its own pipe) is never judged this way.
+/// seen, this long without any control byte means the daemon side has gone quiet: its
+/// machine sleeps, say, with ssh still open. A job a memory pool paused would sit
+/// stopped on the host all that time, so it is resumed. Nothing is killed for it: the
+/// daemon may be back in a minute, and a daemon that is gone for good closes the
+/// control pipe, which ends the job as it always did.
 const HEARTBEAT_LOSS: Duration = Duration::from_secs(60);
 pub const HEARTBEAT_LOSS_SEAM: &str = "FLEETQ_HEARTBEAT_LOSS_MS";
 /// `heard`: when the last control byte came, once a heartbeat has been seen.
@@ -535,6 +552,7 @@ fn execute(dir: &Path, spec: &RunSpec) -> Result<Outcome> {
         stderr_truncated: err.truncated,
         stats,
         requeue: false,
+        link_lost: false,
         paused_ms,
     })
 }
@@ -631,14 +649,12 @@ fn monitor(
                 reason.get_or_insert((JobState::MonitoringFailed, e.to_string()));
             }
         }
-        if daemon_lost(heard, raw, heartbeat_loss) {
-            reason.get_or_insert((
-                JobState::Interrupted,
-                format!(
-                    "no word from the daemon for {} s: its connection is taken for lost",
-                    heartbeat_loss.as_secs()
-                ),
-            ));
+        if daemon_lost(heard, raw, heartbeat_loss) && wish.seq.is_some() {
+            eprintln!(
+                "fleetq: no word from the daemon for {} s; resuming the paused job",
+                heartbeat_loss.as_secs()
+            );
+            wish = PauseWish::default();
         }
         if elapsed >= Duration::from_millis(spec.timeout_ms) {
             reason.get_or_insert((JobState::TimedOut, "queue wall-clock limit exceeded".into()));

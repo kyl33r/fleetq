@@ -129,7 +129,7 @@ impl Server {
 /// of each job placed there (the commit is synced into the cache before the host's
 /// supervisor holds anything), and on this machine the directory of every job whose logs
 /// and results the daemon still serves.
-fn held_on(jobs: &[Job], h: &crate::hosts::HostConfig) -> Vec<String> {
+pub(super) fn held_on(jobs: &[Job], h: &crate::hosts::HostConfig) -> Vec<String> {
     jobs.iter()
         .flat_map(|j| {
             let here = j.active() && j.host.as_ref() == Some(&h.name);
@@ -150,7 +150,7 @@ fn held_on(jobs: &[Job], h: &crate::hosts::HostConfig) -> Vec<String> {
                 killed
                     .filter(|(host, _)| host.as_ref() == Some(&h.name))
                     .map(|(_, n)| n)
-                    .chain(ran_here.then_some(j.memory.pool_requeues))
+                    .chain(ran_here.then_some(j.memory.killed_on.len() as u32))
                     .collect()
             };
             let dirs = runs
@@ -374,6 +374,7 @@ mod tests {
             }),
             helper_pid: None,
             helper_token: None,
+            not_before_ms: None,
             memory: Default::default(),
         }
     }

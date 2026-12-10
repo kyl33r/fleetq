@@ -213,6 +213,7 @@ impl Server {
                 failed_in: None,
                 lane: plan.lane.clone(),
             }),
+            not_before_ms: None,
             memory: crate::memory::JobMemory {
                 requested_mode: opts.memory_mode,
                 declared,

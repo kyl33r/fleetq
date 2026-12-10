@@ -48,9 +48,10 @@ pub fn read_paused(local_dir: &Path) -> Option<(bool, Option<u8>)> {
     serde_json::from_slice(&std::fs::read(local_dir.join(REMOTE_PAUSED)).ok()?).ok()
 }
 
-/// A run's directory on its host, under the host's `root`. A run that follows a kill by
-/// the memory pool gets a directory of its own: the killed run's may still be there,
-/// with logs that never came back and a supervisor that is still cleaning up.
+/// A run's directory on its host, under the host's `root`. A run that follows a killed
+/// one (a retry after a watchdog kill or a lost connection, a rerun after a kill by the
+/// memory pool) gets a directory of its own: the killed run's may still be there, with
+/// logs that never came back and a supervisor that is still cleaning up.
 pub fn remote_dir(root: &str, id: &str, rerun: u32) -> String {
     format!("{root}/jobs/{}", run_dir_name(id, rerun))
 }
@@ -71,7 +72,7 @@ pub fn read_stats(local_dir: &Path) -> Option<crate::model::Stats> {
 /// Keep the host supervisor's samples and pause confirmations where the local
 /// supervisor reads them. Draining the events also keeps the remote supervisor from
 /// blocking on a full pipe.
-fn relay_events(events: impl Read, local_dir: &Path, heard: &dyn Fn()) {
+fn relay_events(events: impl Read, local_dir: &Path, heard: &dyn Fn(bool)) {
     // Replaced often and never needed after a crash: no fsync.
     let keep = |name: &str, value: Vec<u8>| {
         let temp = local_dir.join(format!("{name}.tmp"));
@@ -81,8 +82,9 @@ fn relay_events(events: impl Read, local_dir: &Path, heard: &dyn Fn()) {
     };
     for line in std::io::BufRead::split(std::io::BufReader::new(events), b'\n') {
         let Ok(line) = line else { return };
-        heard();
-        match serde_json::from_slice(&line) {
+        let event = serde_json::from_slice(&line);
+        heard(matches!(event, Ok(crate::model::RunnerEvent::Alive)));
+        match event {
             Ok(crate::model::RunnerEvent::Sample { stats, .. }) => {
                 keep(REMOTE_STATS, serde_json::to_vec(&stats).unwrap_or_default())
             }
@@ -98,9 +100,9 @@ fn relay_events(events: impl Read, local_dir: &Path, heard: &dyn Fn()) {
 /// How long a short remote command (prepare, fetch, hook, remove) may take in all.
 const SSH_LIMIT: Duration = Duration::from_secs(120);
 /// How long the upload of a commit bundle may take.
-const UPLOAD_LIMIT: Duration = Duration::from_secs(1800);
-/// The host's supervisor reports a sample twice a second. This long without any event
-/// means the connection is gone, whatever ssh itself believes.
+const UPLOAD_LIMIT: Duration = Duration::from_secs(7200);
+/// A supervisor that sends keepalives sends one every 5 s. This long without any event
+/// from such a supervisor means the connection is gone, whatever ssh itself believes.
 const LINK_SILENCE: Duration = Duration::from_secs(60);
 pub const LINK_SILENCE_SEAM: &str = "FLEETQ_LINK_SILENCE_MS";
 /// How often the helper tells the host's supervisor that the daemon side is alive.
@@ -334,14 +336,13 @@ fn run_job(host: &HostConfig, mut spec: RunSpec, local_dir: &Path) -> Result<i32
 
     // From here on use the absolute directory: the supervisor starts the job in its own cwd.
     let rdir = abs_dir.to_string();
-    let tails = [Stream::Stdout, Stream::Stderr].map(|s| Tail::start(host, &rdir, s));
-    let outcome = supervise(host, &rdir, local_dir);
-    let offsets = tails.map(|t| t.map_or(0, Tail::stop));
+    let (outcome, offsets) = supervise(host, &rdir, local_dir);
     if let Ok(Link::Lost(silence)) = &outcome {
         // The host cannot be asked for the result. The attempt ends here, as one the
         // watchdog may retry; the job's directory stays on the host with its logs.
         let lost = crate::model::Outcome {
             state: crate::model::JobState::Stalled,
+            link_lost: true,
             ..crate::model::Outcome::interrupted(&format!(
                 "connection to {} lost: no word from its supervisor for {} s; the job is stopped there once the host notices",
                 host.name,
@@ -549,6 +550,36 @@ fn run_end_hooks(host: &HostConfig, spec: &RunSpec) {
     }
 }
 
+/// What the helper knows of the link to the host's supervisor.
+struct LinkWatch {
+    heard: Instant,
+    /// The supervisor has sent any event: it is up, and its logs can be followed.
+    spoken: bool,
+    /// The supervisor has sent a keepalive, so it sends one every few seconds and its
+    /// silence means something. A supervisor that never did (an older fleetq, or one
+    /// that has not got to its first line) is not judged by silence: it is quiet for
+    /// minutes while it waits for a workspace or runs end hooks.
+    keeps_alive: bool,
+}
+impl LinkWatch {
+    fn event(&mut self, alive: bool) {
+        self.heard = Instant::now();
+        self.spoken = true;
+        self.keeps_alive |= alive;
+    }
+    fn lost(&self, silence: Duration) -> bool {
+        self.keeps_alive && self.heard.elapsed() >= silence
+    }
+    /// One turn of the helper's loop, `gap` after the turn before. The loop turns ten
+    /// times a second. If it did not, this process was not running (stopped, or
+    /// starved), and what it missed says nothing of the link: the window starts again.
+    fn turn(&mut self, gap: Duration) {
+        if gap >= Duration::from_secs(5) {
+            self.heard = Instant::now();
+        }
+    }
+}
+
 /// How the session with the host's supervisor ended.
 enum Link {
     /// The supervisor exited: its result is on the host.
@@ -560,7 +591,19 @@ enum Link {
 /// Start the remote supervisor and keep its control channel until it exits. A local
 /// SIGTERM/SIGINT/SIGHUP becomes a remote cancellation; the local supervisor's pause
 /// request (`PAUSE_REQUEST`) becomes a remote pause, and its removal a resume.
-fn supervise(host: &HostConfig, rdir: &str, local_dir: &Path) -> Result<Link> {
+fn supervise(host: &HostConfig, rdir: &str, local_dir: &Path) -> (Result<Link>, [u64; 2]) {
+    let mut tails: Option<[Option<Tail>; 2]> = None;
+    let link = supervise_session(host, rdir, local_dir, &mut tails);
+    let offsets = tails.map_or([0, 0], |t| t.map(|t| t.map_or(0, Tail::stop)));
+    (link, offsets)
+}
+
+fn supervise_session(
+    host: &HostConfig,
+    rdir: &str,
+    local_dir: &Path,
+    tails: &mut Option<[Option<Tail>; 2]>,
+) -> Result<Link> {
     let stop = Arc::new(AtomicBool::new(false));
     for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         signal_hook::flag::register(sig, stop.clone())?;
@@ -580,17 +623,21 @@ fn supervise(host: &HostConfig, rdir: &str, local_dir: &Path) -> Result<Link> {
     // daemon side from the start, not from five seconds in.
     control.write_all(b"GH")?;
     let stats_dir = local_dir.to_path_buf();
-    let heard = Arc::new(Mutex::new(Instant::now()));
-    let last = heard.clone();
+    let watch = Arc::new(Mutex::new(LinkWatch {
+        heard: Instant::now(),
+        spoken: false,
+        keeps_alive: false,
+    }));
+    let seen = watch.clone();
     std::thread::spawn(move || {
-        relay_events(events, &stats_dir, &|| {
-            if let Ok(mut at) = last.lock() {
-                *at = Instant::now();
+        relay_events(events, &stats_dir, &|alive| {
+            if let Ok(mut watch) = seen.lock() {
+                watch.event(alive);
             }
         })
     });
     let silence = crate::native::window(LINK_SILENCE_SEAM, LINK_SILENCE);
-    let mut beat = Instant::now();
+    let (mut beat, mut turn) = (Instant::now(), Instant::now());
     let pause_request = local_dir.join(PAUSE_REQUEST);
     // The request number the host was last told to pause under; None: to run.
     let mut told: Option<u8> = None;
@@ -605,14 +652,25 @@ fn supervise(host: &HostConfig, rdir: &str, local_dir: &Path) -> Result<Link> {
             }
             return Ok(Link::Ended);
         }
+        let (spoken, lost) = {
+            let mut watch = watch.lock().unwrap_or_else(|e| e.into_inner());
+            watch.turn(turn.elapsed());
+            (watch.spoken, watch.lost(silence))
+        };
+        turn = Instant::now();
+        // The log followers are two more ssh sessions. They start once the supervisor
+        // has spoken, so a job's connections do not all arrive at sshd at once.
+        if spoken && tails.is_none() {
+            *tails = Some([Stream::Stdout, Stream::Stderr].map(|s| Tail::start(host, rdir, s)));
+        }
         // The supervisor loop only sees ssh exit, and ssh can outlive its connection
         // by many minutes (a laptop that slept, a network that changed).
-        if heard.lock().is_ok_and(|at| at.elapsed() >= silence) && cancelled_at.is_none() {
+        if lost && cancelled_at.is_none() {
             let _ = child.kill();
             let _ = child.wait();
             return Ok(Link::Lost(silence));
         }
-        // The host's supervisor ends a job whose daemon side has gone quiet.
+        // A job the pool paused is resumed on its host when these stop.
         if beat.elapsed() >= HEARTBEAT {
             beat = Instant::now();
             let _ = control.write_all(b"H");
@@ -790,18 +848,20 @@ mod tests {
             sample(700)
         );
         assert_eq!(read_paused(dir.path()), None);
-        let heard = std::cell::Cell::new(0);
-        relay_events(events.as_bytes(), dir.path(), &|| {
-            heard.set(heard.get() + 1)
+        let heard = std::cell::RefCell::new(Vec::new());
+        let events = format!("{events}{{\"event\":\"alive\"}}\n");
+        relay_events(events.as_bytes(), dir.path(), &|alive| {
+            heard.borrow_mut().push(alive)
         });
-        // Every line from the host is a sign of life, whatever it says.
-        assert_eq!(heard.get(), 4);
+        // Every line from the host is a sign of life; only a keepalive says that the
+        // host will keep sending them.
+        assert_eq!(*heard.borrow(), [false, false, false, false, true]);
         assert_eq!(read_stats(dir.path()).unwrap().footprint_bytes, 700);
         assert_eq!(read_paused(dir.path()), None);
         relay_events(
             "{\"event\":\"paused\",\"paused\":true,\"seq\":7}\n".as_bytes(),
             dir.path(),
-            &|| {},
+            &|_| {},
         );
         assert_eq!(read_paused(dir.path()), Some((true, Some(7))));
     }
@@ -828,6 +888,31 @@ mod tests {
         let big = vec![7u8; 1 << 20];
         let out = finish_within(echo, Some(big.clone()), Duration::from_secs(20)).unwrap();
         assert!(out.status.success() && out.stdout == big);
+    }
+
+    #[test]
+    fn only_a_host_that_sends_keepalives_is_judged_by_its_silence() {
+        let long_ago = Instant::now() - Duration::from_secs(120);
+        let mut watch = LinkWatch {
+            heard: long_ago,
+            spoken: false,
+            keeps_alive: false,
+        };
+        // Never spoke: waiting for a workspace, or an older fleetq. Not judged.
+        assert!(!watch.lost(Duration::from_secs(60)));
+        // Spoke, but without keepalives (an older fleetq): not judged either.
+        watch.event(false);
+        watch.heard = long_ago;
+        assert!(watch.spoken && !watch.lost(Duration::from_secs(60)));
+        watch.event(true);
+        assert!(!watch.lost(Duration::from_secs(60)));
+        watch.heard = long_ago;
+        assert!(watch.lost(Duration::from_secs(60)));
+        // The helper itself stood still for a while: that silence was its own.
+        watch.turn(Duration::from_millis(100));
+        assert!(watch.lost(Duration::from_secs(60)));
+        watch.turn(Duration::from_secs(6));
+        assert!(!watch.lost(Duration::from_secs(60)));
     }
 
     #[test]

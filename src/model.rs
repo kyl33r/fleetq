@@ -205,6 +205,10 @@ pub struct Outcome {
     /// The job never started (a clean or restore held its workspace): queue it again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub requeue: bool,
+    /// The attempt ended because the connection to its host was lost. The job may still
+    /// be ending there, so its retry waits a while and uses a directory of its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub link_lost: bool,
     /// Time a memory pool held the job stopped. It is not part of `elapsed_ms`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub paused_ms: u64,
@@ -228,6 +232,7 @@ impl Outcome {
             stderr_truncated: false,
             stats: Stats::default(),
             requeue: false,
+            link_lost: false,
             paused_ms: 0,
         }
     }
@@ -286,6 +291,10 @@ pub struct Job {
     /// Set for intent-level checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<CheckMeta>,
+    /// A queued job is not started before this time: the retry of an attempt whose
+    /// connection was lost gives the old run time to end on its host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before_ms: Option<u64>,
     /// Memory mode, expected peak and what a shared pool did to the job.
     #[serde(default)]
     pub memory: crate::memory::JobMemory,
@@ -380,6 +389,10 @@ impl Job {
     }
     pub fn queued(&self) -> bool {
         self.state == JobState::Queued
+    }
+    /// Queued, and not told to wait any longer.
+    pub fn ready(&self, now_ms: u64) -> bool {
+        self.queued() && self.not_before_ms.is_none_or(|t| now_ms >= t)
     }
     pub fn kind(&self) -> &str {
         self.kind.as_deref().unwrap_or("run")
@@ -486,6 +499,9 @@ pub enum RunnerEvent {
         stdout_truncated: bool,
         stderr_truncated: bool,
     },
+    /// The supervisor is alive. Sent every few seconds from before the launch gate to
+    /// after the end hooks, which is when it has nothing else to say.
+    Alive,
     /// The job's tree is stopped for a memory pool (true), or runs again (false).
     Paused {
         paused: bool,

@@ -26,10 +26,25 @@ supervisor.stdin.close()
 sys.exit(supervisor.wait())
 """
 
-# Stands for a host behind a dead connection: its supervisor runs, but no event of it
-# comes back, as when ssh stays open after the network under it is gone.
-MUTE_FLEETQ = """#!/bin/sh
-if [ "$1" = __supervise ]; then exec "{bin}" "$@" > /dev/null; fi
+# Stands for a host behind a connection that dies: its supervisor runs on, but after
+# three seconds no event of it comes back, as when ssh stays open over a dead network.
+MUTE_FLEETQ = """#!/usr/bin/env python3
+import os, subprocess, sys, time
+if sys.argv[1] != "__supervise":
+    os.execv("{bin}", ["{bin}"] + sys.argv[1:])
+supervisor = subprocess.Popen(["{bin}"] + sys.argv[1:], stdout=subprocess.PIPE)
+started = time.monotonic()
+for line in supervisor.stdout:
+    if time.monotonic() - started < 3:
+        sys.stdout.buffer.write(line)
+        sys.stdout.buffer.flush()
+sys.exit(supervisor.wait())
+"""
+
+# Stands for a host that is busy before its supervisor's first line for longer than the
+# silence window, as one that waits for a held workspace.
+SLOW_FLEETQ = """#!/bin/sh
+if [ "$1" = __supervise ]; then sleep 12; fi
 exec "{bin}" "$@"
 """
 
@@ -53,6 +68,23 @@ name = "mute"
 max_load = 1000
 ssh = "mute-host"
 bin = "{mute}"
+[[hosts]]
+name = "slow"
+max_load = 1000
+ssh = "slow-host"
+bin = "{slow}"
+[[hosts.hooks]]
+name = "slow-end-a"
+when = {{ labels = "slow" }}
+on_end = 'sleep 6'
+[[hosts.hooks]]
+name = "slow-end-b"
+when = {{ labels = "slow" }}
+on_end = 'sleep 6'
+[[rules]]
+name = "slow-only"
+when = {{ labels = "slow" }}
+require = {{ host = "slow" }}
 [[rules]]
 name = "mute-only"
 when = {{ labels = "mute" }}
@@ -247,36 +279,73 @@ def remote_pools(f, remote):
     print("PASS: a host that cannot pause is noticed, and its job is never shown as paused", flush=True)
 
 
-def lost_links(f):
-    # No event from the host for the silence window (60 s; 6 s in this test): the helper
-    # gives the connection up long before the job's 60 s limit, and the attempt ends as
-    # one the watchdog retries.
+def quiet_hosts(f, remote):
+    # A host is silent for longer than the window (9 s here) with nothing wrong: 12 s
+    # before its supervisor's first line, and 12 s of end hooks after the job. Neither
+    # is a lost connection: the job runs once and succeeds.
+    job = f.submit(["/bin/echo", "ran once"], timeout=60000, memory=16 * MIB, labels=["slow"])
+    # The job's log followers are two more connections. They are opened only once the
+    # supervisor has spoken, so a job's connections do not all reach sshd at once.
+    def opened(what):
+        log = remote / "connections.log"
+        return [line for line in log.read_text().splitlines() if job["id"] in line and what in line]
+    f.until("the supervisor's connection is opened", lambda: opened("__supervise"))
+    time.sleep(3)
+    assert not opened("tail -c"), opened("tail -c")
+    result = f.wait(job, timeout=60)
+    assert len(opened("tail -c")) >= 2, opened("")
+    assert result["state"] == "succeeded" and result["attempt"] == 1 and "history" not in result, result
+    assert f.logs(job) == b"ran once\n"
+    print("PASS: a host that is quiet before its first line and during end hooks is not taken for lost", flush=True)
+
+
+def lost_links(f, remote):
+    # A host that sent keepalives goes silent for the window (60 s; 9 s in this test):
+    # the helper gives the connection up long before the job's 60 s limit, and the
+    # attempt ends as one the watchdog retries. The retry waits (90 s; 3 s here) and
+    # runs in a directory of its own, beside the lost attempt's with its logs.
     started = time.monotonic()
     job, _ = f.ticker("unheard", labels=["mute"])
     f.until("the lost connection ends the attempt", lambda: f.status(job).get("history"), timeout=40)
     assert time.monotonic() - started < 45
-    first = f.status(job)["history"][0]
-    assert first["state"] == "stalled" and "connection to mute lost: no word from its supervisor for 6 s" in first["message"], first
+    lost = f.status(job)
+    first = lost["history"][0]
+    assert first["state"] == "stalled" and "connection to mute lost: no word from its supervisor for 9 s" in first["message"], first
+    assert lost["state"] == "queued" and lost["not_before_ms"] >= first["finished_at_ms"] + 3000, lost
+    f.wait(job, "running", timeout=30)
+    jobs = remote / "mute-host" / ".local/state/fleetq-remote/jobs"
+    f.until("the retry has a directory of its own", (jobs / (job["id"] + ".rerun-1") / "stdout").exists)
+    assert (jobs / job["id"] / "stdout").exists(), list(jobs.iterdir())
     f.rpc("cancel", id=job["id"])
     f.wait(job, timeout=30)
-    print("PASS: a connection with no word from the host is given up, and the attempt retried", flush=True)
+    print("PASS: a connection gone silent is given up; the retry waits and keeps the lost attempt's directory", flush=True)
 
 
 def lost_helper(f):
-    # The daemon's machine sleeps: the helper stops, and with it the heartbeats it sends
-    # the host every 5 s. The host's supervisor ends the job after its window (60 s; 8 s
-    # in this test) without waiting for the connection to close.
+    # The daemon's machine sleeps while a job is paused: the helper stops, and with it
+    # the heartbeats it sends the host every 5 s. After its window (60 s; 8 s in this
+    # test) the host's supervisor lets the paused job run again. It kills nothing.
+    keeper, _ = f.ticker("awake", labels=["far"])
     job, counter = f.ticker("orphan", labels=["far"])
+    f.set_facts(950)
+    f.until("the remote job is paused", lambda: f.paused(job))
+    f.until("the remote tree stops", lambda: not advancing(counter))
     helper = subprocess.run(["pgrep", "-f", f"__remote .*{job['id']}"], capture_output=True, text=True).stdout.split()
     assert len(helper) == 1, helper
     os.kill(int(helper[0]), signal.SIGSTOP)
     try:
-        f.until("the host ends the job it no longer hears a daemon for", lambda: not advancing(counter, within=3), timeout=40)
+        f.until("the host resumes the job it no longer hears a daemon for", lambda: advancing(counter), timeout=40)
     finally:
         os.kill(int(helper[0]), signal.SIGCONT)
-    f.rpc("cancel", id=job["id"])
-    f.wait(job, timeout=30)
-    print("PASS: a host ends a job whose helper stopped sending heartbeats", flush=True)
+    # The helper was stopped for longer than the silence window. That is no lost
+    # connection either: the job is still the same attempt.
+    time.sleep(3)
+    assert f.status(job)["state"] == "running" and "history" not in f.status(job), f.status(job)
+    f.set_facts(100)
+    for done in [job, keeper]:
+        f.rpc("cancel", id=done["id"])
+        f.wait(done, timeout=30)
+    print("PASS: a host resumes a paused job whose helper stopped sending heartbeats", flush=True)
 
 
 def supervised(tmp, name, script):
@@ -291,37 +360,31 @@ def supervised(tmp, name, script):
 
 
 def lost_daemon():
-    # The helper's heartbeats stop while the job is paused (the daemon's machine slept).
-    # After the window (60 s; 2 s in this test) the host's supervisor ends the job
-    # itself: the stopped tree is killed, not left stopped until sshd notices.
-    with tempfile.TemporaryDirectory(prefix="jq-beat-", dir="/tmp") as tmp:
-        marker = f"heartbeat-{uuid.uuid4()}"
-        supervisor, job = supervised(tmp, "left", f": {marker}; sleep 50")
-        try:
-            for byte, then in [(b"G", .3), (b"H", .2), (b"P1", .5), (b"H", 0)]:
-                supervisor.stdin.write(byte)
-                supervisor.stdin.flush()
-                time.sleep(then)
-            supervisor.wait(timeout=10)
-        finally:
-            supervisor.kill()
-        result = json.loads((job / "result.json").read_text())
-        assert result["state"] == "interrupted" and "no word from the daemon for 2 s" in result["message"], result
-        assert subprocess.run(["pgrep", "-f", marker], capture_output=True).returncode == 1, "the paused tree was left behind"
-        # A daemon that never sends a heartbeat (an older one) is not judged: its paused
-        # job stays paused, and runs on when it is resumed.
-        supervisor, job = supervised(tmp, "old-daemon", "sleep 1")
-        try:
-            for byte, then in [(b"G", .3), (b"P1", 4), (b"R", 0)]:
-                assert supervisor.poll() is None, "the job of a daemon without heartbeats was ended"
-                supervisor.stdin.write(byte)
-                supervisor.stdin.flush()
-                time.sleep(then)
-            supervisor.wait(timeout=10)
-        finally:
-            supervisor.kill()
-        assert json.loads((job / "result.json").read_text())["state"] == "succeeded"
-    print("PASS: a paused job whose daemon went quiet is ended on its host; an older daemon's is not", flush=True)
+    # The helper's heartbeats stop (the daemon's machine slept) for longer than the
+    # window (60 s; 2 s in this test). A paused job is resumed and finishes; a running
+    # job is left alone. Nothing is killed: the daemon may be back in a minute.
+    def run(name, script, control):
+        with tempfile.TemporaryDirectory(prefix="jq-beat-", dir="/tmp") as tmp:
+            supervisor, job = supervised(tmp, name, script)
+            try:
+                for byte, then in control:
+                    assert supervisor.poll() is None, f"{name}: the job was ended"
+                    supervisor.stdin.write(byte)
+                    supervisor.stdin.flush()
+                    time.sleep(then)
+                supervisor.wait(timeout=15)
+            finally:
+                supervisor.kill()
+            return json.loads((job / "result.json").read_text())
+    paused = run("paused", "sleep 1", [(b"G", .3), (b"H", .2), (b"P1", 0)])
+    assert paused["state"] == "succeeded" and 1500 <= paused["paused_ms"] < 6000, paused
+    running = run("running", "sleep 4", [(b"G", .3), (b"H", 0)])
+    assert running["state"] == "succeeded" and running.get("paused_ms", 0) == 0, running
+    # A daemon that never sends a heartbeat (an older one) is not judged: its paused
+    # job stays paused until it is resumed.
+    old = run("old-daemon", "sleep 1", [(b"G", .3), (b"P1", 5), (b"R", 0)])
+    assert old["state"] == "succeeded" and old["paused_ms"] >= 4500, old
+    print("PASS: a paused job whose daemon went quiet is resumed, a running one left alone, an older daemon's kept paused", flush=True)
 
 
 if __name__ == "__main__":
@@ -334,21 +397,24 @@ if __name__ == "__main__":
     old.write_text(OLD_FLEETQ.format(bin=BIN))
     mute = tmp / "bin" / "fleetq-unheard"
     mute.write_text(MUTE_FLEETQ.format(bin=BIN))
-    for script in [ssh, old, mute]:
+    slow = tmp / "bin" / "fleetq-slow"
+    slow.write_text(SLOW_FLEETQ.format(bin=BIN))
+    for script in [ssh, old, mute, slow]:
         script.chmod(script.stat().st_mode | stat.S_IXUSR)
     os.environ["PATH"] = f"{tmp / 'bin'}:{os.environ['PATH']}"
     lost_daemon()
-    Fixture.extra_env = dict(FLEETQ_LINK_SILENCE_MS="6000", FLEETQ_HEARTBEAT_LOSS_MS="8000")
+    Fixture.extra_env = dict(FLEETQ_LINK_SILENCE_MS="9000", FLEETQ_HEARTBEAT_LOSS_MS="8000", FLEETQ_LOST_LINK_DELAY_MS="3000")
     fixture = Fixture()
     try:
         memory_modes(fixture)
         fixture.set_facts(100)
-        fixture.configure(extra=REMOTE_HOSTS.format(bin=BIN, old=old, mute=mute), queues='["2s", "10s", "60s"]', cap="1GiB", attempts=2)
+        fixture.configure(extra=REMOTE_HOSTS.format(bin=BIN, old=old, mute=mute, slow=slow), queues='["2s", "10s", "60s"]', cap="1GiB", attempts=2)
         fixture.rpc("reload")
         fixture.until("the remote pools are measured", lambda: all(h["pool"]["used_bytes"] == 100 * MIB for h in fixture.rpc("queues")["hosts"] if h["pool"]))
         remote_pools(fixture, remote)
         lost_helper(fixture)
-        lost_links(fixture)
+        quiet_hosts(fixture, remote)
+        lost_links(fixture, remote)
     except BaseException:
         print((fixture.root / "server.log").read_text(), file=sys.stderr)
         raise

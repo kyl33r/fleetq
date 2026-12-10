@@ -340,13 +340,31 @@ A host without `ssh` is the local machine. For a remote host fleetq:
 4. copies the logs and result back.
 
 A dropped connection interrupts the remote job, and the remote supervisor cleans up its
-own process tree. Neither side waits for ssh to notice: the helper gives the connection
-up after 60 s without a word from the host and ends the attempt as `stalled`
-("connection to <host> lost"), which is retried like any watchdog kill; the host's
-supervisor ends the job after 60 s without the helper's heartbeat. The job's
-long-lived ssh sessions use a connection of their own (`ControlMaster=no`), whatever
-the ssh configuration says. `ssh_options` (for example `ControlMaster=auto`,
-`ControlPersist=10m`) still lets the short commands around a job reuse a connection.
+own process tree. ssh can stay open for many minutes over a connection that is gone (the
+daemon's machine slept, the network changed), so each side also watches the other:
+
+- A host's supervisor reports that it is alive every 5 s, from before the job starts
+  to after its end hooks. Once the helper has seen one such report, 60 s without any
+  word from the host is a lost connection: the attempt ends as `stalled` ("connection
+  to <host> lost") and is retried like any watchdog kill, after 90 s. A host that has
+  never sent the report (fleetq v0.1.7 or older, or a supervisor that has not started)
+  is not judged this way.
+- The helper sends the host a heartbeat every 5 s. When they stop for 60 s, a job that
+  a memory pool had paused there is resumed. Nothing is killed for it: a job ends on a
+  lost daemon when the connection closes, as before.
+
+Every run after a killed one (a retry, or a rerun after a kill by a memory pool) has a
+directory of its own on the host, `jobs/<id>.rerun-<n>`, so it never meets an earlier
+run that is still ending or overwrites its logs.
+
+A job holds three or four ssh connections to its host: its supervisor, two log
+followers that start once the supervisor has spoken, and a dispatch holder when hooks
+ask for one. These use connections of their own (`ControlMaster=no`), whatever the ssh
+configuration says, so sshd's `MaxStartups` (default `10:30:100`) limits how many jobs
+can start on a host at the same moment; raise it on a host with many runners.
+`ssh_options` (for example `ControlMaster=auto`, `ControlPersist=10m`) still lets the
+short commands around a job reuse a connection. Each of those has a limit of 120 s,
+and the upload of a commit bundle 2 h.
 
 ### Host hooks
 

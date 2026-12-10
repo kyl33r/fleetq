@@ -16,6 +16,8 @@ while [ $# -gt 1 ]; do
   case "$1" in -o) shift 2 ;; -*) shift ;; *) dest="$1"; shift; break ;; esac
 done
 HOME="{remote}/$dest"; export HOME; mkdir -p "$HOME"; cd "$HOME"
+# Each connection, in the order sshd would see them.
+echo "$dest $*" >> "{remote}/connections.log"
 exec /bin/sh -c "$*"
 """
 

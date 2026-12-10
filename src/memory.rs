@@ -92,7 +92,8 @@ pub struct JobMemory {
     /// Killed by the pool and queued again: it starts before every other queued job.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub front: bool,
-    /// The host of each run the pool killed, in order: run `n` left its directory there.
+    /// The host of each earlier run that was killed, by the pool or by the watchdog, in
+    /// order. Run `n` had its own directory there, which may still hold its logs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub killed_on: Vec<Option<String>>,
     /// How often the pool killed and requeued this job. These are not attempts.

@@ -8,6 +8,7 @@ import concurrent.futures
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import socket
 import sqlite3
@@ -182,6 +183,24 @@ def supervisor_freezes_clocks():
     print("PASS: a paused job's clocks are frozen", flush=True)
 
 
+def supervisor_says_it_is_alive():
+    # A supervisor says so from its first moment, before the launch gate and whatever
+    # it is busy with: here it is never even told to start its job.
+    with tempfile.TemporaryDirectory(prefix="jq-alive-", dir="/tmp") as tmp:
+        spec = dict(id="quiet", context=dict(command=dict(kind="exec", argv=["/usr/bin/true"]), cwd=tmp, env={}, umask=None), timeout_ms=1000, memory_bytes=1 << 30, monitor_ms=20, log_cap_bytes=1024)
+        (Path(tmp) / "spec.json").write_text(json.dumps(spec))
+        supervisor = subprocess.Popen([str(BIN), "__supervise", tmp], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        try:
+            ready, _, _ = select.select([supervisor.stdout], [], [], 5)
+            assert ready, "no word from a supervisor that waits at its gate"
+            assert json.loads(supervisor.stdout.readline()) == {"event": "alive"}
+            supervisor.stdin.close()
+            supervisor.wait(timeout=10)
+        finally:
+            supervisor.kill()
+    print("PASS: a supervisor reports that it is alive before its job starts", flush=True)
+
+
 def release_build_has_no_test_seam():
     # FLEETQ_FACTS_OVERRIDE exists only in a build with the test-seams feature.
     with tempfile.TemporaryDirectory(prefix="jq-seam-", dir="/tmp") as tmp:
@@ -309,6 +328,7 @@ def test(f):
     f.rpc("reload")
 
     supervisor_freezes_clocks()
+    supervisor_says_it_is_alive()
     release_build_has_no_test_seam()
     a_root_that_stops_itself(f)
 
