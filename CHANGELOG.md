@@ -1,5 +1,57 @@
 # Changelog
 
+## v0.1.8 (2026-12-10)
+
+### Added
+
+- **`memory_mode = "shared"` lets a host's jobs share one measured memory pool instead of each reserving its declared size.**
+  A job starts when measured use, the growth still expected of running jobs and its own
+  expected peak fit under the pool's high-water mark. Set it at the top level, per host
+  or per job (`--memory-mode`, MCP `memory_mode`), with `pool`, `headroom`,
+  `high_water`, `low_water` and `critical` per host. `reserved` stays the default.
+  `fleetq queues` and `fleetq explain` show the pool figures.
+- **At its critical mark a shared memory pool kills the newest restartable job and queues it again first.**
+  The kill counts as no attempt, and the job waits for room for the peak it reached. A
+  job submitted with `--no-retry`, one that carries credentials, and one labelled `push`,
+  `credentials` or `no-restart` is never killed by the pool, only paused. The third kill
+  of one job fails it with a hint to resubmit. `kill_requeue = false` on a host turns the
+  kill off.
+- **A shared memory pool pauses jobs at its high-water mark and resumes them at its low-water mark.**
+  The newest, lowest-priority job is stopped in place, local or remote, and its timeout,
+  stall and elapsed clocks stop with it. Paused jobs resume before any queued job starts,
+  and no pause lasts longer than the host's `max_pause` (default `10m`). `fleetq status`
+  says `paused (pool at 93% of 28.0 GiB, since 14:02)` once the job's supervisor confirms
+  the pause. On macOS the kernel's memory pressure level triggers a pause too.
+
+### Changed
+
+- **`fleetq status` of a running remote job shows the memory sampled on its host.**
+  Until the job finished, it showed the footprint of the local ssh helper instead.
+
+### Fixed
+
+- **A remote job whose ssh connection died no longer hangs until its timeout.**
+  ssh can stay open for many minutes over a dead connection. A host's supervisor now
+  tells the job's helper every 5 s that it is alive, and once the helper has seen that,
+  60 s without a word ends the job as `stalled` with "connection to <host> lost after
+  60 s of silence". The job is not retried automatically, in any memory mode: the run may
+  still be going on the host, so check there and resubmit. For jobs on a host with fleetq
+  v0.1.7 or older nothing changes, because such a host never sends the report.
+  Also for every remote job: a retry after a watchdog kill runs in its own directory on
+  the host (`jobs/<id>.rerun-<n>`) and no longer reuses `jobs/<id>`; the job's long-lived
+  ssh sessions use a connection of their own, whatever `ControlMaster` the ssh
+  configuration sets; and each short remote command has a limit of 120 s, the bundle
+  upload 2 h.
+- **A job that a memory pool paused on a remote host is resumed when its daemon goes quiet.**
+  The helper sends the host's supervisor a heartbeat every 5 s. After 60 s without one a
+  paused job runs again, where before it stayed stopped until sshd noticed the dead
+  connection. No job is killed for a quiet daemon, so a job outside a pool is not
+  affected.
+- **On macOS a job whose main process stops itself now ends as `timed_out` with its processes killed.**
+  macOS reports a stopped process as an exited one. fleetq believed it, could not reap the
+  process at the timeout, ended the job as `monitoring_failed` and left the stopped
+  process behind.
+
 ## v0.1.7 (2026-12-09)
 
 ### Added
