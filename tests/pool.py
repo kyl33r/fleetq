@@ -5,7 +5,7 @@ is too old to pause. Host memory and pressure come from FLEETQ_FACTS_OVERRIDE, s
 binary must be built with the test-seams feature:
   cargo build --release --features test-seams --target-dir target/seams
 Run: python3 tests/pool.py target/seams/release/fleetq"""
-import json, os, stat, subprocess, sys, tempfile, time, uuid
+import json, os, signal, stat, subprocess, sys, tempfile, time, uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -26,6 +26,13 @@ supervisor.stdin.close()
 sys.exit(supervisor.wait())
 """
 
+# Stands for a host behind a dead connection: its supervisor runs, but no event of it
+# comes back, as when ssh stays open after the network under it is gone.
+MUTE_FLEETQ = """#!/bin/sh
+if [ "$1" = __supervise ]; then exec "{bin}" "$@" > /dev/null; fi
+exec "{bin}" "$@"
+"""
+
 REMOTE_HOSTS = """
 [[hosts]]
 name = "far"
@@ -41,6 +48,15 @@ ssh = "old-host"
 bin = "{old}"
 memory_mode = "shared"
 pool = "1000MiB"
+[[hosts]]
+name = "mute"
+max_load = 1000
+ssh = "mute-host"
+bin = "{mute}"
+[[rules]]
+name = "mute-only"
+when = {{ labels = "mute" }}
+require = {{ host = "mute" }}
 [[rules]]
 name = "old-only"
 when = {{ labels = "old" }}
@@ -231,6 +247,83 @@ def remote_pools(f, remote):
     print("PASS: a host that cannot pause is noticed, and its job is never shown as paused", flush=True)
 
 
+def lost_links(f):
+    # No event from the host for the silence window (60 s; 6 s in this test): the helper
+    # gives the connection up long before the job's 60 s limit, and the attempt ends as
+    # one the watchdog retries.
+    started = time.monotonic()
+    job, _ = f.ticker("unheard", labels=["mute"])
+    f.until("the lost connection ends the attempt", lambda: f.status(job).get("history"), timeout=40)
+    assert time.monotonic() - started < 45
+    first = f.status(job)["history"][0]
+    assert first["state"] == "stalled" and "connection to mute lost: no word from its supervisor for 6 s" in first["message"], first
+    f.rpc("cancel", id=job["id"])
+    f.wait(job, timeout=30)
+    print("PASS: a connection with no word from the host is given up, and the attempt retried", flush=True)
+
+
+def lost_helper(f):
+    # The daemon's machine sleeps: the helper stops, and with it the heartbeats it sends
+    # the host every 5 s. The host's supervisor ends the job after its window (60 s; 8 s
+    # in this test) without waiting for the connection to close.
+    job, counter = f.ticker("orphan", labels=["far"])
+    helper = subprocess.run(["pgrep", "-f", f"__remote .*{job['id']}"], capture_output=True, text=True).stdout.split()
+    assert len(helper) == 1, helper
+    os.kill(int(helper[0]), signal.SIGSTOP)
+    try:
+        f.until("the host ends the job it no longer hears a daemon for", lambda: not advancing(counter, within=3), timeout=40)
+    finally:
+        os.kill(int(helper[0]), signal.SIGCONT)
+    f.rpc("cancel", id=job["id"])
+    f.wait(job, timeout=30)
+    print("PASS: a host ends a job whose helper stopped sending heartbeats", flush=True)
+
+
+def supervised(tmp, name, script):
+    """A job under a supervisor of its own, as on a host: (supervisor, its directory)."""
+    job = Path(tmp) / name
+    job.mkdir()
+    spec = dict(id=name, context=dict(command=dict(kind="shell", command=script, shell="/bin/sh"), cwd=str(job), env={}, umask=None), timeout_ms=60000, memory_bytes=1 << 30, monitor_ms=20, log_cap_bytes=1024)
+    (job / "spec.json").write_text(json.dumps(spec))
+    env = dict(os.environ, FLEETQ_HEARTBEAT_LOSS_MS="2000")
+    supervisor = subprocess.Popen([str(BIN), "__supervise", str(job)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, env=env)
+    return supervisor, job
+
+
+def lost_daemon():
+    # The helper's heartbeats stop while the job is paused (the daemon's machine slept).
+    # After the window (60 s; 2 s in this test) the host's supervisor ends the job
+    # itself: the stopped tree is killed, not left stopped until sshd notices.
+    with tempfile.TemporaryDirectory(prefix="jq-beat-", dir="/tmp") as tmp:
+        marker = f"heartbeat-{uuid.uuid4()}"
+        supervisor, job = supervised(tmp, "left", f": {marker}; sleep 50")
+        try:
+            for byte, then in [(b"G", .3), (b"H", .2), (b"P1", .5), (b"H", 0)]:
+                supervisor.stdin.write(byte)
+                supervisor.stdin.flush()
+                time.sleep(then)
+            supervisor.wait(timeout=10)
+        finally:
+            supervisor.kill()
+        result = json.loads((job / "result.json").read_text())
+        assert result["state"] == "interrupted" and "no word from the daemon for 2 s" in result["message"], result
+        assert subprocess.run(["pgrep", "-f", marker], capture_output=True).returncode == 1, "the paused tree was left behind"
+        # A daemon that never sends a heartbeat (an older one) is not judged: its paused
+        # job stays paused, and runs on when it is resumed.
+        supervisor, job = supervised(tmp, "old-daemon", "sleep 1")
+        try:
+            for byte, then in [(b"G", .3), (b"P1", 4), (b"R", 0)]:
+                assert supervisor.poll() is None, "the job of a daemon without heartbeats was ended"
+                supervisor.stdin.write(byte)
+                supervisor.stdin.flush()
+                time.sleep(then)
+            supervisor.wait(timeout=10)
+        finally:
+            supervisor.kill()
+        assert json.loads((job / "result.json").read_text())["state"] == "succeeded"
+    print("PASS: a paused job whose daemon went quiet is ended on its host; an older daemon's is not", flush=True)
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="jq-pool-", dir="/tmp")).resolve()
     remote = tmp / "remote"
@@ -239,17 +332,23 @@ if __name__ == "__main__":
     ssh.write_text(FAKE_SSH.format(remote=remote))
     old = tmp / "bin" / "fleetq-without-pause"
     old.write_text(OLD_FLEETQ.format(bin=BIN))
-    for script in [ssh, old]:
+    mute = tmp / "bin" / "fleetq-unheard"
+    mute.write_text(MUTE_FLEETQ.format(bin=BIN))
+    for script in [ssh, old, mute]:
         script.chmod(script.stat().st_mode | stat.S_IXUSR)
     os.environ["PATH"] = f"{tmp / 'bin'}:{os.environ['PATH']}"
+    lost_daemon()
+    Fixture.extra_env = dict(FLEETQ_LINK_SILENCE_MS="6000", FLEETQ_HEARTBEAT_LOSS_MS="8000")
     fixture = Fixture()
     try:
         memory_modes(fixture)
         fixture.set_facts(100)
-        fixture.configure(extra=REMOTE_HOSTS.format(bin=BIN, old=old), queues='["2s", "10s", "60s"]', cap="1GiB", attempts=2)
+        fixture.configure(extra=REMOTE_HOSTS.format(bin=BIN, old=old, mute=mute), queues='["2s", "10s", "60s"]', cap="1GiB", attempts=2)
         fixture.rpc("reload")
-        fixture.until("the remote pools are measured", lambda: all(h["pool"]["used_bytes"] == 100 * MIB for h in fixture.rpc("queues")["hosts"]))
+        fixture.until("the remote pools are measured", lambda: all(h["pool"]["used_bytes"] == 100 * MIB for h in fixture.rpc("queues")["hosts"] if h["pool"]))
         remote_pools(fixture, remote)
+        lost_helper(fixture)
+        lost_links(fixture)
     except BaseException:
         print((fixture.root / "server.log").read_text(), file=sys.stderr)
         raise

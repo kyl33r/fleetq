@@ -140,15 +140,21 @@ fn held_on(jobs: &[Job], h: &crate::hosts::HostConfig) -> Vec<String> {
             // A finished job's directory on its host is kept on purpose when its logs
             // could not be fetched: it stays as long as the daemon knows the job.
             let ran_here = j.host.as_ref() == Some(&h.name);
-            // On a remote host each run after a kill by the memory pool has a directory
-            // of its own, beside the killed runs' directories.
-            let reruns = if ran_here && !h.is_local() {
-                j.memory.pool_requeues
+            // This machine keeps one directory per job. On a remote host each run has
+            // its own: the current one, and that of every run the memory pool killed
+            // there, which stays with its logs when a later run went to another host.
+            let runs: Vec<u32> = if h.is_local() {
+                vec![0]
             } else {
-                0
+                let killed = j.memory.killed_on.iter().zip(0u32..);
+                killed
+                    .filter(|(host, _)| host.as_ref() == Some(&h.name))
+                    .map(|(_, n)| n)
+                    .chain(ran_here.then_some(j.memory.pool_requeues))
+                    .collect()
             };
-            let dirs = (0..=reruns)
-                .filter(|_| ran_here || h.is_local())
+            let dirs = runs
+                .into_iter()
                 .map(|n| crate::disk::job_name(&crate::remote::run_dir_name(&j.id, n)));
             lane.into_iter()
                 .chain(cache)
@@ -394,10 +400,16 @@ mod tests {
         // is held under that name, with the killed run's directory beside it.
         let mut rerun = check_job("run", JobState::Running, Some("mini"), None);
         rerun.memory.pool_requeues = 2;
+        rerun.memory.killed_on = vec![Some("mini".into()), Some("emu".into())];
         let held = held_on(std::slice::from_ref(&rerun), &mini);
+        assert_eq!(held[held.len() - 2..], ["job/run", "job/run.rerun-2"]);
+        // The second run was killed on another host: its directory there is held too,
+        // though the job runs here now.
+        let mut emu = crate::hosts::HostConfig::local("emu", 1);
+        emu.ssh = Some("emu-host".into());
         assert_eq!(
-            held[held.len() - 3..],
-            ["job/run", "job/run.rerun-1", "job/run.rerun-2"]
+            held_on(std::slice::from_ref(&rerun), &emu),
+            ["job/run.rerun-1"]
         );
         assert_eq!(held_on(&[rerun], &here), ["job/run"]);
     }

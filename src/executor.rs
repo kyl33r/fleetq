@@ -48,7 +48,15 @@ impl Executor for Ssh {
             .into_string()
             .map_err(|_| anyhow::anyhow!("non-UTF8 executable path"))?;
         // The helper needs only what ssh needs from the daemon's own environment.
-        let env = ["PATH", "HOME", "USER", "LOGNAME", "SSH_AUTH_SOCK", "LANG"]
+        let mut names = vec!["PATH", "HOME", "USER", "LOGNAME", "SSH_AUTH_SOCK", "LANG"];
+        // The liveness windows a test shortens are read by the helper and by the host.
+        if cfg!(feature = "test-seams") {
+            names.extend([
+                crate::remote::LINK_SILENCE_SEAM,
+                crate::supervisor::HEARTBEAT_LOSS_SEAM,
+            ]);
+        }
+        let env = names
             .iter()
             .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
             .collect();

@@ -340,8 +340,13 @@ A host without `ssh` is the local machine. For a remote host fleetq:
 4. copies the logs and result back.
 
 A dropped connection interrupts the remote job, and the remote supervisor cleans up its
-own process tree. Use `ssh_options` (for example `ControlMaster=auto`, `ControlPersist=10m`)
-to reuse connections.
+own process tree. Neither side waits for ssh to notice: the helper gives the connection
+up after 60 s without a word from the host and ends the attempt as `stalled`
+("connection to <host> lost"), which is retried like any watchdog kill; the host's
+supervisor ends the job after 60 s without the helper's heartbeat. The job's
+long-lived ssh sessions use a connection of their own (`ControlMaster=no`), whatever
+the ssh configuration says. `ssh_options` (for example `ControlMaster=auto`,
+`ControlPersist=10m`) still lets the short commands around a job reuse a connection.
 
 ### Host hooks
 

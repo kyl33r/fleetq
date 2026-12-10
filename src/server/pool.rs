@@ -456,7 +456,7 @@ impl Server {
             .map_or(crate::hosts::DEFAULT_MAX_PAUSE_MS, |h| h.max_pause_ms())
             .saturating_mul(memory::PAUSE_BUDGET_FACTOR);
         self.clear_launch_files(&j.id);
-        j.host = None;
+        j.memory.killed_on.push(j.host.take());
         j.state = JobState::Queued;
         j.started_at_ms = None;
         j.stats = Stats::default();
@@ -850,6 +850,8 @@ mod tests {
             (JobState::Queued, 1, 0)
         );
         assert_eq!((j.memory.pool_requeues, j.memory.front), (1, true));
+        // Where the killed run left its directory is remembered.
+        assert_eq!(j.memory.killed_on, [Some("box".to_string())]);
         assert_eq!(j.memory.paused, None);
         assert_eq!(j.memory.expected_bytes, Some(6 * G));
 

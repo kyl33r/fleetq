@@ -172,6 +172,18 @@ fn hold(dir: &Path, relay: bool, tree: &mut ProcessTree, seq: Option<u8>) -> Res
     Ok(())
 }
 
+/// A remote job's helper sends a heartbeat (`H`) every few seconds. Once one has been
+/// seen, this long without any control byte means the daemon side is gone: its ssh can
+/// stay open for many minutes after the machine behind it slept, and a paused job
+/// would sit stopped on the host all that time. A daemon that sends no heartbeat (an
+/// older one, or the local daemon over its own pipe) is never judged this way.
+const HEARTBEAT_LOSS: Duration = Duration::from_secs(60);
+pub const HEARTBEAT_LOSS_SEAM: &str = "FLEETQ_HEARTBEAT_LOSS_MS";
+/// `heard`: when the last control byte came, once a heartbeat has been seen.
+fn daemon_lost(heard: Option<Duration>, raw: Duration, window: Duration) -> bool {
+    heard.is_some_and(|at| raw.saturating_sub(at) >= window)
+}
+
 /// How long a pause or resume that fails is tried again before the run is given up:
 /// one failed read of the process table must not end a job.
 const HOLD_RETRY: Duration = Duration::from_secs(10);
@@ -573,6 +585,8 @@ fn monitor(
     let mut next_sample = Duration::ZERO;
     let mut next_report = Duration::ZERO;
     let mut wish = PauseWish::default();
+    let mut heard: Option<Duration> = None;
+    let heartbeat_loss = native::window(HEARTBEAT_LOSS_SEAM, HEARTBEAT_LOSS);
     // The request the tree is held under (None: it runs), and what was last confirmed.
     let mut applied: Option<u8> = None;
     let mut confirmed: (bool, Option<u8>) = (false, None);
@@ -604,6 +618,9 @@ fn monitor(
                     ));
                 }
                 wish.feed(bytes);
+                if heard.is_some() || bytes.contains(&b'H') {
+                    heard = Some(raw);
+                }
             }
             Err(e)
                 if matches!(
@@ -613,6 +630,15 @@ fn monitor(
             Err(e) => {
                 reason.get_or_insert((JobState::MonitoringFailed, e.to_string()));
             }
+        }
+        if daemon_lost(heard, raw, heartbeat_loss) {
+            reason.get_or_insert((
+                JobState::Interrupted,
+                format!(
+                    "no word from the daemon for {} s: its connection is taken for lost",
+                    heartbeat_loss.as_secs()
+                ),
+            ));
         }
         if elapsed >= Duration::from_millis(spec.timeout_ms) {
             reason.get_or_insert((JobState::TimedOut, "queue wall-clock limit exceeded".into()));
@@ -884,6 +910,21 @@ mod tests {
         p.set(false, secs(100));
         p.set(true, secs(110));
         assert_eq!(p.running(secs(130)), secs(70));
+    }
+
+    #[test]
+    fn a_daemon_is_lost_only_after_it_sent_a_heartbeat_and_then_went_quiet() {
+        let secs = Duration::from_secs;
+        // No heartbeat ever: an older daemon, or the local one. Never judged.
+        assert!(!daemon_lost(None, secs(10_000), secs(60)));
+        assert!(!daemon_lost(Some(secs(100)), secs(159), secs(60)));
+        assert!(daemon_lost(Some(secs(100)), secs(160), secs(60)));
+        // A heartbeat is not a pause request, and does not end one.
+        let mut wish = PauseWish::default();
+        wish.feed(b"P3H");
+        assert_eq!(wish.seq, Some(3));
+        wish.feed(b"HPH4");
+        assert_eq!(wish.seq, Some(3));
     }
 
     #[test]

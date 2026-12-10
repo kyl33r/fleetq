@@ -25,6 +25,9 @@ TICKER = "import sys,time\nn=0\nwhile True:\n n+=1\n open(sys.argv[1],'w').write
 
 
 class Fixture:
+    # More environment for the daemon: the windows a test-seams build lets a test shorten.
+    extra_env = {}
+
     def __init__(self):
         self.temp = tempfile.TemporaryDirectory(prefix="jq-", dir="/tmp")
         self.root = Path(self.temp.name).resolve()
@@ -58,7 +61,7 @@ FLEETQ_TEST_OVERRIDE = "server"
 ''')
 
     def start(self):
-        env = dict(os.environ, FLEETQ_FACTS_OVERRIDE=str(self.facts))
+        env = dict(os.environ, FLEETQ_FACTS_OVERRIDE=str(self.facts), **self.extra_env)
         self.process = subprocess.Popen([str(BIN), "--socket", str(self.sock), "server", "--config", str(self.config), "--state-dir", "state"], cwd=self.root, stdout=self.log, stderr=self.log, env=env)
         deadline = time.monotonic() + 8
         last_error = None

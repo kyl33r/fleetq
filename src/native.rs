@@ -117,6 +117,17 @@ pub fn atomic_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
     File::open(path.parent().context("file has no parent")?)?.sync_all()?;
     Ok(())
 }
+/// A liveness window. A build with the `test-seams` feature reads it in milliseconds
+/// from the environment variable `seam`, so a test need not wait out the real one; a
+/// release build has only `default`.
+pub fn window(seam: &str, default: std::time::Duration) -> std::time::Duration {
+    #[cfg(feature = "test-seams")]
+    if let Some(ms) = std::env::var(seam).ok().and_then(|v| v.parse().ok()) {
+        return std::time::Duration::from_millis(ms);
+    }
+    let _ = seam;
+    default
+}
 /// A wall-clock time as local `HH:MM`.
 pub fn local_hh_mm(at_ms: u64) -> String {
     let secs = (at_ms / 1000) as libc::time_t;

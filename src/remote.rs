@@ -71,7 +71,7 @@ pub fn read_stats(local_dir: &Path) -> Option<crate::model::Stats> {
 /// Keep the host supervisor's samples and pause confirmations where the local
 /// supervisor reads them. Draining the events also keeps the remote supervisor from
 /// blocking on a full pipe.
-fn relay_events(events: impl Read, local_dir: &Path) {
+fn relay_events(events: impl Read, local_dir: &Path, heard: &dyn Fn()) {
     // Replaced often and never needed after a crash: no fsync.
     let keep = |name: &str, value: Vec<u8>| {
         let temp = local_dir.join(format!("{name}.tmp"));
@@ -81,6 +81,7 @@ fn relay_events(events: impl Read, local_dir: &Path) {
     };
     for line in std::io::BufRead::split(std::io::BufReader::new(events), b'\n') {
         let Ok(line) = line else { return };
+        heard();
         match serde_json::from_slice(&line) {
             Ok(crate::model::RunnerEvent::Sample { stats, .. }) => {
                 keep(REMOTE_STATS, serde_json::to_vec(&stats).unwrap_or_default())
@@ -94,15 +95,57 @@ fn relay_events(events: impl Read, local_dir: &Path) {
     }
 }
 
+/// How long a short remote command (prepare, fetch, hook, remove) may take in all.
+const SSH_LIMIT: Duration = Duration::from_secs(120);
+/// How long the upload of a commit bundle may take.
+const UPLOAD_LIMIT: Duration = Duration::from_secs(1800);
+/// The host's supervisor reports a sample twice a second. This long without any event
+/// means the connection is gone, whatever ssh itself believes.
+const LINK_SILENCE: Duration = Duration::from_secs(60);
+pub const LINK_SILENCE_SEAM: &str = "FLEETQ_LINK_SILENCE_MS";
+/// How often the helper tells the host's supervisor that the daemon side is alive.
+const HEARTBEAT: Duration = Duration::from_secs(5);
+
+/// ssh for one short command. It may share a multiplexed connection.
 fn ssh(host: &HostConfig, remote_command: &str) -> Result<Command> {
-    let mut cmd = host.ssh_command().context("host has no ssh destination")?;
+    let mut cmd = host
+        .ssh_command_with(&["-o", "ConnectTimeout=10"])
+        .context("host has no ssh destination")?;
     cmd.arg(remote_command);
     Ok(cmd)
 }
 
-/// Run on the remote host, capturing stdout; fails with the remote stderr.
+/// ssh for a session that lasts as long as the job (its supervisor, its log followers,
+/// its dispatch holder), on a connection of its own. A shared master connection that
+/// dies, or one the user's ssh configuration set up, would take every job on the host
+/// with it; command-line options win over `~/.ssh/config`.
+fn ssh_own(host: &HostConfig, remote_command: &str) -> Result<Command> {
+    let mut cmd = host
+        .ssh_command_with(&[
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "ControlPath=none",
+            "-o",
+            "ConnectTimeout=10",
+        ])
+        .context("host has no ssh destination")?;
+    cmd.arg(remote_command);
+    Ok(cmd)
+}
+
+/// Run on the remote host, capturing stdout; fails with the remote stderr, or when the
+/// command has not finished within `SSH_LIMIT`.
 fn ssh_output(host: &HostConfig, remote_command: &str, input: Option<&[u8]>) -> Result<Vec<u8>> {
-    let mut child = ssh(host, remote_command)?
+    ssh_output_within(host, remote_command, input, SSH_LIMIT)
+}
+fn ssh_output_within(
+    host: &HostConfig,
+    remote_command: &str,
+    input: Option<&[u8]>,
+    limit: Duration,
+) -> Result<Vec<u8>> {
+    let child = ssh(host, remote_command)?
         .stdin(if input.is_some() {
             Stdio::piped()
         } else {
@@ -112,10 +155,8 @@ fn ssh_output(host: &HostConfig, remote_command: &str, input: Option<&[u8]>) -> 
         .stderr(Stdio::piped())
         .spawn()
         .context("start ssh")?;
-    if let Some(bytes) = input {
-        child.stdin.take().unwrap().write_all(bytes)?;
-    }
-    let out = child.wait_with_output()?;
+    let out = finish_within(child, input.map(<[u8]>::to_vec), limit)
+        .with_context(|| format!("{remote_command} on {}", host.name))?;
     ensure!(
         out.status.success(),
         "{} on {}: {}",
@@ -124,6 +165,47 @@ fn ssh_output(host: &HostConfig, remote_command: &str, input: Option<&[u8]>) -> 
         String::from_utf8_lossy(&out.stderr).trim()
     );
     Ok(out.stdout)
+}
+
+/// Feed `input` to a child and collect its output, or kill it once it has run for
+/// `limit`: a connection that hangs after it was made must not hang its caller.
+fn finish_within(
+    mut child: Child,
+    input: Option<Vec<u8>>,
+    limit: Duration,
+) -> Result<std::process::Output> {
+    fn collect<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    }
+    if let (Some(bytes), Some(mut pipe)) = (input, child.stdin.take()) {
+        std::thread::spawn(move || {
+            let _ = pipe.write_all(&bytes);
+        });
+    }
+    let (stdout, stderr) = (collect(child.stdout.take()), collect(child.stderr.take()));
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if started.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("no answer in {} s", limit.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
 }
 
 pub fn run(host_json: &str, local_dir: &Path) -> Result<i32> {
@@ -255,6 +337,20 @@ fn run_job(host: &HostConfig, mut spec: RunSpec, local_dir: &Path) -> Result<i32
     let tails = [Stream::Stdout, Stream::Stderr].map(|s| Tail::start(host, &rdir, s));
     let outcome = supervise(host, &rdir, local_dir);
     let offsets = tails.map(|t| t.map_or(0, Tail::stop));
+    if let Ok(Link::Lost(silence)) = &outcome {
+        // The host cannot be asked for the result. The attempt ends here, as one the
+        // watchdog may retry; the job's directory stays on the host with its logs.
+        let lost = crate::model::Outcome {
+            state: crate::model::JobState::Stalled,
+            ..crate::model::Outcome::interrupted(&format!(
+                "connection to {} lost: no word from its supervisor for {} s; the job is stopped there once the host notices",
+                host.name,
+                silence.as_secs()
+            ))
+        };
+        crate::native::atomic_json(&local_dir.join(REMOTE_RESULT), &lost)?;
+        return Ok(1);
+    }
     let fetched = fetch(host, &rdir, local_dir, offsets);
     if fetched.is_err() {
         // No result: the remote supervisor may have been lost before its end hooks ran.
@@ -362,13 +458,14 @@ fn sync_commit(
     git(source, &args)?;
     let bytes = std::fs::read(&bundle)?;
     let _ = std::fs::remove_file(&bundle);
-    ssh_output(
+    ssh_output_within(
         host,
         &format!(
             "b=$(mktemp) && cat > \"$b\" && git -C {q} fetch -q \"$b\" {spec}; rc=$?; rm -f \"$b\"; exit $rc",
             spec = shell_word(&format!("+{reference}:{reference}"))
         ),
         Some(&bytes),
+        UPLOAD_LIMIT,
     )?;
     Ok(abs)
 }
@@ -390,7 +487,7 @@ struct Hold {
 }
 impl Hold {
     fn start(host: &HostConfig, spec: &HoldSpec) -> Result<Self> {
-        let mut child = ssh(host, &format!("{} __hold", shell_word(&host.bin)))?
+        let mut child = ssh_own(host, &format!("{} __hold", shell_word(&host.bin)))?
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -452,15 +549,23 @@ fn run_end_hooks(host: &HostConfig, spec: &RunSpec) {
     }
 }
 
+/// How the session with the host's supervisor ended.
+enum Link {
+    /// The supervisor exited: its result is on the host.
+    Ended,
+    /// No event for this long: the connection is gone.
+    Lost(Duration),
+}
+
 /// Start the remote supervisor and keep its control channel until it exits. A local
 /// SIGTERM/SIGINT/SIGHUP becomes a remote cancellation; the local supervisor's pause
 /// request (`PAUSE_REQUEST`) becomes a remote pause, and its removal a resume.
-fn supervise(host: &HostConfig, rdir: &str, local_dir: &Path) -> Result<()> {
+fn supervise(host: &HostConfig, rdir: &str, local_dir: &Path) -> Result<Link> {
     let stop = Arc::new(AtomicBool::new(false));
     for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         signal_hook::flag::register(sig, stop.clone())?;
     }
-    let mut child = ssh(
+    let mut child = ssh_own(
         host,
         &format!("{} __supervise {}", shell_word(&host.bin), shell_word(rdir)),
     )?
@@ -471,9 +576,21 @@ fn supervise(host: &HostConfig, rdir: &str, local_dir: &Path) -> Result<()> {
     .context("start remote supervisor")?;
     let mut control = child.stdin.take().context("control pipe")?;
     let events = child.stdout.take().context("event pipe")?;
-    control.write_all(b"G")?;
+    // The gate, and the first heartbeat with it: the host's supervisor watches for the
+    // daemon side from the start, not from five seconds in.
+    control.write_all(b"GH")?;
     let stats_dir = local_dir.to_path_buf();
-    std::thread::spawn(move || relay_events(events, &stats_dir));
+    let heard = Arc::new(Mutex::new(Instant::now()));
+    let last = heard.clone();
+    std::thread::spawn(move || {
+        relay_events(events, &stats_dir, &|| {
+            if let Ok(mut at) = last.lock() {
+                *at = Instant::now();
+            }
+        })
+    });
+    let silence = crate::native::window(LINK_SILENCE_SEAM, LINK_SILENCE);
+    let mut beat = Instant::now();
     let pause_request = local_dir.join(PAUSE_REQUEST);
     // The request number the host was last told to pause under; None: to run.
     let mut told: Option<u8> = None;
@@ -486,7 +603,19 @@ fn supervise(host: &HostConfig, rdir: &str, local_dir: &Path) -> Result<()> {
                     host.name
                 );
             }
-            return Ok(());
+            return Ok(Link::Ended);
+        }
+        // The supervisor loop only sees ssh exit, and ssh can outlive its connection
+        // by many minutes (a laptop that slept, a network that changed).
+        if heard.lock().is_ok_and(|at| at.elapsed() >= silence) && cancelled_at.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(Link::Lost(silence));
+        }
+        // The host's supervisor ends a job whose daemon side has gone quiet.
+        if beat.elapsed() >= HEARTBEAT {
+            beat = Instant::now();
+            let _ = control.write_all(b"H");
         }
         if stop.load(Ordering::Relaxed) && cancelled_at.is_none() {
             let _ = control.write_all(b"C");
@@ -560,7 +689,7 @@ impl Tail {
         let script = format!(
             "(while [ ! -e {file} ]; do sleep 0.2; done; exec tail -c +1 -f {file}) 2>/dev/null & t=$!; cat >/dev/null; kill $t 2>/dev/null"
         );
-        let mut child = ssh(host, &script)
+        let mut child = ssh_own(host, &script)
             .ok()?
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -661,14 +790,63 @@ mod tests {
             sample(700)
         );
         assert_eq!(read_paused(dir.path()), None);
-        relay_events(events.as_bytes(), dir.path());
+        let heard = std::cell::Cell::new(0);
+        relay_events(events.as_bytes(), dir.path(), &|| {
+            heard.set(heard.get() + 1)
+        });
+        // Every line from the host is a sign of life, whatever it says.
+        assert_eq!(heard.get(), 4);
         assert_eq!(read_stats(dir.path()).unwrap().footprint_bytes, 700);
         assert_eq!(read_paused(dir.path()), None);
         relay_events(
             "{\"event\":\"paused\",\"paused\":true,\"seq\":7}\n".as_bytes(),
             dir.path(),
+            &|| {},
         );
         assert_eq!(read_paused(dir.path()), Some((true, Some(7))));
+    }
+
+    #[test]
+    fn a_remote_command_that_hangs_is_given_up_and_one_that_answers_is_read_whole() {
+        let hang = Command::new("/bin/sleep")
+            .arg("30")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let error = finish_within(hang, None, Duration::from_millis(200)).unwrap_err();
+        assert!(error.to_string().contains("no answer"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // More than a pipe holds, in and out, without a deadlock.
+        let echo = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let big = vec![7u8; 1 << 20];
+        let out = finish_within(echo, Some(big.clone()), Duration::from_secs(20)).unwrap();
+        assert!(out.status.success() && out.stdout == big);
+    }
+
+    #[test]
+    fn long_lived_sessions_use_a_connection_of_their_own() {
+        let mut host = HostConfig::local("box", 1);
+        host.ssh = Some("box-host".into());
+        host.ssh_options = vec!["-o".into(), "ControlMaster=auto".into()];
+        let args = |cmd: Command| -> Vec<String> {
+            cmd.get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        let own = args(ssh_own(&host, "true").unwrap());
+        // ssh takes the first value of an option, so these beat the host's own.
+        let at = |needle: &str| own.iter().position(|a| a == needle);
+        assert!(at("ControlMaster=no").is_some());
+        assert!(at("ControlMaster=no") < at("ControlMaster=auto"));
+        assert!(at("ControlPath=none").is_some());
+        assert!(!args(ssh(&host, "true").unwrap()).contains(&"ControlPath=none".to_string()));
     }
 
     #[test]
