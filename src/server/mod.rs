@@ -1005,6 +1005,7 @@ mod maintenance_tests {
                 relay: false,
                 pause_budget_ms: None,
                 rerun: 0,
+                keepalive: false,
             };
             native::atomic_json(&dir.join("spec.json"), &spec).unwrap();
             ids.push(id);

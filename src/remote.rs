@@ -328,6 +328,8 @@ fn run_job(host: &HostConfig, mut spec: RunSpec, local_dir: &Path) -> Result<i32
         let abs_cache = sync_commit(host, &source, &reference, &commit, &remote_cache)?;
         env.insert("FLEETQ_REPO_CACHE".into(), abs_cache);
     }
+    // The host's supervisor is asked to say that it is alive; see `LinkWatch`.
+    spec.keepalive = true;
     ssh_output(
         host,
         &format!("cat > {}/spec.json", shell_word(&rdir)),
@@ -338,16 +340,12 @@ fn run_job(host: &HostConfig, mut spec: RunSpec, local_dir: &Path) -> Result<i32
     let rdir = abs_dir.to_string();
     let (outcome, offsets) = supervise(host, &rdir, local_dir);
     if let Ok(Link::Lost(silence)) = &outcome {
-        // The host cannot be asked for the result. The attempt ends here, as one the
-        // watchdog may retry; the job's directory stays on the host with its logs.
+        // The host cannot be asked for the result, or whether the run is over. The
+        // attempt ends here and is not retried: a retry could run beside it.
         let lost = crate::model::Outcome {
             state: crate::model::JobState::Stalled,
             link_lost: true,
-            ..crate::model::Outcome::interrupted(&format!(
-                "connection to {} lost: no word from its supervisor for {} s; the job is stopped there once the host notices",
-                host.name,
-                silence.as_secs()
-            ))
+            ..crate::model::Outcome::interrupted(&lost_message(&host.name, *silence, &rdir))
         };
         crate::native::atomic_json(&local_dir.join(REMOTE_RESULT), &lost)?;
         return Ok(1);
@@ -578,6 +576,14 @@ impl LinkWatch {
             self.heard = Instant::now();
         }
     }
+}
+
+/// What a job whose connection was lost ends with.
+fn lost_message(host: &str, silence: Duration, rdir: &str) -> String {
+    format!(
+        "connection to {host} lost after {} s of silence; the run may still be going on the host ({rdir}); not retried automatically, resubmit once you have checked",
+        silence.as_secs()
+    )
 }
 
 /// How the session with the host's supervisor ended.

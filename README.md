@@ -344,11 +344,13 @@ own process tree. ssh can stay open for many minutes over a connection that is g
 daemon's machine slept, the network changed), so each side also watches the other:
 
 - A host's supervisor reports that it is alive every 5 s, from before the job starts
-  to after its end hooks. Once the helper has seen one such report, 60 s without any
-  word from the host is a lost connection: the attempt ends as `stalled` ("connection
-  to <host> lost") and is retried like any watchdog kill, after 90 s. A host that has
-  never sent the report (fleetq v0.1.7 or older, or a supervisor that has not started)
-  is not judged this way.
+  to after its end hooks (only for a helper, which asks for it; a local supervisor
+  sends its daemon nothing new). Once the helper has seen one such report, 60 s
+  without any word from the host is a lost connection: the job ends as `stalled` with
+  "connection to <host> lost after 60 s of silence". It is not retried, because the
+  run may still be going on the host and a retry could run beside it: check the host,
+  then resubmit. A host that has never sent the report (fleetq v0.1.7 or older, or a
+  supervisor that has not started) is not judged this way.
 - The helper sends the host a heartbeat every 5 s. When they stop for 60 s, a job that
   a memory pool had paused there is resumed. Nothing is killed for it: a job ends on a
   lost daemon when the connection closes, as before.

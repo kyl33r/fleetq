@@ -1668,6 +1668,7 @@ mod tests {
             relay: false,
             pause_budget_ms: None,
             rerun: 0,
+            keepalive: false,
         }
     }
     fn call(root: &Path, op: Op) -> Value {

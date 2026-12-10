@@ -85,7 +85,6 @@ impl Server {
                     host: None,
                     pin_host: None,
                     check: None,
-                    not_before_ms: None,
                     memory: crate::memory::JobMemory {
                         requested_mode: memory_mode,
                         declared: max_memory_bytes.is_some(),

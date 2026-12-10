@@ -68,8 +68,12 @@ fn keep_alive() {
 
 pub fn run(dir: &Path) -> Result<()> {
     native::initialize_supervisor()?;
-    keep_alive();
     let spec: RunSpec = serde_json::from_slice(&std::fs::read(dir.join("spec.json"))?)?;
+    // Only for a reader that asked: a daemon before v0.1.8 stops on an event it does
+    // not know.
+    if spec.keepalive {
+        keep_alive();
+    }
     // Parent persists our identity before opening the launch gate. EOF before G means no launch.
     let mut gate = [0u8; 1];
     let n = std::io::stdin().read(&mut gate)?;

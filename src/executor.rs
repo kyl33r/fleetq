@@ -95,6 +95,7 @@ impl Executor for Ssh {
             relay: true,
             pause_budget_ms: job.pause_budget_ms,
             rerun: job.rerun,
+            keepalive: false,
         })
     }
     /// The outcome the host reported, when the helper fetched one.

@@ -3,10 +3,6 @@
 use super::*;
 
 const GIB: f64 = (1u64 << 30) as f64;
-/// How long the retry of an attempt whose connection was lost waits: the host's
-/// supervisor notices the dead connection and ends the old run in that time.
-const LOST_LINK_DELAY: Duration = Duration::from_secs(90);
-const LOST_LINK_DELAY_SEAM: &str = "FLEETQ_LOST_LINK_DELAY_MS";
 
 impl Server {
     pub(super) fn reap(&mut self) -> Result<()> {
@@ -28,7 +24,15 @@ impl Server {
             let mut confirmations = Vec::new();
             while let Some(end) = r.buffer.iter().position(|b| *b == b'\n') {
                 let line: Vec<_> = r.buffer.drain(..=end).collect();
-                let ev: RunnerEvent = serde_json::from_slice(&line)?;
+                // An event this daemon does not know (a newer supervisor's) is no reason
+                // to stop the daemon: it is passed over.
+                let ev: RunnerEvent = match serde_json::from_slice(&line) {
+                    Ok(ev) => ev,
+                    Err(e) => {
+                        eprintln!("job {id}: supervisor event skipped: {e}");
+                        continue;
+                    }
+                };
                 match ev {
                     RunnerEvent::Started { at_ms, .. } => {
                         let mut j = self.jobs[i].clone();
@@ -132,7 +136,10 @@ impl Server {
                     let key = self.jobs[i].memory.key.clone();
                     self.record_peak(key.as_deref(), outcome.stats.peak_sampled_footprint_bytes);
                 }
-                if outcome.state.is_watchdog_kill() && !pool_failed {
+                if outcome.link_lost {
+                    self.log_failure(i, &outcome, "final");
+                }
+                if outcome.retryable() && !pool_failed {
                     let j = &self.jobs[i];
                     let mut retry =
                         !quarantine && !j.cancellation_requested && j.attempt < j.max_attempts;
@@ -240,13 +247,8 @@ impl Server {
             std::fs::rename(&dir, &kept)
                 .with_context(|| format!("keep attempt directory {}", kept.display()))?;
         }
-        // Its directory on a remote host may still be there, and after a lost
-        // connection the run itself may be: the retry starts later, elsewhere.
+        // The killed run's directory may still be on its host: the retry gets another.
         j.memory.killed_on.push(j.host.clone());
-        j.not_before_ms = outcome.link_lost.then(|| {
-            let delay = native::window(LOST_LINK_DELAY_SEAM, LOST_LINK_DELAY);
-            self.now().saturating_add(delay.as_millis() as u64)
-        });
         j.history.push(AttemptRecord {
             attempt: j.attempt,
             state: outcome.state,

@@ -340,7 +340,7 @@ impl BucketOrder {
         for (i, j) in jobs
             .iter()
             .enumerate()
-            .filter(|(_, j)| j.ready(now_ms) && include(j))
+            .filter(|(_, j)| j.queued() && include(j))
         {
             heads
                 .entry(lane(j))
@@ -356,7 +356,7 @@ impl BucketOrder {
         let front = jobs
             .iter()
             .enumerate()
-            .filter(|(_, j)| j.ready(now_ms) && include(j) && j.memory.front)
+            .filter(|(_, j)| j.queued() && include(j) && j.memory.front)
             .min_by_key(|(_, j)| j.sequence)
             .map(|(i, _)| i);
         let aged = heads
@@ -370,7 +370,7 @@ impl BucketOrder {
         let mut ordinary: Vec<usize> = jobs
             .iter()
             .enumerate()
-            .filter(|(i, j)| j.ready(now_ms) && include(j) && Some(*i) != first)
+            .filter(|(i, j)| j.queued() && include(j) && Some(*i) != first)
             .map(|(i, _)| i)
             .collect();
         ordinary.sort_by_key(|i| (jobs[*i].queue_limit_ms, jobs[*i].sequence));
@@ -603,7 +603,6 @@ mod tests {
             check: None,
             helper_pid: None,
             helper_token: None,
-            not_before_ms: None,
             memory: Default::default(),
         }
     }
@@ -716,22 +715,6 @@ mod tests {
         jobs[2].memory.front = true;
         let first = order.candidates(&jobs, 0)[0];
         assert_eq!((first.index, first.blocking), (2, true));
-    }
-
-    #[test]
-    fn a_job_told_to_wait_is_passed_over_until_its_time() {
-        let p = pipeline(Vec::new(), Vec::new());
-        let mut jobs = [job(1, 10), job(2, 10)];
-        jobs[0].not_before_ms = Some(5000);
-        let hosts = [host("a", 0, 100)];
-        assert_eq!(
-            p.next(&jobs, &hosts, 4999),
-            Some(Placement { index: 1, host: 0 })
-        );
-        assert_eq!(
-            p.next(&jobs, &hosts, 5000),
-            Some(Placement { index: 0, host: 0 })
-        );
     }
 
     #[test]

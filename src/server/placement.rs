@@ -132,7 +132,6 @@ impl Server {
         j.host = Some(host.name.clone());
         j.memory.mode = Some(host.memory_mode(&j));
         j.memory.front = false;
-        j.not_before_ms = None;
         self.store.save(&j)?;
         self.jobs[i] = j;
         Ok(())
@@ -170,6 +169,7 @@ impl Server {
                     .saturating_mul(crate::memory::PAUSE_BUDGET_FACTOR)
             }),
             rerun: j.memory.killed_on.len() as u32,
+            keepalive: false,
         };
         // Host hooks matching this job run on the host, inside its supervisor.
         let mut spec = spec;

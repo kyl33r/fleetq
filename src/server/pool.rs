@@ -1029,39 +1029,78 @@ mod tests {
     }
 
     #[test]
-    fn a_retry_runs_in_its_own_directory_and_waits_after_a_lost_connection() {
+    fn a_retry_runs_in_its_own_directory_and_a_lost_connection_is_never_retried() {
         let tmp = tempfile::tempdir().unwrap();
         let mut s = server(tmp.path());
         s.cfg.hosts[0].ssh = Some("box-host".into());
         probe(&s, 10 * G, Pressure::Normal);
         let i = queue(&mut s, "a", G);
         start_next(&mut s);
-        // A watchdog kill: the retry may start at once, in the next directory.
+        // A watchdog kill: the attempt is over, and the retry runs in the next directory.
         let mut killed = Outcome::interrupted("queue wall-clock limit exceeded");
         killed.state = JobState::TimedOut;
+        assert!(killed.retryable());
         s.requeue(i, killed, G).unwrap();
         assert_eq!(s.jobs[i].memory.killed_on, [Some("box".to_string())]);
-        assert_eq!(s.jobs[i].not_before_ms, None);
         assert_eq!(start_next(&mut s).as_deref(), Some("a"));
         assert_eq!(
             super::super::workspaces::held_on(&s.jobs, &s.cfg.hosts[0]),
             ["job/a", "job/a.rerun-1"]
         );
-        // A lost connection: the old run may still be ending on the host, so the next
-        // one waits 90 s. Dispatch passes the job over until then.
-        let before = s.now();
+        // A lost connection: nobody can say whether the run is over on its host, so no
+        // retry is started beside it, in any memory mode.
         let mut lost = Outcome::interrupted("connection to box lost");
         lost.state = JobState::Stalled;
+        assert!(lost.retryable());
         lost.link_lost = true;
-        s.requeue(i, lost, G).unwrap();
-        let wait_until = s.jobs[i].not_before_ms.unwrap();
-        assert!((before + 90_000..=s.now() + 90_000).contains(&wait_until));
-        let hosts = s.host_views();
-        assert_eq!(s.pipeline().next(&s.jobs, &hosts, wait_until - 1), None);
-        let placed = s.pipeline().next(&s.jobs, &hosts, wait_until).unwrap();
-        s.place(placed.index, &hosts[placed.host]).unwrap();
-        assert_eq!(s.jobs[i].not_before_ms, None);
-        assert_eq!(s.jobs[i].memory.killed_on.len(), 2);
+        assert!(!lost.retryable());
+    }
+
+    #[test]
+    fn the_daemon_passes_over_a_supervisor_event_it_does_not_know() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = server(tmp.path());
+        probe(&s, 10 * G, Pressure::Normal);
+        let i = queue(&mut s, "a", G);
+        start_next(&mut s);
+        // A newer supervisor: an event of the future, then a sample.
+        let sample = serde_json::to_string(&RunnerEvent::Sample {
+            stats: Stats {
+                footprint_bytes: 77,
+                ..Default::default()
+            },
+            stdout_truncated: false,
+            stderr_truncated: false,
+        })
+        .unwrap();
+        let script = format!(
+            "echo '{{\"event\":\"from-the-future\",\"x\":1}}'; echo not json; echo '{sample}'; sleep 30"
+        );
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", &script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (control, events) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        native::nonblocking(events.as_raw_fd()).unwrap();
+        s.runners.insert(
+            "a".into(),
+            Runner {
+                child,
+                control,
+                events,
+                buffer: Vec::new(),
+                log_truncated: [false; 2],
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while s.jobs[i].stats.footprint_bytes != 77 && Instant::now() < deadline {
+            s.reap().unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(s.jobs[i].stats.footprint_bytes, 77);
+        s.runners.get_mut("a").unwrap().child.kill().unwrap();
     }
 
     #[test]

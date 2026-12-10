@@ -301,24 +301,22 @@ def quiet_hosts(f, remote):
 
 def lost_links(f, remote):
     # A host that sent keepalives goes silent for the window (60 s; 9 s in this test):
-    # the helper gives the connection up long before the job's 60 s limit, and the
-    # attempt ends as one the watchdog retries. The retry waits (90 s; 3 s here) and
-    # runs in a directory of its own, beside the lost attempt's with its logs.
+    # the helper gives the connection up long before the job's 60 s limit. Nobody can
+    # say from here whether the run is over on the host, so the job ends there and is
+    # not run again beside it, though it has an attempt left.
     started = time.monotonic()
     job, _ = f.ticker("unheard", labels=["mute"])
-    f.until("the lost connection ends the attempt", lambda: f.status(job).get("history"), timeout=40)
+    result = f.wait(job, timeout=45)
     assert time.monotonic() - started < 45
-    lost = f.status(job)
-    first = lost["history"][0]
-    assert first["state"] == "stalled" and "connection to mute lost: no word from its supervisor for 9 s" in first["message"], first
-    assert lost["state"] == "queued" and lost["not_before_ms"] >= first["finished_at_ms"] + 3000, lost
-    f.wait(job, "running", timeout=30)
-    jobs = remote / "mute-host" / ".local/state/fleetq-remote/jobs"
-    f.until("the retry has a directory of its own", (jobs / (job["id"] + ".rerun-1") / "stdout").exists)
-    assert (jobs / job["id"] / "stdout").exists(), list(jobs.iterdir())
-    f.rpc("cancel", id=job["id"])
-    f.wait(job, timeout=30)
-    print("PASS: a connection gone silent is given up; the retry waits and keeps the lost attempt's directory", flush=True)
+    assert result["state"] == "stalled" and result["attempt"] == 1 and result["max_attempts"] == 2 and "history" not in result, result
+    message = result["outcome"]["message"]
+    assert message.startswith("connection to mute lost after 9 s of silence; the run may still be going on the host (") and message.endswith("not retried automatically, resubmit once you have checked"), message
+    assert f"jobs/{job['id']}" in message, message
+    assert (remote / "mute-host" / ".local/state/fleetq-remote/jobs" / job["id"] / "stdout").exists()
+    time.sleep(3)
+    assert f.status(job)["state"] == "stalled"
+    assert [x["next"] for x in f.rpc("failures", limit=20)["failures"] if x["id"] == job["id"]] == ["final"]
+    print("PASS: a connection gone silent is given up, and its job is not run again beside the lost run", flush=True)
 
 
 def lost_helper(f):
@@ -403,7 +401,7 @@ if __name__ == "__main__":
         script.chmod(script.stat().st_mode | stat.S_IXUSR)
     os.environ["PATH"] = f"{tmp / 'bin'}:{os.environ['PATH']}"
     lost_daemon()
-    Fixture.extra_env = dict(FLEETQ_LINK_SILENCE_MS="9000", FLEETQ_HEARTBEAT_LOSS_MS="8000", FLEETQ_LOST_LINK_DELAY_MS="3000")
+    Fixture.extra_env = dict(FLEETQ_LINK_SILENCE_MS="9000", FLEETQ_HEARTBEAT_LOSS_MS="8000")
     fixture = Fixture()
     try:
         memory_modes(fixture)

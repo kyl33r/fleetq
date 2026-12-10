@@ -1186,6 +1186,7 @@ mod tests {
             relay: false,
             pause_budget_ms: None,
             rerun: 0,
+            keepalive: false,
         };
         super::super::begin(&job_dir, &spec)
             .unwrap()

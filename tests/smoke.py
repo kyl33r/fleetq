@@ -184,21 +184,26 @@ def supervisor_freezes_clocks():
 
 
 def supervisor_says_it_is_alive():
-    # A supervisor says so from its first moment, before the launch gate and whatever
-    # it is busy with: here it is never even told to start its job.
-    with tempfile.TemporaryDirectory(prefix="jq-alive-", dir="/tmp") as tmp:
-        spec = dict(id="quiet", context=dict(command=dict(kind="exec", argv=["/usr/bin/true"]), cwd=tmp, env={}, umask=None), timeout_ms=1000, memory_bytes=1 << 30, monitor_ms=20, log_cap_bytes=1024)
-        (Path(tmp) / "spec.json").write_text(json.dumps(spec))
-        supervisor = subprocess.Popen([str(BIN), "__supervise", tmp], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        try:
-            ready, _, _ = select.select([supervisor.stdout], [], [], 5)
-            assert ready, "no word from a supervisor that waits at its gate"
-            assert json.loads(supervisor.stdout.readline()) == {"event": "alive"}
-            supervisor.stdin.close()
-            supervisor.wait(timeout=10)
-        finally:
-            supervisor.kill()
-    print("PASS: a supervisor reports that it is alive before its job starts", flush=True)
+    # A host's supervisor that is asked to (`keepalive` in its spec, which only the
+    # helper of a remote job sets) says that it is alive from its first moment, before
+    # the launch gate and whatever it is busy with. A local supervisor is never asked,
+    # and sends nothing a daemon from before v0.1.8 would not know.
+    def first_word(keepalive):
+        with tempfile.TemporaryDirectory(prefix="jq-alive-", dir="/tmp") as tmp:
+            spec = dict(id="quiet", context=dict(command=dict(kind="exec", argv=["/usr/bin/true"]), cwd=tmp, env={}, umask=None), timeout_ms=1000, memory_bytes=1 << 30, monitor_ms=20, log_cap_bytes=1024, keepalive=keepalive)
+            (Path(tmp) / "spec.json").write_text(json.dumps(spec))
+            supervisor = subprocess.Popen([str(BIN), "__supervise", tmp], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            try:
+                ready, _, _ = select.select([supervisor.stdout], [], [], 3)
+                word = json.loads(supervisor.stdout.readline()) if ready else None
+                supervisor.stdin.close()
+                supervisor.wait(timeout=10)
+                return word
+            finally:
+                supervisor.kill()
+    assert first_word(True) == {"event": "alive"}
+    assert first_word(False) is None
+    print("PASS: a supervisor reports that it is alive only when asked, before its job starts", flush=True)
 
 
 def release_build_has_no_test_seam():

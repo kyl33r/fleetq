@@ -374,7 +374,6 @@ mod tests {
             }),
             helper_pid: None,
             helper_token: None,
-            not_before_ms: None,
             memory: Default::default(),
         }
     }

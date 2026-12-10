@@ -205,8 +205,9 @@ pub struct Outcome {
     /// The job never started (a clean or restore held its workspace): queue it again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub requeue: bool,
-    /// The attempt ended because the connection to its host was lost. The job may still
-    /// be ending there, so its retry waits a while and uses a directory of its own.
+    /// The attempt ended because the connection to its host was lost. Nobody can say
+    /// from here whether the run has ended there, so it is never retried by itself: a
+    /// retry could run beside it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub link_lost: bool,
     /// Time a memory pool held the job stopped. It is not part of `elapsed_ms`.
@@ -217,6 +218,11 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 impl Outcome {
+    /// The watchdog may run the job again after this outcome: it killed the attempt
+    /// itself, so the attempt is known to be over.
+    pub fn retryable(&self) -> bool {
+        self.state.is_watchdog_kill() && !self.link_lost
+    }
     pub fn interrupted(message: &str) -> Self {
         Self {
             state: JobState::Interrupted,
@@ -291,10 +297,6 @@ pub struct Job {
     /// Set for intent-level checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<CheckMeta>,
-    /// A queued job is not started before this time: the retry of an attempt whose
-    /// connection was lost gives the old run time to end on its host.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub not_before_ms: Option<u64>,
     /// Memory mode, expected peak and what a shared pool did to the job.
     #[serde(default)]
     pub memory: crate::memory::JobMemory,
@@ -390,10 +392,6 @@ impl Job {
     pub fn queued(&self) -> bool {
         self.state == JobState::Queued
     }
-    /// Queued, and not told to wait any longer.
-    pub fn ready(&self, now_ms: u64) -> bool {
-        self.queued() && self.not_before_ms.is_none_or(|t| now_ms >= t)
-    }
     pub fn kind(&self) -> &str {
         self.kind.as_deref().unwrap_or("run")
     }
@@ -482,6 +480,11 @@ pub struct RunSpec {
     /// run has its own directory on a remote host.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub rerun: u32,
+    /// Report `alive` every few seconds. Only the helper of a remote job asks its
+    /// host's supervisor for this; a daemon reading a local supervisor's events gets
+    /// nothing a daemon before v0.1.8 would not know.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keepalive: bool,
 }
 fn is_zero_u32(n: &u32) -> bool {
     *n == 0
