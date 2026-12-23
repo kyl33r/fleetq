@@ -90,43 +90,54 @@ class = "wait"
 - A job's class comes from, in order: the submit field `stall_class` (CLI
   `--stall-class`, MCP `stall_class`), the first matching rule with a `class` effect,
   then `default`. An unknown class name is refused at submit.
-- The job record stores the class name and where it came from (`submit`,
-  `rule:<name>` or `default`). The resolved thresholds go into `RunSpec` at launch, so a
+- The job record stores the requested class and, at launch, the class it ran under
+  and where that came from (`submit`, `rule:<name>` or `default`), as
+  `stall.ran_under`. The resolved thresholds go into `RunSpec` at launch, so a
   reload never changes the limits of a running job.
 
-**Kill reasons.** A stop names the monitor, the class and its source, the thresholds,
-and what was measured:
+**Kill reasons.** A stall stop names the class and what chose it, the thresholds, the
+CPU the job burned, and where the pressure reading came from:
 
 ```text
-stalled: class default (global), 12 ms of CPU in 300 s (floor 1000 ms);
-memory pressure measured (macOS level warn)
+stall class default (default): 12 ms of CPU in 301 s, under stall_min_cpu 1000 ms per
+stall_after 300 s; memory pressure measured: the macOS memory pressure level was warn
+or critical
 ```
 
-`Outcome` gains an optional `stop` object with the same facts as fields
-(`monitor`, `class`, `source`, `window_ms`, `min_cpu_ms`, `cpu_ms`, `pressure`). It is
-additive and skipped when empty, so existing JSON readers see no change. A lost link
-gets its own message prefix, `link lost:`, and `stop.monitor = "link"`. Its state stays
-`stalled` for compatibility (see the decision table).
+The pressure source is one of: measured (macOS level, or cgroup `memory.high` events),
+assumed (a Linux host with no such cgroup), or not required by the class. A lost link
+gets the message prefix `link lost:`. Its state stays `stalled` for compatibility (see
+the decision table). A structured `stop` object on `Outcome` can follow when a reader
+needs the facts as fields.
 
-**A closed control channel never kills.** On EOF the supervisor detaches instead of
-killing:
+**A closed control channel never kills a job on a host.** Building F1 showed that EOF
+on the control channel is also how a remote job is stopped today: to cancel, time out or
+pool-kill a remote job, the coordinator's supervisor SIGKILLs the helper, ssh drops, and
+the host's supervisor kills on EOF. So the change has three parts:
 
-1. It stops reading stdin and resumes the job if a memory pool had paused it.
-2. The job keeps running under its own timeout, memory cap and stall class.
-3. Cancellation still works through a file: the supervisor polls `<job dir>/cancel`
-   each loop, and SIGTERM to the supervisor (identity-checked by pid and token) does
-   the same.
-4. It writes `result.json` as before.
+1. The helper asks the host's supervisor to detach on EOF (`detach_on_eof` in the spec;
+   an older host ignores it and keeps today's behaviour). On EOF that supervisor stops
+   reading stdin, resumes a paused job, points its own stdout and stderr at
+   `/dev/null`, and lets the job run on under its own timeout, memory cap and stall
+   class. A `cancel` file in the run's directory stops it; the file may hold `S` or `K`
+   to stop it as a shutdown or a pool kill. It writes `result.json` as before.
+2. A deliberate stop reaches the host explicitly. For a remote job the coordinator's
+   supervisor writes the reason (`C`, `S` or `K`) to `stop-request`, sends the helper
+   SIGTERM, and kills it only after 40 s. The helper passes that byte on over the
+   control channel, or as the `cancel` file when the session is down.
+3. When ssh exits without a clean status, or the session goes silent, the helper looks
+   for the run with short ssh commands every 2 s: result there, fetch it; supervisor
+   alive, wait; supervisor gone, fetch what is there. It gives up at the job's deadline
+   plus 90 s, or after 5 minutes in which the host answers nothing, and only then
+   reports `link lost`.
 
-On `primary`, recovery after a daemon restart adopts a supervisor that is still alive
-instead of quarantining it: the job stays `running` and the daemon polls its
-`result.json` until the supervisor exits. On a host, the helper treats an ssh exit
-without a remote result as a dropped session, not an ended job. It polls the host for
-the result with short ssh commands until the result appears or the job's deadline
-passes. Only then does it report `link lost`.
+The red run of the F1 tests reproduces the reported kill: a session cut after 2 s left
+the job `interrupted`, "daemon control channel closed", signal 9.
 
-`S` (daemon shutdown) still interrupts jobs. That is a deliberate stop, not a lost
-channel.
+A job on `primary` itself still ends when the daemon exits, and a daemon crash still
+interrupts the local supervisor of every job. Making those survive needs recovery to
+adopt a live supervisor (its result, its cancel path) and the service-manager changes;
+both move to F5 phase 1. `S` (daemon shutdown) still interrupts jobs on purpose.
 
 ### Decisions
 
@@ -134,9 +145,9 @@ channel.
 |---|---|---|---|---|---|
 | Where a class is chosen | (a) named classes, set by rule effect or submit field; (b) raw thresholds per submit; (c) per-host thresholds | (a) | 2 d | Low. Agents can pick `wait` for work that really stalls; the queue timeout still bounds it | Drop the `class` effect; jobs fall back to `default` |
 | What `wait` means | (a) watchdog off; (b) long window, CPU floor 0 | (a) | in the above | A dead job runs to its queue timeout | Redefine `wait` in the table |
-| Lost-link state | (a) keep `stalled`, add `stop.monitor = "link"`; (b) new state `link_lost` | (a) | 0.5 d | Low | Add the state later; the field stays |
-| Closed control channel | (a) detach, finish, adopt or reattach; (b) keep killing after a grace window; (c) only on hosts | (a) | 3-4 d | Medium. An adopted job is invisible to `wait` streaming until its result lands; a cancel during detachment relies on the cancel file | A config switch `on_channel_close = "kill"` restores today's behaviour |
-| Kill reason shape | (a) additive `stop` object plus message; (b) message only | (a) | 0.5 d | Low | Stop filling the field |
+| Lost-link state | (a) keep `stalled` and the existing `link_lost` flag, prefix the message `link lost:`; (b) new state `link_lost` | (a) | 0.1 d | Low. A new state value would break readers that match on known states | Add the state later |
+| Closed control channel | (a) host jobs detach now, local jobs in F5 phase 1; (b) both now; (c) keep killing after a grace window | (a) | 2-3 d | Medium. A stop now depends on the helper getting SIGTERM and the host reading the cancel file; a dead host holds the job's slot for up to 5 minutes before `link lost` | Stop setting `detach_on_eof` in the helper |
+| Kill reason shape | (a) message that names class, source, thresholds, CPU and pressure source; (b) also an additive `stop` object | (a) now, (b) when a reader needs fields | 0.5 d | Low | n/a |
 
 ## F2. A lightweight probe class
 
@@ -358,13 +369,16 @@ Upgrade hosts before relying on GC for `deps`.
 Each host owns its running jobs. The coordinator becomes an observer that can come and
 go.
 
-- F1's detach-on-EOF is the core: a job survives the loss of its control channel and
-  writes its result on its host.
+- F1 already makes a host job survive the loss of its session and writes its result
+  on its host. Phase 1 adds the same for jobs on the coordinator: a supervisor that
+  detaches when the daemon exits, and recovery that adopts it by pid and token, reads
+  its `result.json`, and cancels it through its `cancel` file. Today's tests that
+  assert "a crash kills running work" change with it.
 - Host results stay on the host until fetched. The helper no longer removes the remote
   directory before the daemon has recorded the outcome.
 - Reconcile on reconnect: after a daemon restart, recovery reattaches to each running
   remote job with `fleetq __supervise --attach <dir>` over ssh, which replays samples
-  and the result. Local jobs are adopted by pid and token (F1).
+  and the result.
 - Service-manager isolation: the systemd unit gets `KillMode=process`, and the launchd
   plist gets `AbandonProcessGroup`. Supervisors start in their own session (`setsid`),
   so a daemon restart never signals them. `fleetq setup` must be rerun to apply this.
@@ -418,8 +432,9 @@ if dispatch during a primary outage turns out to matter more than its cost.
 ## Cleanup and compatibility
 
 - An external dashboard reads `fleetq jobs --json` and `fleetq workspaces --json`.
-  Every change above is additive in those shapes: new optional fields (`stall_class`,
-  `stall_source`, `stop`), and a new `kind` value `deps` in workspace rows. A dashboard
+  Every change above is additive in those shapes: a new optional job field `stall`
+  (`requested`, `ran_under`), a new `stall_classes` map in the queues config, and a new
+  `kind` value `deps` in workspace rows. A dashboard
   that switches on `kind` must ignore values it does not know.
 - `Request` is `deny_unknown_fields` (`src/model.rs:517`), so a newer client that sends
   `stall_class` or `secrets` to an older daemon fails loudly. That is the right failure;
@@ -429,13 +444,14 @@ if dispatch during a primary outage turns out to matter more than its cost.
 
 ## Build order
 
-1. F1, stall classes, kill reasons and detach-on-EOF. It also delivers most of F5
-   phase 1.
+1. F1, stall classes, kill reasons, and host jobs that outlive their session. It
+   delivers the host half of F5 phase 1.
 2. F2, probes.
-3. F5 phase 1, the rest: attach, service isolation, host-held results.
+3. F5 phase 1, the rest: local adoption after a daemon restart, attach, service
+   isolation, host-held results.
 4. F3 layer 1, then layer 2 if still needed.
 5. F4.
 6. F5 phase 2, starting with a warm standby.
 
-This is the requested order with one change: F1's detach work moves the core of F5
-phase 1 forward, so phase 1 shrinks to the reconcile and service-manager parts.
+This is the requested order with one change: F1's detach work moves the host half of
+F5 phase 1 forward, so phase 1 shrinks to the coordinator side.
