@@ -233,6 +233,7 @@ impl Server {
             crate::remote::REMOTE_PAUSED,
             crate::remote::PAUSE_REQUEST,
             crate::supervisor::STOP_REQUEST,
+            crate::remote::STAGE,
         ] {
             let _ = std::fs::remove_file(dir.join(file));
         }

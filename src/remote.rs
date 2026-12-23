@@ -43,6 +43,55 @@ pub const PAUSE_REQUEST: &str = "pause-requested";
 /// the local job directory by the helper; absent until the first confirmation.
 pub const REMOTE_PAUSED: &str = "remote-paused.json";
 
+/// What the helper of a remote job is doing, kept in the local job directory for `status`.
+pub const STAGE: &str = "stage.json";
+
+/// One stage of a remote job's start: `sync` (find what the host's cache lacks and build
+/// the bundle), `upload` (send it), `supervise` (the host runs the job).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct Stage {
+    pub stage: String,
+    pub host: String,
+    pub since_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_bytes: Option<u64>,
+}
+
+fn set_stage(local_dir: &Path, stage: &str, host: &str, bundle_bytes: Option<u64>) {
+    let stage = Stage {
+        stage: stage.into(),
+        host: host.into(),
+        since_ms: crate::model::wall_ms(),
+        bundle_bytes,
+    };
+    let _ = crate::native::atomic_json(&local_dir.join(STAGE), &stage);
+}
+
+/// The stage the helper of the job in `local_dir` last reported.
+pub fn read_stage(local_dir: &Path) -> Option<Stage> {
+    serde_json::from_slice(&std::fs::read(local_dir.join(STAGE)).ok()?).ok()
+}
+
+fn megabytes(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / 1e6)
+}
+
+/// What a sync past its limit ends with.
+fn sync_timeout_message(host: &str, limit: Duration, bundle_bytes: Option<u64>) -> String {
+    format!(
+        "sync to {host} exceeded {} (bundle {})",
+        humantime::format_duration(limit),
+        bundle_bytes.map_or_else(|| "not built yet".into(), megabytes)
+    )
+}
+
+/// `limit`, cut short to what is left before `deadline`.
+fn within(limit: Duration, deadline: Option<Instant>) -> Duration {
+    deadline.map_or(limit, |d| {
+        limit.min(d.saturating_duration_since(Instant::now()))
+    })
+}
+
 /// `(paused, the request it confirms)`.
 pub fn read_paused(local_dir: &Path) -> Option<(bool, Option<u8>)> {
     serde_json::from_slice(&std::fs::read(local_dir.join(REMOTE_PAUSED)).ok()?).ok()
@@ -306,6 +355,7 @@ fn run_job(host: &HostConfig, mut spec: RunSpec, local_dir: &Path) -> Result<i32
         }
     }
     if let Some(source) = env.remove("FLEETQ_SOURCE") {
+        let limit = spec.sync_timeout_ms.map(Duration::from_millis);
         // A check: send the commit into a bare cache on the host, then fetch from there.
         let reference = env
             .get("FLEETQ_REF")
@@ -325,7 +375,31 @@ fn run_job(host: &HostConfig, mut spec: RunSpec, local_dir: &Path) -> Result<i32
             .to_string_lossy()
             .into_owned();
         let remote_cache = format!("{}/repos/{name}", host.root);
-        let abs_cache = sync_commit(host, &source, &reference, &commit, &remote_cache)?;
+        let started = Instant::now();
+        let mut sync = Sync {
+            host,
+            local_dir,
+            deadline: limit.map(|l| started + l),
+            bundle_bytes: None,
+        };
+        let abs_cache = match sync.send(&source, &reference, &commit, &remote_cache) {
+            Ok(abs) => abs,
+            Err(_) if sync.deadline.is_some_and(|d| Instant::now() >= d) => {
+                let message = sync_timeout_message(&host.name, limit.unwrap(), sync.bundle_bytes);
+                eprintln!("== sync: {message}");
+                let late = crate::model::Outcome {
+                    state: crate::model::JobState::TimedOut,
+                    ..crate::model::Outcome::interrupted(&message)
+                };
+                crate::native::atomic_json(&local_dir.join(REMOTE_RESULT), &late)?;
+                return Ok(1);
+            }
+            Err(e) => return Err(e),
+        };
+        eprintln!(
+            "== sync: done in {}",
+            humantime::format_duration(Duration::from_secs(started.elapsed().as_secs()))
+        );
         env.insert("FLEETQ_REPO_CACHE".into(), abs_cache);
     }
     // The host's supervisor is asked to say that it is alive; see `LinkWatch`. A session
@@ -352,6 +426,7 @@ fn run_job(host: &HostConfig, mut spec: RunSpec, local_dir: &Path) -> Result<i32
     for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         signal_hook::flag::register(sig, stop.clone())?;
     }
+    set_stage(local_dir, "supervise", &host.name, None);
     let (outcome, offsets) = supervise(host, &rdir, local_dir, &stop);
     let outcome = outcome.map(|link| match link {
         Link::Ended { clean: true } => link,
@@ -454,62 +529,107 @@ fn prune_refs_beyond(q: &str, keep: &str, kept: usize) -> String {
     )
 }
 
-/// Make `commit` available as `reference` in a bare cache on the host, sending only what
-/// the cache lacks: a git bundle against the cache's existing refs. Returns the cache's
-/// absolute path on the host.
-fn sync_commit(
-    host: &HostConfig,
-    source: &str,
-    reference: &str,
-    commit: &str,
-    cache: &str,
-) -> Result<String> {
-    let q = shell_word(cache);
-    let listing = String::from_utf8(ssh_output(
-        host,
-        &format!(
-            "umask 077; [ -d {q} ] || git init -q --bare {q}; cd {q} && pwd && git for-each-ref --sort=-committerdate --format='%(objectname)' --count={BASIS_REFS}"
-        ),
-        None,
-    )?)?;
-    let mut lines = listing.lines();
-    let abs = lines.next().context("cache path")?.to_string();
-    // Basis: cache tips this repository also has.
-    let have: Vec<String> = lines
-        .filter(|sha| git(source, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_ok())
-        .map(|sha| format!("^{sha}"))
-        .collect();
-    let already = have
-        .iter()
-        .any(|h| git(source, &["merge-base", "--is-ancestor", commit, &h[1..]]).is_ok());
-    let prune = prune_job_refs(&q, reference);
-    if already {
-        ssh_output(
+/// One commit on its way into a bare cache on the host, against the sync's deadline.
+struct Sync<'a> {
+    host: &'a HostConfig,
+    local_dir: &'a Path,
+    /// Past this the sync is given up (`sync_timeout`); None: no limit of its own.
+    deadline: Option<Instant>,
+    /// The size of the bundle, once built.
+    bundle_bytes: Option<u64>,
+}
+impl Sync<'_> {
+    /// Make `commit` available as `reference` in a bare cache on the host, sending only
+    /// what the cache lacks: a git bundle against the cache's existing refs. Returns the
+    /// cache's absolute path on the host.
+    fn send(&mut self, source: &str, reference: &str, commit: &str, cache: &str) -> Result<String> {
+        let host = self.host;
+        set_stage(self.local_dir, "sync", &host.name, None);
+        eprintln!(
+            "== sync: {} to {}",
+            &commit[..commit.len().min(12)],
+            host.name
+        );
+        let q = shell_word(cache);
+        let listing = String::from_utf8(ssh_output_within(
             host,
             &format!(
-                "git -C {q} update-ref {} {commit} && {{ {prune}; }}",
-                shell_word(reference)
+                "umask 077; [ -d {q} ] || git init -q --bare {q}; cd {q} && pwd && git for-each-ref --sort=-committerdate --format='%(objectname)' --count={BASIS_REFS}"
             ),
             None,
+            within(SSH_LIMIT, self.deadline),
+        )?)?;
+        let mut lines = listing.lines();
+        let abs = lines.next().context("cache path")?.to_string();
+        // Basis: cache tips this repository also has.
+        let have: Vec<String> = lines
+            .filter(|sha| git(source, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_ok())
+            .map(|sha| format!("^{sha}"))
+            .collect();
+        let already = have
+            .iter()
+            .any(|h| git(source, &["merge-base", "--is-ancestor", commit, &h[1..]]).is_ok());
+        let prune = prune_job_refs(&q, reference);
+        if already {
+            eprintln!("== sync: {} has the commit already", host.name);
+            ssh_output_within(
+                host,
+                &format!(
+                    "git -C {q} update-ref {} {commit} && {{ {prune}; }}",
+                    shell_word(reference)
+                ),
+                None,
+                within(SSH_LIMIT, self.deadline),
+            )?;
+            return Ok(abs);
+        }
+        let bundle = tempfile_path("fleetq-bundle")?;
+        let mut args = vec![
+            "-C",
+            source,
+            "bundle",
+            "create",
+            "-q",
+            bundle.as_str(),
+            reference,
+        ];
+        args.extend(have.iter().map(String::as_str));
+        let child = Command::new("git")
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("start git bundle")?;
+        let built = finish_within(child, None, within(UPLOAD_LIMIT, self.deadline));
+        let bytes = built.and_then(|out| {
+            ensure!(
+                out.status.success(),
+                "git bundle create: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            Ok(std::fs::read(&bundle)?)
+        });
+        let _ = std::fs::remove_file(&bundle);
+        let bytes = bytes?;
+        self.bundle_bytes = Some(bytes.len() as u64);
+        set_stage(self.local_dir, "upload", &host.name, self.bundle_bytes);
+        eprintln!(
+            "== sync: sending a {} bundle to {}",
+            megabytes(bytes.len() as u64),
+            host.name
+        );
+        ssh_output_within(
+            host,
+            &format!(
+                "b=$(mktemp) && cat > \"$b\" && git -C {q} fetch -q \"$b\" {spec}; rc=$?; rm -f \"$b\"; [ $rc != 0 ] || {{ {prune}; }}; exit $rc",
+                spec = shell_word(&format!("+{reference}:{reference}"))
+            ),
+            Some(&bytes),
+            within(UPLOAD_LIMIT, self.deadline),
         )?;
-        return Ok(abs);
+        Ok(abs)
     }
-    let bundle = tempfile_path("fleetq-bundle")?;
-    let mut args = vec!["bundle", "create", "-q", bundle.as_str(), reference];
-    args.extend(have.iter().map(String::as_str));
-    git(source, &args)?;
-    let bytes = std::fs::read(&bundle)?;
-    let _ = std::fs::remove_file(&bundle);
-    ssh_output_within(
-        host,
-        &format!(
-            "b=$(mktemp) && cat > \"$b\" && git -C {q} fetch -q \"$b\" {spec}; rc=$?; rm -f \"$b\"; [ $rc != 0 ] || {{ {prune}; }}; exit $rc",
-            spec = shell_word(&format!("+{reference}:{reference}"))
-        ),
-        Some(&bytes),
-        UPLOAD_LIMIT,
-    )?;
-    Ok(abs)
 }
 
 fn tempfile_path(prefix: &str) -> Result<String> {
@@ -1042,6 +1162,18 @@ mod tests {
         assert_eq!(
             left.lines().collect::<Vec<_>>(),
             ["refs/fleetq/a", "refs/fleetq/d", "refs/fleetq/e"]
+        );
+    }
+
+    #[test]
+    fn a_sync_past_its_limit_names_the_host_the_limit_and_the_bundle() {
+        assert_eq!(
+            sync_timeout_message("build-box", Duration::from_secs(900), Some(201_259_579)),
+            "sync to build-box exceeded 15m (bundle 201.3 MB)"
+        );
+        assert_eq!(
+            sync_timeout_message("build-box", Duration::from_secs(2), None),
+            "sync to build-box exceeded 2s (bundle not built yet)"
         );
     }
 

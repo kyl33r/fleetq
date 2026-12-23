@@ -203,7 +203,22 @@ impl Server {
                 .count();
             v["position"] = json!(ahead + 1);
         }
-        v["summary"] = json!(self.status_line(j, &v));
+        let mut summary = self.status_line(j, &v);
+        if let Some(stage) = j
+            .active()
+            .then(|| crate::remote::read_stage(&self.dir(id)))
+            .flatten()
+        {
+            if stage.stage != "supervise" {
+                let secs = wall_ms().saturating_sub(stage.since_ms) / 1000;
+                summary.push_str(&format!(", {} to {} for {secs}s", stage.stage, stage.host));
+                if let Some(bytes) = stage.bundle_bytes {
+                    summary.push_str(&format!(" (bundle {:.1} MB)", bytes as f64 / 1e6));
+                }
+            }
+            v["stage"] = serde_json::to_value(stage)?;
+        }
+        v["summary"] = json!(summary);
         Ok(v)
     }
     /// One quotable line: what, state, where, and for waiting work its position and ETA.

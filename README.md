@@ -342,6 +342,12 @@ A host without `ssh` is the local machine. For a remote host fleetq:
    cache keeps the newest 1,000 job refs (`refs/fleetq/*`);
 4. copies the logs and result back.
 
+A check's sync (step 3) has its own limit, `sync_timeout` (default `15m`). Meanwhile
+`fleetq status` shows its stage (`sync`, then `upload` with the bundle's size, then
+`supervise`), and the job's stderr says what it sends (`== sync: ...`). A sync past the
+limit ends the attempt as `timed_out`, "sync to <host> exceeded 15m (bundle N MB)": a
+setup failure, retried like any watchdog kill, preferably on another host.
+
 A dropped connection does not end the remote job. The host's supervisor runs it on,
 and the helper looks for the run with short ssh commands every 2 s: once its result is
 there, the logs and result come back as usual. The helper stops looking at the job's
@@ -745,6 +751,7 @@ Top level:
 | `priority_aging` | `20m` | A waiting job rises one priority level per interval. |
 | `stall_after`, `stall_min_cpu`, `stall_requires_pressure` | `5m`, `1s`, `true` | Stall detection; `stall_after = "off"` disables it. These are the `default` stall class. |
 | `[stall_classes.<name>]` | | Other stall classes, with any of the three keys above; unset keys take the top-level values. `wait` is built in, with the stall watchdog off. |
+| `sync_timeout` | `15m` | The longest a remote check may take to send its commit to its host. |
 | `env_allow`, `allow_secret_env`, `[env]` | | Environment policy. |
 | `disk_scan_interval` | `5m` | How often each host's workspaces are found and measured, and its GC runs (see Disk). |
 | `disk_gc` | `true` | Whether the daemon runs GC on its own. |
