@@ -717,6 +717,7 @@ mod maintenance_tests {
             keep: false,
             retry: None,
             memory_mode: None,
+            stall_class: None,
         }
     }
     fn submit_in(dir: &Path, token: &str, session: &str, keep: bool) -> Request {
@@ -744,6 +745,7 @@ mod maintenance_tests {
                 keep,
                 retry: None,
                 memory_mode: None,
+                stall_class: None,
             },
             _ => unreachable!(),
         }
@@ -826,6 +828,7 @@ mod maintenance_tests {
             keep: false,
             retry: None,
             memory_mode: None,
+            stall_class: None,
         })
         .unwrap();
         let refused = s.handle(Request::Submit {
@@ -847,6 +850,7 @@ mod maintenance_tests {
             keep: false,
             retry: None,
             memory_mode: None,
+            stall_class: None,
         });
         assert!(refused.is_err());
         drop(s);
@@ -929,6 +933,7 @@ mod maintenance_tests {
             keep: false,
             retry: None,
             memory_mode: None,
+            stall_class: None,
         }
     }
     fn assert_redacted(ctx: &crate::model::Context) {
@@ -999,6 +1004,7 @@ mod maintenance_tests {
                 stall_after_ms: None,
                 stall_min_cpu_ms: 0,
                 stall_requires_pressure: true,
+                stall_class: None,
                 hooks: Vec::new(),
                 hook_env: Default::default(),
                 workspace: None,
@@ -1006,6 +1012,7 @@ mod maintenance_tests {
                 pause_budget_ms: None,
                 rerun: 0,
                 keepalive: false,
+                detach_on_eof: false,
             };
             native::atomic_json(&dir.join("spec.json"), &spec).unwrap();
             ids.push(id);

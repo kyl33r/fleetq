@@ -300,11 +300,38 @@ pub struct Job {
     /// Memory mode, expected peak and what a shared pool did to the job.
     #[serde(default)]
     pub memory: crate::memory::JobMemory,
+    /// The stall class the submitter asked for, and the one the job ran under.
+    #[serde(default, skip_serializing_if = "JobStall::is_empty")]
+    pub stall: JobStall,
     #[serde(skip)]
     pub helper_pid: Option<i32>,
     #[serde(skip)]
     pub helper_token: Option<u64>,
 }
+/// A job's stall class: what its submitter asked for, and what it ran under.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct JobStall {
+    /// The class named at submit; None leaves it to the rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested: Option<String>,
+    /// The class of the current or last run, chosen at launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran_under: Option<StallChoice>,
+}
+impl JobStall {
+    pub fn is_empty(&self) -> bool {
+        self.requested.is_none() && self.ran_under.is_none()
+    }
+}
+
+/// The stall class a run is watched under, and what chose it: `submit`, `rule:<name>` or
+/// `default`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StallChoice {
+    pub class: String,
+    pub source: String,
+}
+
 /// What a check job checks, and its related jobs (baseline run, flaky re-run).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CheckMeta {
@@ -460,6 +487,9 @@ pub struct RunSpec {
     /// Require host memory pressure before calling a flat job stalled.
     #[serde(default)]
     pub stall_requires_pressure: bool,
+    /// The stall class these settings come from, and what chose it, for the stop message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall_class: Option<StallChoice>,
     /// Host hooks to run when the job starts and ends, and the job facts they see.
     #[serde(default)]
     pub hooks: Vec<crate::hooks::HookSpec>,
@@ -485,6 +515,11 @@ pub struct RunSpec {
     /// nothing a daemon before v0.1.8 would not know.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keepalive: bool,
+    /// A closed control channel means the session watching the job dropped, not that
+    /// the job should end: the job runs on, and `cancel` in its directory stops it. Only
+    /// the helper of a remote job asks this of its host's supervisor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detach_on_eof: bool,
 }
 fn is_zero_u32(n: &u32) -> bool {
     *n == 0
@@ -539,6 +574,10 @@ pub enum Request {
         /// `reserved` or `shared` for this job; default: the mode of the host it runs on.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         memory_mode: Option<crate::memory::MemoryMode>,
+        /// The stall class to run under (`[stall_classes]`, or the built-in `wait`);
+        /// default: the first matching rule's, else `default`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stall_class: Option<String>,
     },
     Status {
         id: String,

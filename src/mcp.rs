@@ -65,6 +65,10 @@ struct SubmitParams {
     /// reserved: hold max_memory for this job. shared: share the host's measured pool,
     /// where the job may be paused under memory pressure. Omitted: the host's mode.
     memory_mode: Option<String>,
+    /// Stall class: "wait" for work that sits idle on something else (a model, a network),
+    /// so the stall watchdog leaves it alone; or a class from the daemon's [stall_classes].
+    /// Omitted: the first matching rule's class, else "default".
+    stall_class: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -387,6 +391,7 @@ impl Adapter {
             keep: p.keep,
             retry: None,
             memory_mode: memory_mode(p.memory_mode.as_deref())?,
+            stall_class: p.stall_class,
         })
     }
     async fn wait_many_for(&self, p: WaitManyParams) -> ToolResponse {
@@ -772,7 +777,7 @@ mod tests {
             json!(["cwd", "submission_token"])
         );
         let properties = submit.input_schema["properties"].as_object().unwrap();
-        assert_eq!(properties.len(), 13);
+        assert_eq!(properties.len(), 14);
         for field in [
             "cwd",
             "submission_token",
@@ -787,6 +792,7 @@ mod tests {
             "labels",
             "keep",
             "memory_mode",
+            "stall_class",
         ] {
             assert!(properties.contains_key(field), "missing {field}");
         }
