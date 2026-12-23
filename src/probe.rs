@@ -23,7 +23,7 @@ use std::{
     io::{Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+        unix::fs::{DirBuilderExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -269,29 +269,22 @@ fn control_option(path: &Path) -> String {
 /// ssh for one probe on `host`, through the master at `master` when given, else on a
 /// connection of its own. fleetq's options come first, so they win over the host's.
 pub fn ssh(host: &HostConfig, master: Option<&Path>) -> Option<Command> {
-    let control = master.map(control_option);
-    let options: Vec<&str> = match &control {
-        Some(path) => vec![
-            "-o",
-            "ControlMaster=auto",
-            "-o",
-            path,
-            "-o",
-            "ControlPersist=10m",
-            "-o",
-            "ConnectTimeout=10",
-        ],
-        None => vec![
-            "-o",
-            "ControlMaster=no",
-            "-o",
-            "ControlPath=none",
-            "-o",
-            "ConnectTimeout=10",
-        ],
+    let remote_command = format!("{} __probe-run", shell_word(&host.bin));
+    let Some(path) = master else {
+        return crate::remote::ssh_own(host, &remote_command).ok();
     };
-    let mut cmd = host.ssh_command_with(&options)?;
-    cmd.arg(format!("{} __probe-run", shell_word(&host.bin)));
+    let control = control_option(path);
+    let mut cmd = host.ssh_command_with(&[
+        "-o",
+        "ControlMaster=auto",
+        "-o",
+        &control,
+        "-o",
+        "ControlPersist=10m",
+        "-o",
+        "ConnectTimeout=10",
+    ])?;
+    cmd.arg(remote_command);
     Some(cmd)
 }
 
@@ -341,14 +334,11 @@ pub fn prune_file(path: &Path, cutoff_ms: u64) -> Result<()> {
     if kept.len() == text.lines().count() {
         return Ok(());
     }
-    let temp = path.with_extension("jsonl.tmp");
     let mut body = kept.join("\n");
     if !body.is_empty() {
         body.push('\n');
     }
-    std::fs::write(&temp, body)?;
-    std::fs::rename(temp, path)?;
-    Ok(())
+    crate::native::atomic_write(path, body.as_bytes())
 }
 
 /// The daemon's probe state: the limits, and the log's writer.
@@ -519,12 +509,7 @@ impl Call {
         let Some(dir) = path.parent() else {
             return false;
         };
-        let private = std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .and_then(|()| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)));
-        if let Err(e) = private {
+        if let Err(e) = crate::native::private_dir(dir) {
             eprintln!("fleetq: probe master directory {}: {e}", dir.display());
             return false;
         }

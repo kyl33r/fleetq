@@ -121,7 +121,7 @@ fn ssh(host: &HostConfig, remote_command: &str) -> Result<Command> {
 /// its dispatch holder), on a connection of its own. A shared master connection that
 /// dies, or one the user's ssh configuration set up, would take every job on the host
 /// with it; command-line options win over `~/.ssh/config`.
-fn ssh_own(host: &HostConfig, remote_command: &str) -> Result<Command> {
+pub(crate) fn ssh_own(host: &HostConfig, remote_command: &str) -> Result<Command> {
     let mut cmd = host
         .ssh_command_with(&[
             "-o",
