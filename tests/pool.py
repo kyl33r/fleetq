@@ -300,23 +300,18 @@ def quiet_hosts(f, remote):
 
 
 def lost_links(f, remote):
-    # A host that sent keepalives goes silent for the window (60 s; 9 s in this test):
-    # the helper gives the connection up long before the job's 60 s limit. Nobody can
-    # say from here whether the run is over on the host, so the job ends there and is
-    # not run again beside it, though it has an attempt left.
+    # A host that sent keepalives goes silent for the window (60 s; 9 s in this test)
+    # over a session ssh keeps open. The helper gives the session up, not the run: its
+    # job runs on, and the host still answers new connections, so the helper looks for
+    # the run there until it ends. Its result and output come back, and it ran once.
     started = time.monotonic()
-    job, _ = f.ticker("unheard", labels=["mute"])
-    result = f.wait(job, timeout=45)
-    assert time.monotonic() - started < 45
-    assert result["state"] == "stalled" and result["attempt"] == 1 and result["max_attempts"] == 2 and "history" not in result, result
-    message = result["outcome"]["message"]
-    assert message.startswith("connection to mute lost after 9 s of silence; the run may still be going on the host (") and message.endswith("not retried automatically, resubmit once you have checked"), message
-    assert f"jobs/{job['id']}" in message, message
-    assert (remote / "mute-host" / ".local/state/fleetq-remote/jobs" / job["id"] / "stdout").exists()
-    time.sleep(3)
-    assert f.status(job)["state"] == "stalled"
-    assert [x["next"] for x in f.rpc("failures", limit=20)["failures"] if x["id"] == job["id"]] == ["final"]
-    print("PASS: a connection gone silent is given up, and its job is not run again beside the lost run", flush=True)
+    job = f.submit(["/bin/sh", "-c", "sleep 16; echo finished"], timeout=60000, memory=16 * MIB, labels=["mute"])
+    result = f.wait(job, timeout=50)
+    assert time.monotonic() - started < 50
+    assert result["state"] == "succeeded" and result["attempt"] == 1 and "history" not in result, result
+    assert f.logs(job).endswith(b"finished\n"), f.logs(job)
+    assert not [x for x in f.rpc("failures", limit=20)["failures"] if x["id"] == job["id"]]
+    print("PASS: a connection gone silent is given up, but its run is followed to its result", flush=True)
 
 
 def lost_helper(f):

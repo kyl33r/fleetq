@@ -348,7 +348,24 @@ impl Config {
     /// The stall class `job` runs under: the one it was submitted with, else the first
     /// rule with a `class` effect that matches it, else `default`.
     pub fn stall_choice(&self, job: &Job) -> StallChoice {
-        let _ = job;
+        // A class a reload removed while the job waited leaves the choice to the rules.
+        if let Some(class) = job
+            .stall
+            .requested
+            .as_ref()
+            .filter(|c| self.stall_classes.contains_key(*c))
+        {
+            return StallChoice {
+                class: class.clone(),
+                source: "submit".into(),
+            };
+        }
+        if let Some((rule, class)) = crate::rules::class_for(&self.rules, job) {
+            return StallChoice {
+                class: class.into(),
+                source: format!("rule:{rule}"),
+            };
+        }
         StallChoice {
             class: DEFAULT_STALL_CLASS.into(),
             source: DEFAULT_STALL_CLASS.into(),

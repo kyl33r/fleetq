@@ -339,15 +339,26 @@ A host without `ssh` is the local machine. For a remote host fleetq:
    host, and checks it out into a per-run worktree that is removed afterwards;
 4. copies the logs and result back.
 
-A dropped connection interrupts the remote job, and the remote supervisor cleans up its
-own process tree. ssh can stay open for many minutes over a connection that is gone (the
-daemon's machine slept, the network changed), so each side also watches the other:
+A dropped connection does not end the remote job. The host's supervisor runs it on,
+and the helper looks for the run with short ssh commands every 2 s: once its result is
+there, the logs and result come back as usual. The helper stops looking at the job's
+own deadline (plus 90 s), or after 5 minutes in which the host answers nothing; then
+the job ends as `stalled` with "link lost: ...". A stop asked for while the session is
+down (a cancel, a daemon shutdown, a memory pool kill) reaches the host as a `cancel`
+file in the run's directory. To stop the remote job, the daemon's side sends its
+helper SIGTERM first, so the helper can pass the stop on; the helper is killed 40 s
+later if it has not ended. A job on the daemon's own machine still ends when the
+daemon goes away.
+
+ssh can stay open for many minutes over a connection that is gone (the daemon's machine
+slept, the network changed), so each side also watches the other:
 
 - A host's supervisor reports that it is alive every 5 s, from before the job starts
   to after its end hooks (only for a helper, which asks for it; a local supervisor
   sends its daemon nothing new). Once the helper has seen one such report, 60 s
-  without any word from the host is a lost connection: the job ends as `stalled` with
-  "connection to <host> lost after 60 s of silence". It is not retried, because the
+  without any word from the host is a lost session: the helper gives it up and looks
+  for the run as above. A job whose run cannot be found ends as `stalled` with "link
+  lost: connection to <host> lost after N s of silence". It is not retried, because the
   run may still be going on the host and a retry could run beside it: check the host,
   then resubmit. A host that has never sent the report (fleetq v0.1.7 or older, or a
   supervisor that has not started) is not judged this way.
@@ -658,7 +669,11 @@ files in the lane (a lane too large to look through counts as used now). From th
   - timeout;
   - memory cap: RSS on Linux, physical footprint on macOS;
   - stall: CPU flat for `stall_after` while memory is under pressure (cgroup v2
-    `memory.events` high events on Linux, the VM pressure level on macOS);
+    `memory.events` high events on Linux, the VM pressure level on macOS). A Linux host
+    with no cgroup that sets `memory.high` has no pressure signal, so there a flat job
+    counts as pressured. The thresholds come from the job's stall class (see below), and
+    the stop message names the class, what chose it, the thresholds, the CPU the job
+    burned and where the pressure reading came from;
   - OOM attribution from the cgroup's `oom_kill`.
 - **One retry** at low priority, carrying the task outline. It prefers a host other
   than the one that killed it. Every kill goes to `failures.jsonl` (`fleetq failures`).
@@ -681,10 +696,28 @@ Top level:
 | `max_attempts` | 2 | 1 or 2: whether a watchdog kill retries once. |
 | `session_ttl` | `20m` | Silence after which a session's jobs are cancelled. |
 | `priority_aging` | `20m` | A waiting job rises one priority level per interval. |
-| `stall_after`, `stall_min_cpu`, `stall_requires_pressure` | `5m`, `1s`, `true` | Stall detection; `stall_after = "off"` disables it. |
+| `stall_after`, `stall_min_cpu`, `stall_requires_pressure` | `5m`, `1s`, `true` | Stall detection; `stall_after = "off"` disables it. These are the `default` stall class. |
+| `[stall_classes.<name>]` | | Other stall classes, with any of the three keys above; unset keys take the top-level values. `wait` is built in, with the stall watchdog off. |
 | `env_allow`, `allow_secret_env`, `[env]` | | Environment policy. |
 | `disk_scan_interval` | `5m` | How often each host's workspaces are found and measured, and its GC runs (see Disk). |
 | `disk_gc` | `true` | Whether the daemon runs GC on its own. |
+
+A job's stall class comes from `--stall-class` at submit (MCP: `stall_class`), else the
+first rule with a `class` effect that matches it, else `default`. Use `wait` for work
+that sits idle on something else, such as a model or a network call; its queue's
+wall-clock limit still bounds it:
+
+```toml
+[stall_classes.batch]
+stall_after = "30m"
+
+[[rules]]
+name = "model-bound"
+when = { labels = "model-bound" }
+class = "wait"
+```
+
+The class is chosen when the job starts and shown in its record as `stall.ran_under`.
 
 The tables:
 
@@ -704,7 +737,7 @@ The tables:
   `high_water` (0.90), `critical` (0.97), `max_pause` (`10m`) and `kill_requeue`
   (default true; false only pauses at `critical`). `runners` defaults to 2 on a `reserved` host and to no limit on
   a `shared` one.
-- `[[rules]]`: `name`, `when`, and one of `require`, `prefer`, `refuse`, `external`.
+- `[[rules]]`: `name`, `when`, and one of `require`, `prefer`, `refuse`, `external`, `class` (a stall class).
 - `[[repos]]`: `name`, `match`, `base`, `setup`, `labels`, `touched`, `tests_check`,
   `lanes` (`root`, `stash`, `stash_dir`, `keep`), `toolchain` (each `name`,
   `version_file`, `command`: the checkout's pinned version must equal the command's

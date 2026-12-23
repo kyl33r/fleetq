@@ -1670,6 +1670,7 @@ mod tests {
             pause_budget_ms: None,
             rerun: 0,
             keepalive: false,
+            detach_on_eof: false,
         }
     }
     fn call(root: &Path, op: Op) -> Value {

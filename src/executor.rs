@@ -97,6 +97,7 @@ impl Executor for Ssh {
             pause_budget_ms: job.pause_budget_ms,
             rerun: job.rerun,
             keepalive: false,
+            detach_on_eof: false,
         })
     }
     /// The outcome the host reported, when the helper fetched one.

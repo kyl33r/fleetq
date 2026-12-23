@@ -1012,6 +1012,7 @@ mod maintenance_tests {
                 pause_budget_ms: None,
                 rerun: 0,
                 keepalive: false,
+                detach_on_eof: false,
             };
             native::atomic_json(&dir.join("spec.json"), &spec).unwrap();
             ids.push(id);

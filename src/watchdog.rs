@@ -127,13 +127,21 @@ impl Monitor for Stall {
             self.pressured = false;
             return None;
         }
-        if obs.elapsed.saturating_sub(start) >= self.window && self.pressured {
+        let quiet = obs.elapsed.saturating_sub(start);
+        if quiet >= self.window && self.pressured {
+            let class = match &self.class {
+                Some(c) => format!("stall class {} ({})", c.class, c.source),
+                None => "stall watchdog".into(),
+            };
             return Some((
                 JobState::Stalled,
                 format!(
-                    "under {} ms of CPU in {}s while memory was under pressure",
+                    "{class}: {} ms of CPU in {} s, under stall_min_cpu {} ms per stall_after {} s; memory pressure {}",
+                    cpu.saturating_sub(start_cpu),
+                    quiet.as_secs(),
                     self.min_cpu.as_millis(),
-                    self.window.as_secs()
+                    self.window.as_secs(),
+                    self.pressure.source()
                 ),
             ));
         }

@@ -777,7 +777,7 @@ mod tests {
             json!(["cwd", "submission_token"])
         );
         let properties = submit.input_schema["properties"].as_object().unwrap();
-        assert_eq!(properties.len(), 13);
+        assert_eq!(properties.len(), 14);
         for field in [
             "cwd",
             "submission_token",

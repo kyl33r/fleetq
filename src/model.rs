@@ -515,6 +515,11 @@ pub struct RunSpec {
     /// nothing a daemon before v0.1.8 would not know.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keepalive: bool,
+    /// A closed control channel means the session watching the job dropped, not that
+    /// the job should end: the job runs on, and `cancel` in its directory stops it. Only
+    /// the helper of a remote job asks this of its host's supervisor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detach_on_eof: bool,
 }
 fn is_zero_u32(n: &u32) -> bool {
     *n == 0
