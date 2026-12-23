@@ -475,7 +475,10 @@ mod tests {
             &pin,
             vec![
                 ("host-a".into(), missing()),
-                ("host-b".into(), Ok(json!({"name": "web/a", "pinned": true}))),
+                (
+                    "host-b".into(),
+                    Ok(json!({"name": "web/a", "pinned": true})),
+                ),
             ],
         )
         .unwrap();
