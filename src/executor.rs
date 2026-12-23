@@ -108,3 +108,65 @@ impl Executor for Ssh {
             .unwrap_or(supervised)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::JobState;
+
+    fn host_reported(dir: &Path, state: JobState, message: &str) {
+        let o = Outcome {
+            state,
+            elapsed_ms: 7,
+            ..Outcome::interrupted(message)
+        };
+        std::fs::write(dir.join(REMOTE_RESULT), serde_json::to_vec(&o).unwrap()).unwrap();
+    }
+
+    fn supervised(state: JobState, message: &str) -> Outcome {
+        Outcome {
+            state,
+            ..Outcome::interrupted(message)
+        }
+    }
+
+    #[test]
+    fn a_limit_the_helper_hit_is_not_reported_as_a_client_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = Ssh(HostConfig::local("host-a", 1));
+        host_reported(dir.path(), JobState::Cancelled, "withdrawn by client");
+        for state in [
+            JobState::TimedOut,
+            JobState::MemoryExceeded,
+            JobState::MonitoringFailed,
+        ] {
+            let o = ssh.outcome(dir.path(), supervised(state, "the helper's limit"));
+            assert_eq!(o.state, state);
+            assert_eq!(o.message.as_deref(), Some("the helper's limit"));
+            assert_eq!(o.elapsed_ms, 7, "the host's figures stay");
+        }
+    }
+
+    #[test]
+    fn the_host_outcome_counts_otherwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = Ssh(HostConfig::local("host-a", 1));
+        host_reported(dir.path(), JobState::Cancelled, "withdrawn by client");
+        let o = ssh.outcome(
+            dir.path(),
+            supervised(JobState::Cancelled, "withdrawn by client"),
+        );
+        assert_eq!(o.state, JobState::Cancelled);
+        host_reported(
+            dir.path(),
+            JobState::TimedOut,
+            "queue wall-clock limit exceeded",
+        );
+        let o = ssh.outcome(dir.path(), supervised(JobState::Failed, "helper exited 1"));
+        assert_eq!(o.state, JobState::TimedOut);
+        assert_eq!(
+            o.message.as_deref(),
+            Some("queue wall-clock limit exceeded")
+        );
+    }
+}
