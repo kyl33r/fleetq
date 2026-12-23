@@ -98,6 +98,7 @@ impl Executor for Ssh {
             rerun: job.rerun,
             keepalive: false,
             detach_on_eof: false,
+            sync_timeout_ms: None,
         })
     }
     /// The outcome the host reported, when the helper fetched one. A limit the local

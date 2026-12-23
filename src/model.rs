@@ -520,6 +520,10 @@ pub struct RunSpec {
     /// the helper of a remote job asks this of its host's supervisor.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub detach_on_eof: bool,
+    /// For a remote check: the longest its commit may take to reach the host. None: no
+    /// limit of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_timeout_ms: Option<u64>,
 }
 fn is_zero_u32(n: &u32) -> bool {
     *n == 0

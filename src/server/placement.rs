@@ -179,6 +179,7 @@ impl Server {
             rerun: j.memory.killed_on.len() as u32,
             keepalive: false,
             detach_on_eof: false,
+            sync_timeout_ms: Some(self.cfg.sync_timeout_ms),
         };
         // Host hooks matching this job run on the host, inside its supervisor.
         let mut spec = spec;

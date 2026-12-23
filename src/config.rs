@@ -77,6 +77,9 @@ pub struct FileConfig {
     /// Named stall settings a job can run under instead of the global ones, chosen by a
     /// rule's `class` effect or at submit. Unset fields take the global values.
     pub stall_classes: BTreeMap<String, StallClassConfig>,
+    /// The longest a remote check may take to sync its commit to its host (build and
+    /// send the bundle). Past it the attempt ends as `timed_out`, a setup failure.
+    pub sync_timeout: String,
     /// Attempts per job by default; a watchdog kill with attempts left is retried at low priority.
     pub max_attempts: u32,
     /// How often each host's workspaces are found and measured, in the background, and
@@ -121,6 +124,7 @@ impl Default for FileConfig {
             stall_min_cpu: "1s".into(),
             stall_requires_pressure: true,
             stall_classes: BTreeMap::new(),
+            sync_timeout: "15m".into(),
             max_attempts: 2,
             disk_scan_interval: "5m".into(),
             disk_gc: None,
@@ -183,6 +187,7 @@ pub struct Config {
     pub stall_requires_pressure: bool,
     /// Every class by name, `default` and `wait` included.
     pub stall_classes: BTreeMap<String, StallSettings>,
+    pub sync_timeout_ms: u64,
     pub max_attempts: u32,
     pub disk_scan_ms: u64,
     pub disk_gc: Option<bool>,
@@ -280,6 +285,7 @@ impl Config {
             stall_min_cpu_ms: global.min_cpu_ms,
             stall_requires_pressure: global.requires_pressure,
             stall_classes,
+            sync_timeout_ms: duration(&raw.sync_timeout).context("sync_timeout")?,
             max_attempts: {
                 ensure!(
                     (1..=2).contains(&raw.max_attempts),

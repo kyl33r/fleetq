@@ -248,6 +248,7 @@ pub fn run_spec(dir: &Path, spec: &Spec) -> RunSpec {
         rerun: 0,
         keepalive: false,
         detach_on_eof: false,
+        sync_timeout_ms: None,
     }
 }
 

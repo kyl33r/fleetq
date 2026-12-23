@@ -202,6 +202,39 @@ def test_cache_reuse(f, repo, remote):
     print("PASS: checks of one repository share the host's cache, and later syncs are incremental", flush=True)
 
 
+def test_sync_timeout(f, repo, remote):
+    # A sync that takes too long ends the attempt as a named setup failure instead of
+    # leaving the job silent: here the host takes 30 s to take the bundle in, against a
+    # 2 s limit. While it waits, status names the stage and the log says what it sends.
+    old = f.config.read_text()
+    f.config.write_text('sync_timeout = "2s"\n' + old)
+    f.rpc("reload")
+    (remote / "slow-upload").touch()
+    try:
+        (repo / "slow.txt").write_text("slow\n")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "slow")
+        far = check(f, repo, "lint", labels=["far"], baseline=False)
+        seen = set()
+        deadline = time.monotonic() + 60
+        while (status := f.status(far))["state"] in ("queued", "starting", "running"):
+            seen.add((status.get("stage") or {}).get("stage"))
+            assert time.monotonic() < deadline, status
+            time.sleep(.1)
+        assert "upload" in seen, seen
+        assert status["state"] == "timed_out", status
+        message = status["outcome"]["message"]
+        assert message.startswith("sync to far exceeded 2s (bundle "), message
+        assert message.endswith(" MB)"), message
+        log = f.logs(far, stream="stderr").decode()
+        assert "== sync: " in log and "== check: " not in log, log
+    finally:
+        (remote / "slow-upload").unlink()
+        f.config.write_text(old)
+        f.rpc("reload")
+    print("PASS: a sync past sync_timeout fails as a named setup failure, and its stage shows meanwhile", flush=True)
+
+
 def lane_run(f, repo, lane, command, labels=()):
     job = check(f, repo, "run:" + command, lane=lane, labels=list(labels), baseline=False)
     return job, result_when(f, job, lambda r: r["kind"] == "result")
@@ -284,8 +317,9 @@ if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="jq-checks-", dir="/tmp")).resolve()
     (tmp / "bin").mkdir()
     ssh = tmp / "bin" / "ssh"
-    # Keep each commit bundle the helper sends, to see what a sync carried.
-    keep_bundles = 'case "$*" in *\'fetch -q "$b"\'*) tee "{remote}/bundle-$(date +%s)-$$" | /bin/sh -c "$*"; exit $? ;; esac\nexec /bin/sh -c "$*"'
+    # Keep each commit bundle the helper sends, to see what a sync carried; while
+    # `slow-upload` exists, the host takes 30 s to take it in.
+    keep_bundles = 'case "$*" in *\'fetch -q "$b"\'*) [ ! -e "{remote}/slow-upload" ] || sleep 30; tee "{remote}/bundle-$(date +%s)-$$" | /bin/sh -c "$*"; exit $? ;; esac\nexec /bin/sh -c "$*"'
     ssh.write_text(FAKE_SSH.replace('exec /bin/sh -c "$*"', keep_bundles).format(remote=tmp / "remote"))
     ssh.chmod(0o755)
     os.environ["PATH"] = f"{tmp / 'bin'}:{os.environ['PATH']}"
@@ -301,6 +335,7 @@ if __name__ == "__main__":
         test_setup_failure(fixture, broken)
         test_lanes(fixture, repo, tmp / "lanes")
         test_setup_env(fixture, repo)
+        test_sync_timeout(fixture, repo, tmp / "remote")
     except BaseException:
         print((fixture.root / "server.log").read_text(), file=sys.stderr)
         raise
