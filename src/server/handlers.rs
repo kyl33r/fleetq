@@ -19,11 +19,19 @@ impl Server {
                 keep,
                 retry,
                 memory_mode,
+                stall_class,
             } => {
                 ensure!(
                     !token.is_empty() && token.len() <= 256,
                     "token must be 1..256 bytes"
                 );
+                if let Some(class) = &stall_class {
+                    ensure!(
+                        self.cfg.stall_classes.contains_key(class),
+                        "stall class {class:?} is not configured ({})",
+                        self.cfg.stall_classes.keys().cloned().collect::<Vec<_>>().join(", ")
+                    );
+                }
                 validate_tags(&labels, session.as_deref())?;
                 if let Some(s) = &session {
                     self.touch_session(s);
@@ -69,6 +77,10 @@ impl Server {
                     helper_pid: None,
                     helper_token: None,
                     reservation_quarantined: false,
+                    stall: crate::model::JobStall {
+                        requested: stall_class,
+                        ran_under: None,
+                    },
                     priority,
                     labels,
                     session,

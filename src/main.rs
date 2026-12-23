@@ -82,6 +82,10 @@ enum Commands {
         /// Fail at once after a watchdog kill instead of retrying at low priority.
         #[arg(long)]
         no_retry: bool,
+        /// Stall class: `wait` for work that sits idle on something else, or a class
+        /// from [stall_classes]. Default: the first matching rule's class, else `default`.
+        #[arg(long)]
+        stall_class: Option<String>,
         #[arg(last = true)]
         argv: Vec<String>,
     },
@@ -1016,6 +1020,7 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
             session,
             keep,
             no_retry,
+            stall_class,
             env,
             argv,
         } => {
@@ -1048,7 +1053,7 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
                 overrides.insert(k.into(), v.into());
             }
             let token = token.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            let value=client::rpc(&socket,Request::Submit{token:token.clone(),context,timeout_ms:timeout.as_deref().map(config::duration).transpose()?,max_memory_bytes:max_memory.as_deref().map(config::bytes).transpose()?,emergency,env_overrides:overrides,priority:parse_priority(&priority)?,labels,session,keep,retry:Some(!no_retry),memory_mode:memory_mode.as_deref().map(fleetq::memory::MemoryMode::parse).transpose()?})
+            let value=client::rpc(&socket,Request::Submit{token:token.clone(),context,timeout_ms:timeout.as_deref().map(config::duration).transpose()?,max_memory_bytes:max_memory.as_deref().map(config::bytes).transpose()?,emergency,env_overrides:overrides,priority:parse_priority(&priority)?,labels,session,keep,retry:Some(!no_retry),memory_mode:memory_mode.as_deref().map(fleetq::memory::MemoryMode::parse).transpose()?,stall_class})
                 .with_context(||format!("submission token {token}; if outcome is unknown, retry the same submission with --token {token}"))?;
             if wait {
                 let value = client::wait(&socket, value["id"].as_str().context("missing job id")?)?;

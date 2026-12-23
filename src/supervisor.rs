@@ -844,17 +844,23 @@ fn watchdog_for(spec: &RunSpec) -> Vec<Box<dyn Monitor>> {
         cap_bytes: spec.memory_bytes,
         metric: native::MEMORY_METRIC,
     })];
-    if let Some(window) = spec.stall_after_ms {
-        let pressure = if spec.stall_requires_pressure {
-            watchdog::host_pressure()
-        } else {
-            Box::new(AlwaysPressure)
-        };
-        monitors.push(Box::new(Stall::new(
-            Duration::from_millis(window),
-            Duration::from_millis(spec.stall_min_cpu_ms),
-            pressure,
-        )));
+    let settings = crate::config::StallSettings {
+        after_ms: spec.stall_after_ms,
+        min_cpu_ms: spec.stall_min_cpu_ms,
+        requires_pressure: spec.stall_requires_pressure,
+    };
+    // A spec from a daemon before stall classes names none: its settings are the global ones.
+    let class = spec.stall_class.clone().unwrap_or(StallChoice {
+        class: crate::config::DEFAULT_STALL_CLASS.into(),
+        source: crate::config::DEFAULT_STALL_CLASS.into(),
+    });
+    let pressure = if settings.requires_pressure && settings.after_ms.is_some() {
+        watchdog::host_pressure()
+    } else {
+        Box::new(AlwaysPressure)
+    };
+    if let Some(stall) = Stall::for_class(settings, class, pressure) {
+        monitors.push(Box::new(stall));
     }
     monitors
 }

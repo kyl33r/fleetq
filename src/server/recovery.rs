@@ -191,6 +191,7 @@ mod recovery_tests {
             helper_token: None,
             memory: Default::default(),
             reservation_quarantined: false,
+            stall: Default::default(),
             priority: Default::default(),
             labels: Vec::new(),
             session: None,

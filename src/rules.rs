@@ -4,6 +4,7 @@
 //! - `require = { host = "...", tags = [...], os = "..." }`: hard constraint (Filter).
 //! - `prefer = { host = "...", tags = [...], weight = 50 }`: soft preference (Score).
 //! - `refuse = "reason"`: the job may not be queued at all (Admit).
+//! - `class = "<stall class>"`: the job runs under that stall class (the first match wins).
 //!
 //! Strings in `when` are anchored regular expressions. Prefer labels over name patterns:
 //! submitters attach `labels = ["personal"]` and rules match `labels = "personal"`.
@@ -54,6 +55,8 @@ pub struct RuleConfig {
     pub require: Option<HostMatchConfig>,
     pub prefer: Option<HostMatchConfig>,
     pub refuse: Option<String>,
+    /// The stall class a matching job runs under (`[stall_classes]`, or the built-in `wait`).
+    pub class: Option<String>,
     /// A custom stage: an external command that reads `{"v":1,"stage":..,"job":..,"host":..}`
     /// on stdin and prints `{"keep":true}` / `{"keep":false,"reason":".."}` (filter) or
     /// `{"score":n}` (score).
@@ -152,6 +155,7 @@ enum Effect {
     Prefer(HostMatch, i64),
     Refuse(String),
     External(External),
+    Class(String),
 }
 
 /// Verdicts are cached per (job, host) for a few seconds so dispatch does not spawn a
@@ -311,10 +315,11 @@ fn compile_one(r: &RuleConfig, name: &str, host_names: &[String]) -> Result<Rule
         r.prefer.is_some(),
         r.refuse.is_some(),
         r.external.is_some(),
+        r.class.is_some(),
     ];
     ensure!(
         effects.iter().filter(|e| **e).count() == 1,
-        "give exactly one of require, prefer, refuse or external"
+        "give exactly one of require, prefer, refuse, external or class"
     );
     let effect = if let Some(m) = &r.require {
         ensure!(m.weight.is_none(), "require.weight is only valid in prefer");
@@ -344,6 +349,8 @@ fn compile_one(r: &RuleConfig, name: &str, host_names: &[String]) -> Result<Rule
             fail_open: x.fail == Fail::Open,
             cache: Default::default(),
         })
+    } else if let Some(class) = &r.class {
+        Effect::Class(class.clone())
     } else {
         bail!("unreachable")
     };
@@ -351,6 +358,14 @@ fn compile_one(r: &RuleConfig, name: &str, host_names: &[String]) -> Result<Rule
         name: name.into(),
         when,
         effect,
+    })
+}
+
+/// The first rule with a `class` effect that matches `job`: its name and the class.
+pub fn class_for<'a>(rules: &'a [Rule], job: &Job) -> Option<(&'a str, &'a str)> {
+    rules.iter().find_map(|r| match &r.effect {
+        Effect::Class(class) if r.when.matches(job) => Some((r.name.as_str(), class.as_str())),
+        _ => None,
     })
 }
 
@@ -435,6 +450,7 @@ mod tests {
             stats: Stats::default(),
             outcome: None,
             reservation_quarantined: false,
+            stall: Default::default(),
             priority,
             labels: labels.iter().map(|s| s.to_string()).collect(),
             session: None,

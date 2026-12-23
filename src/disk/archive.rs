@@ -1170,6 +1170,7 @@ mod tests {
             stall_after_ms: None,
             stall_min_cpu_ms: 0,
             stall_requires_pressure: true,
+            stall_class: None,
             hooks: Vec::new(),
             hook_env: Default::default(),
             workspace: Some(super::super::Usage {
