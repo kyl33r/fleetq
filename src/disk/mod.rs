@@ -2274,6 +2274,6 @@ mod tests {
         );
         assert_eq!(owner_of(&[], Some("s1")), "s1");
         assert_eq!(owner_of(&[], None), UNKNOWN_OWNER);
-        assert!(valid_name("om/event-arena.2") && !valid_name("om/../x") && !valid_name("/x"));
+        assert!(valid_name("web/event-nightly.2") && !valid_name("web/../x") && !valid_name("/x"));
     }
 }

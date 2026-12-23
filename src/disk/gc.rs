@@ -1089,7 +1089,7 @@ mod tests {
     }
     fn policy() -> Policy {
         Policy {
-            host: "mini".into(),
+            host: "host-a".into(),
             ..Default::default()
         }
     }
@@ -1295,7 +1295,7 @@ mod tests {
         let text = std::fs::read_to_string(&f.host.notice).unwrap();
         assert_eq!(
             text.lines().next().unwrap(),
-            "fleetq: mini needs disk: 4.0 MiB free, below the 10.0 MiB floor; 6.0 MiB more needed"
+            "fleetq: host-a needs disk: 4.0 MiB free, below the 10.0 MiB floor; 6.0 MiB more needed"
         );
         assert!(text.contains("- demo/kept: pinned\n"), "{text}");
         f.free.store(20 * MIB, Ordering::SeqCst);
@@ -1308,7 +1308,7 @@ mod tests {
         let f = Fixture::new();
         let mut p = policy();
         p.floor = Some(10 * MIB);
-        let theirs = "fleetq: mini needs disk\n\n- root: /somewhere/else\n";
+        let theirs = "fleetq: host-a needs disk\n\n- root: /somewhere/else\n";
         std::fs::create_dir_all(f.host.notice.parent().unwrap()).unwrap();
         std::fs::write(&f.host.notice, theirs).unwrap();
         for free in [MIB, 20 * MIB] {
@@ -1350,15 +1350,15 @@ mod tests {
         let mut registry = Registry::default();
         for w in [
             lane(
-                "om/arena",
+                "web/nightly",
                 Kind::Lane,
-                "pane=arena",
+                "pane=nightly",
                 Some(31 << 30),
                 0,
                 true,
             ),
             lane(
-                "om/legacy-7",
+                "web/legacy-7",
                 Kind::Adopted,
                 UNKNOWN_OWNER,
                 Some(12 << 30),
@@ -1370,9 +1370,9 @@ mod tests {
             registry.workspaces.insert(w.name.clone(), w);
         }
         registry.archives.insert(
-            "om/old-20261201T000000Z.tar.zst".into(),
+            "web/old-20261201T000000Z.tar.zst".into(),
             Archive {
-                workspace: "om/old".into(),
+                workspace: "web/old".into(),
                 path: "/lanes/old".into(),
                 bytes: 3 << 30,
                 created_ms: now,
@@ -1383,7 +1383,7 @@ mod tests {
             },
         );
         let policy = Policy {
-            host: "mini".into(),
+            host: "host-a".into(),
             floor: Some(15 << 30),
             ..Default::default()
         };
@@ -1392,22 +1392,22 @@ mod tests {
             &f.store,
             (32 << 30) / 10,
             &registry,
-            &[json!({"name": "om/idle", "action": "archived", "freed_bytes": 9u64 << 30})],
+            &[json!({"name": "web/idle", "action": "archived", "freed_bytes": 9u64 << 30})],
             &[
-                json!({"name": "om/old@20261101T000000Z", "action": "purged", "freed_bytes": 1u64 << 30}),
+                json!({"name": "web/old@20261101T000000Z", "action": "purged", "freed_bytes": 1u64 << 30}),
             ],
             &[
-                json!({"name": "om/arena", "reason": "pinned"}),
-                json!({"name": "om/legacy-7", "reason": "used 2d ago, inside min_age 3d"}),
+                json!({"name": "web/nightly", "reason": "pinned"}),
+                json!({"name": "web/legacy-7", "reason": "used 2d ago, inside min_age 3d"}),
             ],
             now,
         );
         let expected = format!(
-            "fleetq: mini needs disk: 3.2 GiB free, below the 15.0 GiB floor; 11.8 GiB more needed
+            "fleetq: host-a needs disk: 3.2 GiB free, below the 15.0 GiB floor; 11.8 GiB more needed
 
-# fleetq NEEDS-DISK: mini
+# fleetq NEEDS-DISK: host-a
 
-- host: mini
+- host: host-a
 - root: {root}
 - written: 2026-11-30T00:53:20Z
 - free: 3.2 GiB
@@ -1423,21 +1423,21 @@ this file when it is.
 
 | workspace | kind | owner | size | idle | state |
 |---|---|---|---|---|---|
-| om/arena | lane | pane=arena | 31.0 GiB | 0s | live, pinned |
-| om/legacy-7 | adopted | unknown | 12.0 GiB | 2d | live |
+| web/nightly | lane | pane=nightly | 31.0 GiB | 0s | live, pinned |
+| web/legacy-7 | adopted | unknown | 12.0 GiB | 2d | live |
 | cache/0123abcd | cache | pane=build | not measured | 1d | live |
 
 1 archives take 3.0 GiB (budget 20.0 GiB).
 
 ## What GC did
 
-- archived om/idle: 9.0 GiB freed
-- purged om/old@20261101T000000Z: 1.0 GiB freed
+- archived web/idle: 9.0 GiB freed
+- purged web/old@20261101T000000Z: 1.0 GiB freed
 
 ## What GC could not evict
 
-- om/arena: pinned
-- om/legacy-7: used 2d ago, inside min_age 3d
+- web/nightly: pinned
+- web/legacy-7: used 2d ago, inside min_age 3d
 
 ## What it needs
 
@@ -1940,11 +1940,11 @@ this file when it is.
             &Adoption {
                 home: &f.top.join("home"),
                 dir,
-                repo: "om",
+                repo: "web",
                 setup: &["bun install".to_string()],
                 results: &[".eval-artifacts".to_string()],
                 roots: &BTreeMap::from([
-                    ("om".to_string(), "legacy".to_string()),
+                    ("web".to_string(), "legacy".to_string()),
                     ("eval".to_string(), "~/eval-lanes/".to_string()),
                 ]),
                 dry_run,
@@ -1970,7 +1970,7 @@ this file when it is.
         set_modified(&root.join("a/src/deep/wip.rs"), day_ago);
         // fleetq already tracks `b`, under its own name and owner.
         let tracked = Workspace {
-            name: "om/night".into(),
+            name: "web/night".into(),
             kind: Kind::Lane,
             path: root.join("b").to_string_lossy().into_owned(),
             repo: None,
@@ -1992,15 +1992,15 @@ this file when it is.
             .unwrap();
         let before = std::fs::read(f.store.root().join(REGISTRY)).unwrap();
         let preview = adopt_in(&f, &[], true);
-        assert_eq!(names(&preview["adopted"]), ["om/a"], "{preview}");
+        assert_eq!(names(&preview["adopted"]), ["web/a"], "{preview}");
         assert_eq!(
             std::fs::read(f.store.root().join(REGISTRY)).unwrap(),
             before
         );
 
         let done = adopt_in(&f, &[], false);
-        assert_eq!(names(&done["adopted"]), ["om/a"], "{done}");
-        assert_eq!(done["kept"][0]["name"], "om/b");
+        assert_eq!(names(&done["adopted"]), ["web/a"], "{done}");
+        assert_eq!(done["kept"][0]["name"], "web/b");
         let skipped: Vec<&str> = done["skipped"]
             .as_array()
             .unwrap()
@@ -2015,7 +2015,7 @@ this file when it is.
             ]
         );
         let registry = f.store.load().unwrap();
-        let a = &registry.workspaces["om/a"];
+        let a = &registry.workspaces["web/a"];
         assert_eq!(
             (a.kind, a.owner.as_str(), a.pinned),
             (Kind::Adopted, UNKNOWN_OWNER, false)
@@ -2025,7 +2025,7 @@ this file when it is.
             "the newest of the dir, HEAD, the index and the lane's files"
         );
         assert_eq!(a.results, [".eval-artifacts"]);
-        assert_eq!(registry.workspaces["om/night"], tracked);
+        assert_eq!(registry.workspaces["web/night"], tracked);
         assert_eq!(registry.workspaces.len(), 2);
         assert!(!registry
             .workspaces
@@ -2055,12 +2055,12 @@ this file when it is.
             .spawn()
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(200));
-        let done = adopt_in(&f, &["om/b".to_string()], false);
+        let done = adopt_in(&f, &["web/b".to_string()], false);
         sleeper.kill().unwrap();
         sleeper.wait().unwrap();
         assert_eq!(
             names(&done["adopted"]),
-            ["om/a", "om/b", "om/idle"],
+            ["web/a", "web/b", "web/idle"],
             "{done}"
         );
         assert!(done["adopted"][0]["pinned_because"]
@@ -2074,9 +2074,9 @@ this file when it is.
         assert_eq!(done["adopted"][2]["pinned"], false);
         f.free.store(0, Ordering::SeqCst);
         let run = f.gc(&policy(), &[], false);
-        assert_eq!(names(&run["evicted"]), ["om/idle"], "{run}");
-        assert_eq!(reason(&run, "om/a"), "pinned");
-        assert_eq!(reason(&run, "om/b"), "pinned");
+        assert_eq!(names(&run["evicted"]), ["web/idle"], "{run}");
+        assert_eq!(reason(&run, "web/a"), "pinned");
+        assert_eq!(reason(&run, "web/b"), "pinned");
         assert!(root.join("a").exists() && root.join("b").exists() && !root.join("idle").exists());
     }
 
@@ -2110,18 +2110,18 @@ this file when it is.
         };
         assert_eq!(
             refused("eval-lanes"),
-            "eval-lanes is the lanes.root of repo eval, not om: adopt it with --repo eval"
+            "eval-lanes is the lanes.root of repo eval, not web: adopt it with --repo eval"
         );
         assert_eq!(
             refused("projects"),
-            "projects is not the lanes.root of repo om (legacy); --force adopts it anyway"
+            "projects is not the lanes.root of repo web (legacy); --force adopts it anyway"
         );
         assert!(adopt_dir(&f, "projects", &[], true, true).is_ok());
         // The same place, however it is written.
         let absolute = f.top.join("home/legacy");
         for dir in ["legacy", "~/legacy/", absolute.to_str().unwrap()] {
             let done = adopt_dir(&f, dir, &[], true, false).unwrap();
-            assert_eq!(names(&done["adopted"]), ["om/a", "om/b"], "{dir}");
+            assert_eq!(names(&done["adopted"]), ["web/a", "web/b"], "{dir}");
         }
     }
 
@@ -2133,7 +2133,7 @@ this file when it is.
             std::fs::create_dir_all(root.join(lane).join(".git")).unwrap();
         }
         let done = adopt_in(&f, &[], false);
-        assert_eq!(names(&done["adopted"]), ["om/a_b"], "{done}");
+        assert_eq!(names(&done["adopted"]), ["web/a_b"], "{done}");
         assert!(
             done["skipped"][0]["reason"]
                 .as_str()
@@ -2141,7 +2141,7 @@ this file when it is.
                 .contains("already taken"),
             "{done}"
         );
-        assert!(f.store.load().unwrap().workspaces["om/a_b"]
+        assert!(f.store.load().unwrap().workspaces["web/a_b"]
             .path
             .ends_with("a b"));
     }

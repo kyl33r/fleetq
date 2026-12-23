@@ -4,14 +4,15 @@
 #       Bump Cargo.toml and Cargo.lock, roll changelog.d into CHANGELOG.md, commit
 #       "release: version X.Y.Z", tag vX.Y.Z and push the branch (main) and the tag.
 #   scripts/release.sh --local [--dry-run] X.Y.Z
-#       After the tag is pushed: build release.yml's bundles over ssh on the Mac mini and
-#       emu from a clean clone of the tag, then create or update the GitHub release.
+#       After the tag is pushed: build release.yml's bundles over ssh on a macOS host
+#       ($FLEETQ_MAC_HOST) and a Linux host ($FLEETQ_LINUX_HOST), each an ssh destination,
+#       from a clean clone of the tag, then create or update the GitHub release.
 # --dry-run prints every change and command and changes nothing.
 set -euo pipefail
 
 repo=kyl33r/fleetq
-mac_host=${FLEETQ_MAC_HOST:-kyler-mini}
-linux_host=${FLEETQ_LINUX_HOST:-kyler@emu-box}
+mac_host=${FLEETQ_MAC_HOST:-}
+linux_host=${FLEETQ_LINUX_HOST:-}
 # The bundles --local builds on each host. aarch64-unknown-linux-gnu has no arm64 Linux host
 # here, so only release.yml builds it.
 mac_targets="aarch64-apple-darwin x86_64-apple-darwin"
@@ -121,7 +122,7 @@ EOF
     build="cargo build --release --locked --target $target"
     case $target in
       *-apple-darwin) build="rustup target add $target && $build" ;;
-      # emu has no Rust toolchain; rootless podman supplies one without installing it.
+      # A Linux host without a Rust toolchain gets one from rootless podman, installing nothing.
       *-linux-gnu) build="if command -v cargo >/dev/null; then $build; else podman run --rm -v \"\$PWD\":/src \
 -v fleetq-cargo-registry:/usr/local/cargo/registry -w /src $rust_image $build; fi" ;;
     esac
@@ -149,6 +150,8 @@ build_on() {
 
 build_local() {
   local rc=0 notes bundles mac linux
+  [[ -n $mac_host ]] || die "set FLEETQ_MAC_HOST to the ssh destination of a macOS build host"
+  [[ -n $linux_host ]] || die "set FLEETQ_LINUX_HOST to the ssh destination of a Linux build host"
   sha=$(git ls-remote origin "refs/tags/$tag^{}" | cut -f1) || rc=$?
   if [[ -z $sha ]]; then
     ((dry_run)) || die "tag $tag is not on origin (exit $rc); push it first"

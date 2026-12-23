@@ -648,10 +648,10 @@ mod tests {
             script("ZWNobyBoZWxsbyB3b3JsZCBmcm9tIGEgc2NyaXB0Cg=="),
             script("bHMgLWxhIC90bXAgJiYgZWNobyBkb25lIHdpdGggaXQK"),
         );
-        let om = |command: &str| key("/repo", &["pane=om"], command);
-        assert_eq!(om(&one), om(&one));
-        assert_ne!(om(&one), om(&other));
-        assert_ne!(om(&one), key("/repo", &["pane=x"], &one));
+        let web = |command: &str| key("/repo", &["pane=web"], command);
+        assert_eq!(web(&one), web(&one));
+        assert_ne!(web(&one), web(&other));
+        assert_ne!(web(&one), key("/repo", &["pane=x"], &one));
         // Only what names one run is dropped.
         assert_eq!(
             command_shape(

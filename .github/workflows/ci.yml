@@ -27,6 +27,12 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: scripts/changelog.sh check "$BASE_SHA" "$HEAD_SHA"
+      # The denylist lives outside the repository, so here the check only reports that it
+      # skipped; it runs for real in the pre-push hook of a machine that has the list.
+      - name: No private names in tracked files or commit messages
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: scripts/private-names.sh check "$BASE_SHA"
   test:
     if: ${{ !endsWith(github.event.action, 'labeled') }}
     strategy:

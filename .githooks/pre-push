@@ -1,0 +1,4 @@
+#!/bin/sh
+# Refuse a push whose tracked files or commit messages name something on the private
+# denylist (scripts/private-names.sh). Enable once: git config core.hooksPath .githooks
+exec scripts/private-names.sh check origin/main

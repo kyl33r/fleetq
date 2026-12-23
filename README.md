@@ -49,14 +49,14 @@ mismatch, then swaps the binary in with one rename. The old binary stays next to
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/kyl33r/fleetq/main/scripts/install.sh | sh -s -- latest
-scripts/install.sh v0.1.6 --dest ~/om-work/fleetq/bin   # from a checkout, a pinned version
+scripts/install.sh v0.1.6 --dest <home>/tools/fleetq/bin   # from a checkout, a pinned version
 ```
 
 | Host | Command | Installs to |
 | --- | --- | --- |
-| Laptop (the coordinator) | `scripts/install.sh latest` | `~/.local/bin/fleetq` |
-| Mac mini | `scripts/install.sh latest` | `~/.local/bin/fleetq` |
-| emu | `scripts/install.sh latest --dest ~/om-work/fleetq/bin` | `~/om-work/fleetq/bin/fleetq` |
+| The coordinator | `scripts/install.sh latest` | `~/.local/bin/fleetq` |
+| `<host-a>`, a host with fleetq on its `PATH` | `scripts/install.sh latest` | `~/.local/bin/fleetq` |
+| `<host-b>`, a host whose `hosts.bin` points elsewhere | `scripts/install.sh latest --dest <home>/tools/fleetq/bin` | `<home>/tools/fleetq/bin/fleetq` |
 
 On the coordinator, restart the daemon after the swap so it runs the new binary. To roll
 back, move `fleetq.bak-<old version>` over `fleetq`.
@@ -495,7 +495,7 @@ it was used.
 
 ```sh
 fleetq workspaces                    # every host: name, kind, owner, size, age, state
-fleetq workspaces --host mini --mine # this pane's or session's workspaces on one host
+fleetq workspaces --host host-a --mine # this pane's or session's workspaces on one host
 fleetq pin web/nightly               # mark a workspace to keep
 fleetq unpin web/nightly
 ```
@@ -529,7 +529,7 @@ Ignored files are never archived: `node_modules`, `dist`, build caches and `.env
 are named in the manifest and go with the working copy.
 
 ```sh
-fleetq restore web/nightly --host mini
+fleetq restore web/nightly --host host-a
 ```
 
 `restore` rebuilds the lane where it was: it clones from the repo cache, adds the bundle,
@@ -585,7 +585,7 @@ and reports what it would evict and what it would spare, with the reason for eac
 
 ```toml
 [[hosts]]
-name = "mini"
+name = "host-a"
 min_free_disk = "15GiB"         # the floor: placement holds jobs below it
 disk_high_water = "50GiB"       # GC evicts while free disk is below this
 min_age = "3d"                  # GC leaves anything used more recently alone
@@ -681,8 +681,8 @@ and age.
 ### Adopting lanes fleetq did not make
 
 ```sh
-fleetq adopt om-offload/lanes --repo om --host mini --dry-run
-fleetq adopt om-offload/lanes --repo om --host mini
+fleetq adopt lanes/web --repo web --host <host-a> --dry-run
+fleetq adopt lanes/web --repo web --host <host-a>
 ```
 
 `adopt` registers each git checkout directly under the directory (relative to the host's
@@ -843,9 +843,9 @@ the assets of an existing one.
 
 | Target | Built on | How |
 | --- | --- | --- |
-| `aarch64-apple-darwin` | Mac mini (`FLEETQ_MAC_HOST`, default `kyler-mini`) | native `cargo` |
-| `x86_64-apple-darwin` | Mac mini | `rustup target add x86_64-apple-darwin`, then `cargo` |
-| `x86_64-unknown-linux-gnu` | emu (`FLEETQ_LINUX_HOST`, default `kyler@emu-box`) | `cargo` if installed, else rootless `podman` with `rust:1-bookworm` |
+| `aarch64-apple-darwin` | `<host-a>`, a macOS host (`FLEETQ_MAC_HOST`, required) | native `cargo` |
+| `x86_64-apple-darwin` | `<host-a>` | `rustup target add x86_64-apple-darwin`, then `cargo` |
+| `x86_64-unknown-linux-gnu` | `<host-b>`, a Linux host (`FLEETQ_LINUX_HOST`, required) | `cargo` if installed, else rootless `podman` with `rust:1-bookworm` |
 | `aarch64-unknown-linux-gnu` | skipped | no arm64 Linux host; only release.yml builds it |
 
 The builds use plain ssh rather than `fleetq submit`: the release path should not depend
@@ -853,4 +853,4 @@ on the coordinator daemon it is about to replace.
 
 ## License
 
-MIT. Copyright (c) 2026 chrihop, and 2026 Kyler Lee for the fork's changes.
+MIT; see [LICENSE](LICENSE).

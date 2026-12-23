@@ -3,6 +3,10 @@
 fleetq is a general-purpose macOS and Linux job scheduler for cooperating AI agents.
 Keep examples and fixtures self-contained. Do not add personal paths, internal
 project names, real job records, exported environments, or private test output.
+Hosts in examples are `host-a` and `host-b`, paths `<home>/...`. `scripts/private-names.sh
+check` fails on any name in a private denylist kept outside the repository
+(`$FLEETQ_PRIVATE_DENYLIST`, default `~/.config/fleetq/private-names.txt`); enable it
+before every push with `git config core.hooksPath .githooks`.
 Use synthetic subprocesses for integration tests.
 
 Build with `cargo build --release --locked`; run `cargo test --locked` and
