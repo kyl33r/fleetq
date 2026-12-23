@@ -96,8 +96,9 @@ case "$*" in
     touch "{remote}/dropped"
     fifo="{remote}/control.fifo"; rm -f "$fifo"; mkfifo "$fifo"
     /bin/sh -c "$*" < "$fifo" &
-    exec 3> "$fifo"
-    cat <&0 >&3 &
+    exec 3> "$fifo" 4<&0
+    # dash gives a background command /dev/null as stdin even with <&0; fd 4 is the session's.
+    cat <&4 >&3 &
     sleep 2
     kill $! 2>/dev/null
     exec 3>&-
