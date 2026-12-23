@@ -687,7 +687,7 @@ fn monitor(
             }
             Ok(n) => {
                 let bytes = &control[..n];
-                if let Some(byte) = [b'C', b'S', b'K'].into_iter().find(|b| bytes.contains(b)) {
+                if let Some(byte) = b"CSK".iter().copied().find(|b| bytes.contains(b)) {
                     if reason.is_none() {
                         stop_byte = byte;
                     }

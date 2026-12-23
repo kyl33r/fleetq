@@ -29,7 +29,12 @@ impl Server {
                     ensure!(
                         self.cfg.stall_classes.contains_key(class),
                         "stall class {class:?} is not configured ({})",
-                        self.cfg.stall_classes.keys().cloned().collect::<Vec<_>>().join(", ")
+                        self.cfg
+                            .stall_classes
+                            .keys()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     );
                 }
                 validate_tags(&labels, session.as_deref())?;

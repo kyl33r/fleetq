@@ -441,20 +441,28 @@ fn resolve_stall_classes(
             "stall_classes.default: the global stall settings are the default class"
         );
         ensure!(
-            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)),
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)),
             "stall_classes.{name}: a class name is letters, digits, - and _"
         );
-        let settings = StallSettings {
-            after_ms: match &c.stall_after {
-                Some(s) => stall_after(s).with_context(|| format!("stall_classes.{name}.stall_after"))?,
-                None => global.after_ms,
-            },
-            min_cpu_ms: match &c.stall_min_cpu {
-                Some(s) => duration(s).with_context(|| format!("stall_classes.{name}.stall_min_cpu"))?,
-                None => global.min_cpu_ms,
-            },
-            requires_pressure: c.stall_requires_pressure.unwrap_or(global.requires_pressure),
-        };
+        let settings =
+            StallSettings {
+                after_ms: match &c.stall_after {
+                    Some(s) => stall_after(s)
+                        .with_context(|| format!("stall_classes.{name}.stall_after"))?,
+                    None => global.after_ms,
+                },
+                min_cpu_ms: match &c.stall_min_cpu {
+                    Some(s) => duration(s)
+                        .with_context(|| format!("stall_classes.{name}.stall_min_cpu"))?,
+                    None => global.min_cpu_ms,
+                },
+                requires_pressure: c
+                    .stall_requires_pressure
+                    .unwrap_or(global.requires_pressure),
+            };
         classes.insert(name.clone(), settings);
     }
     Ok(classes)
@@ -493,9 +501,11 @@ mod stall_class_tests {
     /// whole time, is stopped as stalled under the class `cfg` gives it.
     fn stopped_when_idle(cfg: &Config, job: &Job) -> bool {
         let class = cfg.stall_choice(job);
-        let Some(mut stall) =
-            Stall::for_class(cfg.stall_settings(&class.class), class, Box::new(AlwaysPressure))
-        else {
+        let Some(mut stall) = Stall::for_class(
+            cfg.stall_settings(&class.class),
+            class,
+            Box::new(AlwaysPressure),
+        ) else {
             return false;
         };
         stall.observe(&idle_at(0));
@@ -520,9 +530,18 @@ mod stall_class_tests {
         let mut asked = normal.clone();
         asked.stall.requested = Some(WAIT_STALL_CLASS.into());
 
-        assert!(stopped_when_idle(&cfg, &normal), "a default job idle 301 s is stalled");
-        assert!(!stopped_when_idle(&cfg, &labelled), "a job a rule puts in wait is left alone");
-        assert!(!stopped_when_idle(&cfg, &asked), "a job submitted as wait is left alone");
+        assert!(
+            stopped_when_idle(&cfg, &normal),
+            "a default job idle 301 s is stalled"
+        );
+        assert!(
+            !stopped_when_idle(&cfg, &labelled),
+            "a job a rule puts in wait is left alone"
+        );
+        assert!(
+            !stopped_when_idle(&cfg, &asked),
+            "a job submitted as wait is left alone"
+        );
         let source = |j: &Job| cfg.stall_choice(j).source;
         assert_eq!(source(&normal), "default");
         assert_eq!(source(&labelled), "rule:model-bound");

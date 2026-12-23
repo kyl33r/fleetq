@@ -332,8 +332,14 @@ fn run_job(host: &HostConfig, mut spec: RunSpec, local_dir: &Path) -> Result<i32
     // that drops is no reason to end the job: the run is looked for again (`settle`).
     spec.keepalive = true;
     spec.detach_on_eof = true;
-    // Past this, a run nobody can reach is given up for lost.
-    let deadline = Instant::now() + Duration::from_millis(spec.timeout_ms) + SETTLE_MARGIN;
+    // Past this, a run nobody can reach is given up for lost. A pool's pauses stop the
+    // job's clock, up to its pause budget.
+    let deadline = Instant::now()
+        + Duration::from_millis(
+            spec.timeout_ms
+                .saturating_add(spec.pause_budget_ms.unwrap_or(0)),
+        )
+        + SETTLE_MARGIN;
     ssh_output(
         host,
         &format!("cat > {}/spec.json", shell_word(&rdir)),
@@ -964,11 +970,23 @@ mod tests {
     fn a_run_whose_session_dropped_is_waited_for_while_its_host_says_it_runs() {
         let minute = Duration::from_secs(60);
         // Running on a host that answers: wait, until the job's own deadline.
-        assert_eq!(settle_step(Some(HostRun::Running), Duration::ZERO, false), Settle::Wait);
-        assert_eq!(settle_step(Some(HostRun::Running), Duration::ZERO, true), Settle::Lost);
+        assert_eq!(
+            settle_step(Some(HostRun::Running), Duration::ZERO, false),
+            Settle::Wait
+        );
+        assert_eq!(
+            settle_step(Some(HostRun::Running), Duration::ZERO, true),
+            Settle::Lost
+        );
         // A result, or a supervisor gone without one: fetch what is there.
-        assert_eq!(settle_step(Some(HostRun::Done), Duration::ZERO, false), Settle::Fetch);
-        assert_eq!(settle_step(Some(HostRun::Gone), Duration::ZERO, false), Settle::Fetch);
+        assert_eq!(
+            settle_step(Some(HostRun::Done), Duration::ZERO, false),
+            Settle::Fetch
+        );
+        assert_eq!(
+            settle_step(Some(HostRun::Gone), Duration::ZERO, false),
+            Settle::Fetch
+        );
         // A host that does not answer is given a few minutes, not the job's whole limit.
         assert_eq!(settle_step(None, minute, false), Settle::Wait);
         assert_eq!(settle_step(None, 5 * minute, false), Settle::Lost);
