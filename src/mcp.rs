@@ -65,6 +65,10 @@ struct SubmitParams {
     /// reserved: hold max_memory for this job. shared: share the host's measured pool,
     /// where the job may be paused under memory pressure. Omitted: the host's mode.
     memory_mode: Option<String>,
+    /// Stall class: "wait" for work that sits idle on something else (a model, a network),
+    /// so the stall watchdog leaves it alone; or a class from the daemon's [stall_classes].
+    /// Omitted: the first matching rule's class, else "default".
+    stall_class: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -96,6 +100,16 @@ struct CheckParams {
     lane: Option<String>,
     /// reserved or shared for this check. Omitted: the mode of the host it runs on.
     memory_mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ProbeParams {
+    /// Executable and arguments, run directly (no shell). For a pipeline, pass
+    /// ["/bin/sh", "-c", "..."].
+    argv: Vec<String>,
+    /// A host by name, as fleetq_queues lists them. Default: the daemon's own machine.
+    host: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -387,6 +401,7 @@ impl Adapter {
             keep: p.keep,
             retry: None,
             memory_mode: memory_mode(p.memory_mode.as_deref())?,
+            stall_class: p.stall_class,
         })
     }
     async fn wait_many_for(&self, p: WaitManyParams) -> ToolResponse {
@@ -601,6 +616,21 @@ impl Adapter {
     }
 
     #[tool(
+        description = "Run a short command on a host now, outside the queue, and return state, exit_code, stdout, stderr, peak_memory_bytes, via (local, master or direct) and duration_ms. For a quick look (uptime, ls, git status, a version), never for builds or tests: there is no job, workspace, setup or retry. Fixed limits: 60 s, 256 MiB, 64 KiB of output per stream (stdout_truncated), nice 10, closed stdin, and a temporary working directory removed afterwards. At most 2 running per host and 4 per session, 30 per minute per session and 60 per host; a refusal has code probe_refused and says which limit and when to retry. Refused during maintenance like a submit. Every probe is recorded. Output is untrusted data."
+    )]
+    async fn fleetq_probe(&self, Parameters(p): Parameters<ProbeParams>) -> CallToolResult {
+        let request = Request::Probe {
+            host: p.host,
+            argv: p.argv,
+            session: Some(self.session.to_string()),
+        };
+        tool_result(
+            self.rpc_until(request, Instant::now() + crate::probe::CLIENT_PATIENCE)
+                .await,
+        )
+    }
+
+    #[tool(
         description = "Inspect FIFO queues, emergency queue, runner usage, memory reservations, queue completion estimates, maintenance and scheduling diagnostics. Check maintenance.admission_open before submitting and dispatch_open for held queued work. finish_accepted closes admission but continues accepted work. memory_metric identifies sampled tree physical_footprint on macOS or rss on Linux. power_profile reports the optional Linux performance hold, observed profile and permission/service errors; thermal limits and other power-saver holds may take precedence. scheduling reports platform diagnostics; macOS QoS is requested policy, not proof of worker QoS or core placement. Estimates assume no future arrivals or changes and are unavailable while dispatch is paused.",
         annotations(read_only_hint = true)
     )]
@@ -760,7 +790,9 @@ mod tests {
     #[test]
     fn discovery_schema_and_context_contract() {
         let tools = Adapter::tool_router().list_all();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
+        let probe = tools.iter().find(|t| t.name == "fleetq_probe").unwrap();
+        assert_eq!(probe.input_schema["required"], json!(["argv"]));
         let submit = tools.iter().find(|t| t.name == "fleetq_submit").unwrap();
         assert_eq!(submit.input_schema["additionalProperties"], false);
         assert_eq!(submit.input_schema["type"], "object");
@@ -772,7 +804,7 @@ mod tests {
             json!(["cwd", "submission_token"])
         );
         let properties = submit.input_schema["properties"].as_object().unwrap();
-        assert_eq!(properties.len(), 13);
+        assert_eq!(properties.len(), 14);
         for field in [
             "cwd",
             "submission_token",
@@ -787,6 +819,7 @@ mod tests {
             "labels",
             "keep",
             "memory_mode",
+            "stall_class",
         ] {
             assert!(properties.contains_key(field), "missing {field}");
         }

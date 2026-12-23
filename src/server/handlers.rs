@@ -19,11 +19,15 @@ impl Server {
                 keep,
                 retry,
                 memory_mode,
+                stall_class,
             } => {
                 ensure!(
                     !token.is_empty() && token.len() <= 256,
                     "token must be 1..256 bytes"
                 );
+                if let Some(class) = &stall_class {
+                    crate::config::check_stall_class(&self.cfg.stall_classes, class)?;
+                }
                 validate_tags(&labels, session.as_deref())?;
                 if let Some(s) = &session {
                     self.touch_session(s);
@@ -69,6 +73,10 @@ impl Server {
                     helper_pid: None,
                     helper_token: None,
                     reservation_quarantined: false,
+                    stall: crate::model::JobStall {
+                        requested: stall_class,
+                        ran_under: None,
+                    },
                     priority,
                     labels,
                     session,
@@ -225,6 +233,11 @@ impl Server {
             Request::Disk { host, action } => {
                 super::workspaces::run_disk(self.begin_disk(host, action)?)
             }
+            Request::Probe {
+                host,
+                argv,
+                session,
+            } => self.begin_probe(host, argv, session)?.run(),
             Request::Result { id } => self.shaped_result(&id),
             Request::Simulate { config, limit } => {
                 let candidate = Config::load(Some(Path::new(&config)))

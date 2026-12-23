@@ -7,7 +7,7 @@
 
 use crate::{
     hosts::HostConfig,
-    model::{CommandSpec, Context, Outcome, RunSpec},
+    model::{CommandSpec, Context, JobState, Outcome, RunSpec},
     remote::{REMOTE_RESULT, REMOTE_SPEC},
 };
 use anyhow::Result;
@@ -85,6 +85,7 @@ impl Executor for Ssh {
             stall_after_ms: None,
             stall_min_cpu_ms: 0,
             stall_requires_pressure: true,
+            stall_class: None,
             hooks: Vec::new(),
             hook_env: Default::default(),
             // The job's lane and cache are on the host; this side keeps only its own directory.
@@ -96,13 +97,92 @@ impl Executor for Ssh {
             pause_budget_ms: job.pause_budget_ms,
             rerun: job.rerun,
             keepalive: false,
+            detach_on_eof: false,
         })
     }
-    /// The outcome the host reported, when the helper fetched one.
+    /// The outcome the host reported, when the helper fetched one. A limit the local
+    /// supervisor put on the helper is passed to the host as a cancel, so the host reports
+    /// `Cancelled`; the limit's own state and message stand instead.
     fn outcome(&self, dir: &Path, supervised: Outcome) -> Outcome {
-        std::fs::read(dir.join(REMOTE_RESULT))
+        let Some(host) = std::fs::read(dir.join(REMOTE_RESULT))
             .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or(supervised)
+            .and_then(|b| serde_json::from_slice::<Outcome>(&b).ok())
+        else {
+            return supervised;
+        };
+        let helper_stopped = !matches!(
+            supervised.state,
+            JobState::Cancelled | JobState::Succeeded | JobState::Failed
+        );
+        if host.state == JobState::Cancelled && helper_stopped {
+            return Outcome {
+                state: supervised.state,
+                message: supervised.message,
+                ..host
+            };
+        }
+        host
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host_reported(dir: &Path, state: JobState, message: &str) {
+        let o = Outcome {
+            state,
+            elapsed_ms: 7,
+            ..Outcome::interrupted(message)
+        };
+        std::fs::write(dir.join(REMOTE_RESULT), serde_json::to_vec(&o).unwrap()).unwrap();
+    }
+
+    fn supervised(state: JobState, message: &str) -> Outcome {
+        Outcome {
+            state,
+            ..Outcome::interrupted(message)
+        }
+    }
+
+    #[test]
+    fn a_limit_the_helper_hit_is_not_reported_as_a_client_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = Ssh(HostConfig::local("host-a", 1));
+        host_reported(dir.path(), JobState::Cancelled, "withdrawn by client");
+        for state in [
+            JobState::TimedOut,
+            JobState::MemoryExceeded,
+            JobState::MonitoringFailed,
+            JobState::OomKilled,
+        ] {
+            let o = ssh.outcome(dir.path(), supervised(state, "the helper's limit"));
+            assert_eq!(o.state, state);
+            assert_eq!(o.message.as_deref(), Some("the helper's limit"));
+            assert_eq!(o.elapsed_ms, 7, "the host's figures stay");
+        }
+    }
+
+    #[test]
+    fn the_host_outcome_counts_otherwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = Ssh(HostConfig::local("host-a", 1));
+        host_reported(dir.path(), JobState::Cancelled, "withdrawn by client");
+        let o = ssh.outcome(
+            dir.path(),
+            supervised(JobState::Cancelled, "withdrawn by client"),
+        );
+        assert_eq!(o.state, JobState::Cancelled);
+        host_reported(
+            dir.path(),
+            JobState::TimedOut,
+            "queue wall-clock limit exceeded",
+        );
+        let o = ssh.outcome(dir.path(), supervised(JobState::Failed, "helper exited 1"));
+        assert_eq!(o.state, JobState::TimedOut);
+        assert_eq!(
+            o.message.as_deref(),
+            Some("queue wall-clock limit exceeded")
+        );
     }
 }

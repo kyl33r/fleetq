@@ -100,11 +100,15 @@ pub fn private_file(path: &Path) -> Result<File> {
         .open(path)?)
 }
 pub fn atomic_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
+    atomic_write(path, &serde_json::to_vec(value)?)
+}
+/// Replace `path` with `bytes`: an owner-only file, synced, renamed into place.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let temp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
     let written = (|| -> Result<()> {
         let mut f = private_file(&temp)?;
-        f.write_all(&serde_json::to_vec(value)?)?;
+        f.write_all(bytes)?;
         f.sync_all()?;
         std::fs::rename(&temp, path)?;
         Ok(())

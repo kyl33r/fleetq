@@ -143,6 +143,7 @@ back, move `fleetq.bak-<old version>` over `fleetq`.
 | `fleetq_submit` | Raw commands: the escape hatch. |
 | `fleetq_logs` | Log excerpts by offset. |
 | `fleetq_workspaces` | What takes disk on the hosts: lanes, repo caches and job directories, with owner, size and age. Read-only. |
+| `fleetq_probe` | A short command on a host at once, outside the queue: exit status and output in one call (see Probes). |
 
 Each MCP connection is one session. Jobs it submitted are cancelled when its heartbeat
 stops (`session_ttl`, default 20 min), unless they were submitted with `keep`.
@@ -339,15 +340,26 @@ A host without `ssh` is the local machine. For a remote host fleetq:
    host, and checks it out into a per-run worktree that is removed afterwards;
 4. copies the logs and result back.
 
-A dropped connection interrupts the remote job, and the remote supervisor cleans up its
-own process tree. ssh can stay open for many minutes over a connection that is gone (the
-daemon's machine slept, the network changed), so each side also watches the other:
+A dropped connection does not end the remote job. The host's supervisor runs it on,
+and the helper looks for the run with short ssh commands every 2 s: once its result is
+there, the logs and result come back as usual. The helper stops looking at the job's
+own deadline (plus 90 s), or after 5 minutes in which the host answers nothing; then
+the job ends as `stalled` with "link lost: ...". A stop asked for while the session is
+down (a cancel, a daemon shutdown, a memory pool kill) reaches the host as a `cancel`
+file in the run's directory. To stop the remote job, the daemon's side sends its
+helper SIGTERM first, so the helper can pass the stop on; the helper is killed 40 s
+later if it has not ended. A job on the daemon's own machine still ends when the
+daemon goes away.
+
+ssh can stay open for many minutes over a connection that is gone (the daemon's machine
+slept, the network changed), so each side also watches the other:
 
 - A host's supervisor reports that it is alive every 5 s, from before the job starts
   to after its end hooks (only for a helper, which asks for it; a local supervisor
   sends its daemon nothing new). Once the helper has seen one such report, 60 s
-  without any word from the host is a lost connection: the job ends as `stalled` with
-  "connection to <host> lost after 60 s of silence". It is not retried, because the
+  without any word from the host is a lost session: the helper gives it up and looks
+  for the run as above. A job whose run cannot be found ends as `stalled` with "link
+  lost: connection to <host> lost after N s of silence". It is not retried, because the
   run may still be going on the host and a retry could run beside it: check the host,
   then resubmit. A host that has never sent the report (fleetq v0.1.7 or older, or a
   supervisor that has not started) is not judged this way.
@@ -367,6 +379,44 @@ can start on a host at the same moment; raise it on a host with many runners.
 `ssh_options` (for example `ControlMaster=auto`, `ControlPersist=10m`) still lets the
 short commands around a job reuse a connection. Each of those has a limit of 120 s,
 and the upload of a commit bundle 2 h.
+
+### Probes
+
+`fleetq probe [--host H] [--] <argv...>` (MCP: `fleetq_probe`) runs a short command on a
+host now and prints its output, for a quick look such as `uptime`, `ls` or
+`git status`:
+
+```sh
+fleetq probe --host build-box -- uptime
+```
+
+A probe is not a job. It has no job record, queue, workspace, setup, hooks or memory
+reservation, and it skips the scheduling pipeline and its load gates. The host's fleetq
+(`fleetq __probe-run`) runs it under the job supervisor with fixed limits: 60 s,
+256 MiB for the process tree, output cut at 64 KiB per stream, `nice 10`, stdin closed,
+no stall watchdog, and a temporary working directory that is removed afterwards. The
+command gets the host's own `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`,
+`LANG`, `LC_ALL` and `LC_CTYPE`, then `[hosts.env]`; nothing from the caller's environment. Without
+`--host` it runs on the local host. The CLI exits with the command's status.
+
+Probes have limits of their own: at most 2 running per host and 4 per owner (the
+session, or `anonymous`), and at most 30 started per minute per owner and 60 per host.
+A refused probe fails with code `probe_refused`, naming the limit and when to retry.
+Probes are refused while admission is closed for maintenance.
+
+Each probe adds one line to `probes.jsonl` in the daemon's state directory: time,
+owner, host, argv, how it connected, exit, duration, peak memory, and the first 4 KiB
+of each stream. Lines older than `retention` are pruned.
+
+On an ssh host, probes share one ssh master of their own: `ControlMaster=auto`,
+`ControlPersist=10m`, and a control socket under `<state>/ssh/`. These options come
+before the host's `ssh_options`, so a host's `ControlMaster=no` does not apply to
+probes, and no job or interactive session uses this master. A stale socket that fails
+`ssh -O check` is closed first. When a probe fails on the connection through the
+master (ssh exits 255), fleetq closes the master with `ssh -O exit` and runs the probe
+once more on a connection of its own. The first probe to a host pays for the
+connection; later ones reuse it. A state directory whose path would make the socket
+longer than a unix socket allows gets no master, and every probe connects directly.
 
 ### Host hooks
 
@@ -650,15 +700,21 @@ files in the lane (a lane too large to look through counts as used now). From th
   and credential-shaped `--env` overrides are refused unless the daemon sets
   `allow_secret_env`. The caller's environment is never stored as-is. On a remote
   host, the remote login's own `PATH`/`HOME` replace the caller's.
-- **Scoped tokens** for the HTTP MCP adapter. A token line is `<token> read,submit,cancel,label:<name>`.
+- **Scoped tokens** for the HTTP MCP adapter. A token line is `<token> read,submit,cancel,probe,label:<name>`.
   Label scopes decide who may submit labelled (for example pinned or privileged) work.
+  `probe` allows `fleetq_probe`, which runs a command on any host without rules, so
+  label scopes do not cover it.
   A bare token line keeps full access.
 - **Watchdog.** These kill the whole process tree: SIGTERM, then cleanup confirmed by
   process identity, not just by PID.
   - timeout;
   - memory cap: RSS on Linux, physical footprint on macOS;
   - stall: CPU flat for `stall_after` while memory is under pressure (cgroup v2
-    `memory.events` high events on Linux, the VM pressure level on macOS);
+    `memory.events` high events on Linux, the VM pressure level on macOS). A Linux host
+    with no cgroup that sets `memory.high` has no pressure signal, so there a flat job
+    counts as pressured. The thresholds come from the job's stall class (see below), and
+    the stop message names the class, what chose it, the thresholds, the CPU the job
+    burned and where the pressure reading came from;
   - OOM attribution from the cgroup's `oom_kill`.
 - **One retry** at low priority, carrying the task outline. It prefers a host other
   than the one that killed it. Every kill goes to `failures.jsonl` (`fleetq failures`).
@@ -681,10 +737,28 @@ Top level:
 | `max_attempts` | 2 | 1 or 2: whether a watchdog kill retries once. |
 | `session_ttl` | `20m` | Silence after which a session's jobs are cancelled. |
 | `priority_aging` | `20m` | A waiting job rises one priority level per interval. |
-| `stall_after`, `stall_min_cpu`, `stall_requires_pressure` | `5m`, `1s`, `true` | Stall detection; `stall_after = "off"` disables it. |
+| `stall_after`, `stall_min_cpu`, `stall_requires_pressure` | `5m`, `1s`, `true` | Stall detection; `stall_after = "off"` disables it. These are the `default` stall class. |
+| `[stall_classes.<name>]` | | Other stall classes, with any of the three keys above; unset keys take the top-level values. `wait` is built in, with the stall watchdog off. |
 | `env_allow`, `allow_secret_env`, `[env]` | | Environment policy. |
 | `disk_scan_interval` | `5m` | How often each host's workspaces are found and measured, and its GC runs (see Disk). |
 | `disk_gc` | `true` | Whether the daemon runs GC on its own. |
+
+A job's stall class comes from `--stall-class` at submit (MCP: `stall_class`), else the
+first rule with a `class` effect that matches it, else `default`. Use `wait` for work
+that sits idle on something else, such as a model or a network call; its queue's
+wall-clock limit still bounds it:
+
+```toml
+[stall_classes.batch]
+stall_after = "30m"
+
+[[rules]]
+name = "model-bound"
+when = { labels = "model-bound" }
+class = "wait"
+```
+
+The class is chosen when the job starts and shown in its record as `stall.ran_under`.
 
 The tables:
 
@@ -704,7 +778,7 @@ The tables:
   `high_water` (0.90), `critical` (0.97), `max_pause` (`10m`) and `kill_requeue`
   (default true; false only pauses at `critical`). `runners` defaults to 2 on a `reserved` host and to no limit on
   a `shared` one.
-- `[[rules]]`: `name`, `when`, and one of `require`, `prefer`, `refuse`, `external`.
+- `[[rules]]`: `name`, `when`, and one of `require`, `prefer`, `refuse`, `external`, `class` (a stall class).
 - `[[repos]]`: `name`, `match`, `base`, `setup`, `labels`, `touched`, `tests_check`,
   `lanes` (`root`, `stash`, `stash_dir`, `keep`), `toolchain` (each `name`,
   `version_file`, `command`: the checkout's pinned version must equal the command's

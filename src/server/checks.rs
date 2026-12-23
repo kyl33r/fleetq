@@ -185,6 +185,7 @@ impl Server {
             helper_pid: None,
             helper_token: None,
             reservation_quarantined: false,
+            stall: Default::default(),
             priority: opts.priority,
             labels,
             session: opts.session,

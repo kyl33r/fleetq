@@ -22,3 +22,8 @@ max_pending = 10000
 
 [env]
 # OMP_NUM_THREADS = "1"
+
+# Stall classes: a rule's `class = "<name>"` or `fleetq submit --stall-class <name>` picks
+# one. `wait` is built in: no stall watchdog, for jobs that sit idle on a model or network.
+# [stall_classes.batch]
+# stall_after = "30m"

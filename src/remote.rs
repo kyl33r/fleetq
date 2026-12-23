@@ -121,7 +121,7 @@ fn ssh(host: &HostConfig, remote_command: &str) -> Result<Command> {
 /// its dispatch holder), on a connection of its own. A shared master connection that
 /// dies, or one the user's ssh configuration set up, would take every job on the host
 /// with it; command-line options win over `~/.ssh/config`.
-fn ssh_own(host: &HostConfig, remote_command: &str) -> Result<Command> {
+pub(crate) fn ssh_own(host: &HostConfig, remote_command: &str) -> Result<Command> {
     let mut cmd = host
         .ssh_command_with(&[
             "-o",
@@ -171,7 +171,7 @@ fn ssh_output_within(
 
 /// Feed `input` to a child and collect its output, or kill it once it has run for
 /// `limit`: a connection that hangs after it was made must not hang its caller.
-fn finish_within(
+pub(crate) fn finish_within(
     mut child: Child,
     input: Option<Vec<u8>>,
     limit: Duration,
@@ -328,8 +328,18 @@ fn run_job(host: &HostConfig, mut spec: RunSpec, local_dir: &Path) -> Result<i32
         let abs_cache = sync_commit(host, &source, &reference, &commit, &remote_cache)?;
         env.insert("FLEETQ_REPO_CACHE".into(), abs_cache);
     }
-    // The host's supervisor is asked to say that it is alive; see `LinkWatch`.
+    // The host's supervisor is asked to say that it is alive; see `LinkWatch`. A session
+    // that drops is no reason to end the job: the run is looked for again (`settle`).
     spec.keepalive = true;
+    spec.detach_on_eof = true;
+    // Past this, a run nobody can reach is given up for lost. A pool's pauses stop the
+    // job's clock, up to its pause budget.
+    let deadline = Instant::now()
+        + Duration::from_millis(
+            spec.timeout_ms
+                .saturating_add(spec.pause_budget_ms.unwrap_or(0)),
+        )
+        + SETTLE_MARGIN;
     ssh_output(
         host,
         &format!("cat > {}/spec.json", shell_word(&rdir)),
@@ -338,7 +348,16 @@ fn run_job(host: &HostConfig, mut spec: RunSpec, local_dir: &Path) -> Result<i32
 
     // From here on use the absolute directory: the supervisor starts the job in its own cwd.
     let rdir = abs_dir.to_string();
-    let (outcome, offsets) = supervise(host, &rdir, local_dir);
+    let stop = Arc::new(AtomicBool::new(false));
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        signal_hook::flag::register(sig, stop.clone())?;
+    }
+    let (outcome, offsets) = supervise(host, &rdir, local_dir, &stop);
+    let outcome = outcome.map(|link| match link {
+        Link::Ended { clean: true } => link,
+        // The session ended without the supervisor's word that the run is over.
+        dropped => settle(host, &rdir, local_dir, dropped, deadline, &stop),
+    });
     if let Ok(Link::Lost(silence)) = &outcome {
         // The host cannot be asked for the result, or whether the run is over. The
         // attempt ends here and is not retried: a retry could run beside it.
@@ -581,25 +600,137 @@ impl LinkWatch {
 /// What a job whose connection was lost ends with.
 fn lost_message(host: &str, silence: Duration, rdir: &str) -> String {
     format!(
-        "connection to {host} lost after {} s of silence; the run may still be going on the host ({rdir}); not retried automatically, resubmit once you have checked",
+        "link lost: connection to {host} lost after {} s of silence; the run may still be going on the host ({rdir}); not retried automatically, resubmit once you have checked",
         silence.as_secs()
     )
 }
 
 /// How the session with the host's supervisor ended.
+#[derive(Debug, PartialEq)]
 enum Link {
-    /// The supervisor exited: its result is on the host.
-    Ended,
+    /// ssh exited. `clean`: with status 0, so the supervisor ended and its result is on
+    /// the host. Otherwise the session may have dropped while the run goes on.
+    Ended { clean: bool },
     /// No event for this long: the connection is gone.
     Lost(Duration),
+}
+
+/// Room around a job's own deadline for its host to finish and answer.
+const SETTLE_MARGIN: Duration = Duration::from_secs(90);
+/// A host that answers nothing for this long, after its session was lost, is given up.
+const UNREACHABLE_LIMIT: Duration = Duration::from_secs(300);
+/// How often a run whose session dropped is looked for.
+const SETTLE_POLL: Duration = Duration::from_secs(2);
+
+/// The control byte to stop the host's run with, as the local supervisor asked: `C`
+/// unless it said `S` (shutdown) or `K` (memory pool kill).
+fn stop_byte(local_dir: &Path) -> u8 {
+    crate::supervisor::read_stop_byte(&local_dir.join(crate::supervisor::STOP_REQUEST))
+        .unwrap_or(b'C')
+}
+
+/// What the host says of a run whose session ended.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HostRun {
+    /// Its result is there.
+    Done,
+    /// Its supervisor is alive.
+    Running,
+    /// Neither: the supervisor is gone without a result.
+    Gone,
+}
+
+/// What to do next about a run whose session ended.
+#[derive(Debug, PartialEq)]
+enum Settle {
+    /// Fetch what is there: the result, or the logs of a run that left none.
+    Fetch,
+    /// Look again shortly.
+    Wait,
+    /// Nobody can say whether the run is over.
+    Lost,
+}
+
+/// The next step after a look at the host. `answer` is None when the host did not
+/// answer; `unreachable` is how long it has not.
+fn settle_step(answer: Option<HostRun>, unreachable: Duration, past_deadline: bool) -> Settle {
+    match answer {
+        Some(HostRun::Done | HostRun::Gone) => Settle::Fetch,
+        Some(HostRun::Running) if !past_deadline => Settle::Wait,
+        None if !past_deadline && unreachable < UNREACHABLE_LIMIT => Settle::Wait,
+        _ => Settle::Lost,
+    }
+}
+
+/// Ask the host about a run whose session ended.
+fn host_run(host: &HostConfig, rdir: &str) -> Result<HostRun> {
+    let reply = ssh_output(
+        host,
+        &format!(
+            "cd {} && if [ -e result.json ]; then echo done; elif kill -0 \"$(cat {pid} 2>/dev/null)\" 2>/dev/null; then echo running; else echo gone; fi",
+            shell_word(rdir),
+            pid = crate::supervisor::SUPERVISOR_PID
+        ),
+        None,
+    )?;
+    Ok(match String::from_utf8_lossy(&reply).trim() {
+        "done" => HostRun::Done,
+        "running" => HostRun::Running,
+        _ => HostRun::Gone,
+    })
+}
+
+/// Follow a run whose session ended without its result: until the result is there, the
+/// run is gone, or no answer can come in time. A stop asked for meanwhile is passed on
+/// through the run's cancel file.
+fn settle(
+    host: &HostConfig,
+    rdir: &str,
+    local_dir: &Path,
+    link: Link,
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> Link {
+    let mut answered = Instant::now();
+    let mut cancelled = false;
+    loop {
+        if stop.load(Ordering::Relaxed) && !cancelled {
+            let ask = format!(
+                "printf {} > {}/{}",
+                stop_byte(local_dir) as char,
+                shell_word(rdir),
+                crate::supervisor::CANCEL_FILE
+            );
+            cancelled = ssh_output(host, &ask, None).is_ok();
+        }
+        let answer = host_run(host, rdir).ok();
+        if answer.is_some() {
+            answered = Instant::now();
+        }
+        match settle_step(answer, answered.elapsed(), Instant::now() >= deadline) {
+            Settle::Fetch => return Link::Ended { clean: true },
+            Settle::Lost => {
+                return match link {
+                    Link::Lost(silence) => Link::Lost(silence),
+                    Link::Ended { .. } => Link::Lost(answered.elapsed()),
+                }
+            }
+            Settle::Wait => std::thread::sleep(SETTLE_POLL),
+        }
+    }
 }
 
 /// Start the remote supervisor and keep its control channel until it exits. A local
 /// SIGTERM/SIGINT/SIGHUP becomes a remote cancellation; the local supervisor's pause
 /// request (`PAUSE_REQUEST`) becomes a remote pause, and its removal a resume.
-fn supervise(host: &HostConfig, rdir: &str, local_dir: &Path) -> (Result<Link>, [u64; 2]) {
+fn supervise(
+    host: &HostConfig,
+    rdir: &str,
+    local_dir: &Path,
+    stop: &Arc<AtomicBool>,
+) -> (Result<Link>, [u64; 2]) {
     let mut tails: Option<[Option<Tail>; 2]> = None;
-    let link = supervise_session(host, rdir, local_dir, &mut tails);
+    let link = supervise_session(host, rdir, local_dir, stop, &mut tails);
     let offsets = tails.map_or([0, 0], |t| t.map(|t| t.map_or(0, Tail::stop)));
     (link, offsets)
 }
@@ -608,12 +739,9 @@ fn supervise_session(
     host: &HostConfig,
     rdir: &str,
     local_dir: &Path,
+    stop: &Arc<AtomicBool>,
     tails: &mut Option<[Option<Tail>; 2]>,
 ) -> Result<Link> {
-    let stop = Arc::new(AtomicBool::new(false));
-    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-        signal_hook::flag::register(sig, stop.clone())?;
-    }
     let mut child = ssh_own(
         host,
         &format!("{} __supervise {}", shell_word(&host.bin), shell_word(rdir)),
@@ -652,11 +780,13 @@ fn supervise_session(
         if let Some(status) = child.try_wait()? {
             if !status.success() && cancelled_at.is_none() {
                 eprintln!(
-                    "fleetq: remote supervisor on {} exited with {status}",
+                    "fleetq: the session with the supervisor on {} ended with {status}; looking for the run",
                     host.name
                 );
             }
-            return Ok(Link::Ended);
+            return Ok(Link::Ended {
+                clean: status.success(),
+            });
         }
         let (spoken, lost) = {
             let mut watch = watch.lock().unwrap_or_else(|e| e.into_inner());
@@ -682,7 +812,7 @@ fn supervise_session(
             let _ = control.write_all(b"H");
         }
         if stop.load(Ordering::Relaxed) && cancelled_at.is_none() {
-            let _ = control.write_all(b"C");
+            let _ = control.write_all(&[stop_byte(local_dir)]);
             cancelled_at = Some(Instant::now());
         }
         let wanted = std::fs::read_to_string(&pause_request)
@@ -832,6 +962,32 @@ fn fetch(host: &HostConfig, rdir: &str, local_dir: &Path, offsets: [u64; 2]) -> 
 mod tests {
     use super::*;
     use crate::model::{RunnerEvent, Stats};
+
+    #[test]
+    fn a_run_whose_session_dropped_is_waited_for_while_its_host_says_it_runs() {
+        let minute = Duration::from_secs(60);
+        // Running on a host that answers: wait, until the job's own deadline.
+        assert_eq!(
+            settle_step(Some(HostRun::Running), Duration::ZERO, false),
+            Settle::Wait
+        );
+        assert_eq!(
+            settle_step(Some(HostRun::Running), Duration::ZERO, true),
+            Settle::Lost
+        );
+        // A result, or a supervisor gone without one: fetch what is there.
+        assert_eq!(
+            settle_step(Some(HostRun::Done), Duration::ZERO, false),
+            Settle::Fetch
+        );
+        assert_eq!(
+            settle_step(Some(HostRun::Gone), Duration::ZERO, false),
+            Settle::Fetch
+        );
+        // A host that does not answer is given a few minutes, not the job's whole limit.
+        assert_eq!(settle_step(None, minute, false), Settle::Wait);
+        assert_eq!(settle_step(None, 5 * minute, false), Settle::Lost);
+    }
 
     #[test]
     fn the_hosts_latest_sample_is_kept_for_the_local_supervisor() {
