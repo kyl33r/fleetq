@@ -136,7 +136,9 @@ pub(super) fn held_on(jobs: &[Job], h: &crate::hosts::HostConfig) -> Vec<String>
             let check = j.check.as_ref().filter(|_| here);
             let lane =
                 check.and_then(|c| Some(crate::disk::lane_name(&c.repo_name, c.lane.as_ref()?)));
-            let cache = check.map(|c| crate::disk::cache_name(crate::checks::cache_stem(&c.key)));
+            let cache = check
+                .and(j.repo.as_deref())
+                .map(|url| crate::disk::cache_name(&crate::checks::repo_cache_stem(url)));
             // A finished job's directory on its host is kept on purpose when its logs
             // could not be fetched: it stays as long as the daemon knows the job.
             let ran_here = j.host.as_ref() == Some(&h.name);

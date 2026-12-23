@@ -336,8 +336,10 @@ A host without `ssh` is the local machine. For a remote host fleetq:
    host in `shared` memory mode with work running or waiting is probed every 2 s;
 2. runs each job under a local supervisor whose command opens `ssh -T host fleetq
    __supervise`; the remote supervisor enforces the job's limits on that host;
-3. for checks, sends the commit as an incremental git bundle into a bare cache on the
-   host, and checks it out into a per-run worktree that is removed afterwards;
+3. for checks, sends the commit as an incremental git bundle into the repository's bare
+   cache on the host (one per repository, so only the first sync carries the whole
+   history), and checks it out into a per-run worktree that is removed afterwards. The
+   cache keeps the newest 1,000 job refs (`refs/fleetq/*`);
 4. copies the logs and result back.
 
 A dropped connection does not end the remote job. The host's supervisor runs it on,
@@ -606,6 +608,10 @@ What this rule does not cover:
   detected. Any other archive goes only when someone asks for it by name
 (`fleetq clean <name> --purge`), whatever has happened to its lane since.
 
+- **A repo cache no check uses any more** goes once it is unused past `min_age`,
+  whatever the free disk. fleetq 0.1.8 and older gave every check a cache of its own on
+  its host; now each repository has one, so those per-check caches are never used again.
+  A cache whose repository fleetq did not record waits for the high-water pass below.
 - **Below the high-water mark** GC evicts workspaces until free disk is back above it:
   repo caches first, then job directories, then adopted lanes and lanes with no owner,
   then owned lanes, and within each the one unused longest first. Caches and job

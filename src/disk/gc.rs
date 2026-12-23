@@ -68,6 +68,15 @@ fn rank(w: &Workspace) -> u8 {
     }
 }
 
+/// A repo cache named after one check rather than after its repository: no check syncs
+/// into it again.
+fn superseded_cache(w: &Workspace) -> bool {
+    w.kind == Kind::Cache
+        && w.repo.as_deref().is_some_and(|url| {
+            w.name != crate::disk::cache_name(&crate::checks::repo_cache_stem(url))
+        })
+}
+
 /// Bytes of the archives that count against the budget: a pinned workspace's archives
 /// are kept whatever they take, so they are not GC's to weigh.
 fn budgeted(registry: &Registry, gone: &[String]) -> u64 {
@@ -387,6 +396,40 @@ pub fn run(store: &Store, call: &Call, dry_run: bool, host: &Host) -> Result<Val
         })
     };
     free = probe(free, purged_bytes, &mut errors);
+
+    // Caches no check uses any more. Before one cache per repository, every check had a
+    // cache of its own on its host; each such cache goes once idle past min_age, whatever
+    // the free disk. A cache whose repository is unknown waits for the high-water pass.
+    let registry = store.load()?;
+    let superseded = registry
+        .workspaces
+        .values()
+        .filter(|w| w.state == State::Live && superseded_cache(w));
+    let rules = |registry: &Registry, w: &Workspace| {
+        spares(store, registry, w, policy, host, now, !dry_run)
+    };
+    for w in superseded {
+        if w.pinned || rules(&registry, w).is_some() {
+            continue;
+        }
+        match evict(
+            store,
+            &call.held,
+            &w.name,
+            false,
+            policy,
+            !dry_run,
+            Some(&rules),
+        ) {
+            Ok(Ok(done)) => {
+                let gain = done["freed_bytes"].as_u64().unwrap_or(0);
+                free = probe(free, gain, &mut errors);
+                evicted.push(done);
+            }
+            Ok(Err(reason)) => spared.push(json!({"name": w.name, "reason": reason})),
+            Err(e) => errors.push(format!("evicting {}: {e:#}", w.name)),
+        }
+    }
 
     // Below the high water: evict until free disk is back above it, or until what was
     // freed covers the shortfall. The second bound holds where free space does not rise

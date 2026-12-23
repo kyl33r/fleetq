@@ -271,10 +271,6 @@ impl What {
 
 /// The name (without `.git`) of the repo cache a check with dedupe key `key` uses, on
 /// every host.
-pub fn cache_stem(key: &str) -> &str {
-    &key[..key.len().min(16)]
-}
-
 /// The name of a repository's cache on a host: one per repository, so each sync after
 /// the first is an incremental bundle.
 pub fn repo_cache_stem(url: &str) -> String {
@@ -410,7 +406,7 @@ pub struct Plan {
 impl Plan {
     /// The stem of the host cache this check syncs its commit into.
     pub fn cache_stem(&self) -> String {
-        cache_stem(&self.key).to_string()
+        repo_cache_stem(&self.repo.url)
     }
     /// Run in the repo's lane `name` instead of a fresh worktree.
     pub fn in_lane(mut self, cfg: &RepoConfig, name: &str) -> Result<Self> {
@@ -542,9 +538,11 @@ pub fn checkout_script(cfg: &RepoConfig, command: &str) -> String {
     s.push_str(
         r#"wt="$PWD/wt"
 rm -rf "$wt"
+cache_lock
 git -C "$cache" worktree prune || true
-git -C "$cache" worktree add -q -f -f --detach "$wt" "$FLEETQ_COMMIT"
-trap 'cd /; git -C "$cache" worktree remove --force "$wt" >/dev/null 2>&1 || { rm -rf "$wt"; git -C "$cache" worktree prune; }' EXIT
+git -C "$cache" worktree add -q -f -f --detach "$wt" "$FLEETQ_COMMIT" || { cache_unlock; exit 1; }
+cache_unlock
+trap 'cd /; cache_lock; git -C "$cache" worktree remove --force "$wt" >/dev/null 2>&1 || { rm -rf "$wt"; git -C "$cache" worktree prune; }; cache_unlock' EXIT
 cd "$wt"
 "#,
     );
@@ -552,11 +550,25 @@ cd "$wt"
     s
 }
 
+// One cache serves every check of its repository on the host, so its worktree list is
+// changed under a lock: a directory, which macOS and Linux both make atomically. A lock
+// left by a killed job is broken after 5 minutes.
 const CACHE_PREAMBLE: &str = r#"set -eu
 cache="$FLEETQ_REPO_CACHE"
 [ -d "$cache" ] || git init -q --bare "$cache"
+cache_lock() {
+  n=0
+  until mkdir "$cache/fleetq-worktree.lock" 2>/dev/null; do
+    n=$((n + 1))
+    if [ "$n" -ge 3000 ]; then rm -rf "$cache/fleetq-worktree.lock"; n=0; fi
+    sleep 0.1
+  done
+}
+cache_unlock() { rmdir "$cache/fleetq-worktree.lock" 2>/dev/null || true; }
 if [ -n "${FLEETQ_SOURCE:-}" ]; then git -C "$cache" fetch -q "$FLEETQ_SOURCE" "+$FLEETQ_REF:$FLEETQ_REF"; fi
+cache_lock
 git -C "$cache" worktree prune || true
+cache_unlock
 "#;
 
 /// The job command for a lane: a persistent clone under the lane root, moved to the

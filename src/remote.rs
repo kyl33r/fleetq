@@ -434,6 +434,26 @@ pub fn disk(
     serde_json::from_slice(&out.stdout).context("registry reply")
 }
 
+/// The newest cache tips a sync offers as the basis of its bundle.
+const BASIS_REFS: usize = 50;
+/// The job refs a host's cache keeps, newest commit first. One is left per check; past
+/// this many the oldest go, so the cache's ref list stays short.
+const JOB_REFS_KEPT: usize = 1000;
+
+/// A shell step that deletes all but the newest `JOB_REFS_KEPT` job refs from the cache
+/// `q` (already a shell word), never `keep`, the ref this job is about to use. It cannot
+/// fail the sync.
+fn prune_job_refs(q: &str, keep: &str) -> String {
+    prune_refs_beyond(q, keep, JOB_REFS_KEPT)
+}
+fn prune_refs_beyond(q: &str, keep: &str, kept: usize) -> String {
+    format!(
+        "git -C {q} for-each-ref --sort=-committerdate --format='%(refname)' refs/fleetq/ | grep -v -x -F {keep} | tail -n +{from} | sed 's/^/delete /' | git -C {q} update-ref --stdin || true",
+        keep = shell_word(keep),
+        from = kept + 1
+    )
+}
+
 /// Make `commit` available as `reference` in a bare cache on the host, sending only what
 /// the cache lacks: a git bundle against the cache's existing refs. Returns the cache's
 /// absolute path on the host.
@@ -448,7 +468,7 @@ fn sync_commit(
     let listing = String::from_utf8(ssh_output(
         host,
         &format!(
-            "umask 077; [ -d {q} ] || git init -q --bare {q}; cd {q} && pwd && git for-each-ref --format='%(objectname)' --count=200"
+            "umask 077; [ -d {q} ] || git init -q --bare {q}; cd {q} && pwd && git for-each-ref --sort=-committerdate --format='%(objectname)' --count={BASIS_REFS}"
         ),
         None,
     )?)?;
@@ -462,10 +482,14 @@ fn sync_commit(
     let already = have
         .iter()
         .any(|h| git(source, &["merge-base", "--is-ancestor", commit, &h[1..]]).is_ok());
+    let prune = prune_job_refs(&q, reference);
     if already {
         ssh_output(
             host,
-            &format!("git -C {q} update-ref {} {commit}", shell_word(reference)),
+            &format!(
+                "git -C {q} update-ref {} {commit} && {{ {prune}; }}",
+                shell_word(reference)
+            ),
             None,
         )?;
         return Ok(abs);
@@ -479,7 +503,7 @@ fn sync_commit(
     ssh_output_within(
         host,
         &format!(
-            "b=$(mktemp) && cat > \"$b\" && git -C {q} fetch -q \"$b\" {spec}; rc=$?; rm -f \"$b\"; exit $rc",
+            "b=$(mktemp) && cat > \"$b\" && git -C {q} fetch -q \"$b\" {spec}; rc=$?; rm -f \"$b\"; [ $rc != 0 ] || {{ {prune}; }}; exit $rc",
             spec = shell_word(&format!("+{reference}:{reference}"))
         ),
         Some(&bytes),
@@ -987,6 +1011,38 @@ mod tests {
         // A host that does not answer is given a few minutes, not the job's whole limit.
         assert_eq!(settle_step(None, minute, false), Settle::Wait);
         assert_eq!(settle_step(None, 5 * minute, false), Settle::Lost);
+    }
+
+    #[test]
+    fn a_cache_keeps_its_newest_job_refs_and_the_one_in_use() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("cache.git");
+        let sh = |script: &str| {
+            let out = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(script)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{script}: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let q = shell_word(&repo.to_string_lossy());
+        sh(&format!("git init -q --bare {q}"));
+        // Five job refs on commits one day apart: a is the oldest, e the newest.
+        for (i, name) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+            let date = format!("@{} +0000", 1_700_000_000 + i * 86_400);
+            sh(&format!(
+                "tree=$(git -C {q} hash-object -t tree -w /dev/null) && c=$(GIT_COMMITTER_DATE='{date}' GIT_AUTHOR_DATE='{date}' git -C {q} -c user.name=t -c user.email=t@t commit-tree -m {name} $tree) && git -C {q} update-ref refs/fleetq/{name} $c"
+            ));
+        }
+        sh(&prune_refs_beyond(&q, "refs/fleetq/a", 2));
+        let left = sh(&format!(
+            "git -C {q} for-each-ref --format='%(refname)' refs/fleetq/"
+        ));
+        assert_eq!(
+            left.lines().collect::<Vec<_>>(),
+            ["refs/fleetq/a", "refs/fleetq/d", "refs/fleetq/e"]
+        );
     }
 
     #[test]
