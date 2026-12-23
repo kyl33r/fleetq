@@ -11,6 +11,9 @@ impl Server {
         argv: Vec<String>,
         session: Option<String>,
     ) -> Result<probe::Call> {
+        if self.maintenance != MaintenanceMode::Running {
+            return Err(MaintenanceError.into());
+        }
         ensure!(
             argv.first().is_some_and(|a| !a.is_empty()),
             "a probe needs a command"

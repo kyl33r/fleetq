@@ -132,7 +132,7 @@ class McpClient:
 
 
 TOOLS = {"fleetq_submit", "fleetq_status", "fleetq_jobs", "fleetq_queues", "fleetq_logs", "fleetq_cancel", "fleetq_wait", "fleetq_wait_many",
-         "fleetq_check", "fleetq_result", "fleetq_explain", "fleetq_workspaces"}
+         "fleetq_check", "fleetq_result", "fleetq_explain", "fleetq_workspaces", "fleetq_probe"}
 
 
 def test(f):

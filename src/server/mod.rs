@@ -1088,7 +1088,12 @@ mod maintenance_tests {
         let Err(e) = s.begin_probe(Some("nowhere".into()), vec!["true".into()], None) else {
             panic!("a probe found a host that does not exist");
         };
-        assert!(format!("{e:#}").contains("no host named nowhere; hosts: local"), "{e:#}");
-        assert!(s.begin_probe(None, vec!["/usr/bin/true".into()], None).is_ok());
+        assert!(
+            format!("{e:#}").contains("no host named nowhere; hosts: local"),
+            "{e:#}"
+        );
+        assert!(s
+            .begin_probe(None, vec!["/usr/bin/true".into()], None)
+            .is_ok());
     }
 }

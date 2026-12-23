@@ -496,7 +496,7 @@ pub fn exec_job(dir: &Path) -> Result<()> {
     Err(error.into())
 }
 
-fn execute(dir: &Path, spec: &RunSpec) -> Result<Outcome> {
+pub(crate) fn execute(dir: &Path, spec: &RunSpec) -> Result<Outcome> {
     let mut out = Output {
         file: native::private_file(&dir.join("stdout"))?,
         bytes: 0,

@@ -171,7 +171,7 @@ fn ssh_output_within(
 
 /// Feed `input` to a child and collect its output, or kill it once it has run for
 /// `limit`: a connection that hangs after it was made must not hang its caller.
-fn finish_within(
+pub(crate) fn finish_within(
     mut child: Child,
     input: Option<Vec<u8>>,
     limit: Duration,

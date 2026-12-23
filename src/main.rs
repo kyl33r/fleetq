@@ -326,15 +326,30 @@ enum Commands {
         #[arg(long)]
         force: bool,
     },
+    /// Run a short command on a host now, outside the queue: no job, workspace or
+    /// setup. At most 60 s and 256 MiB, output cut at 64 KiB per stream. Prints the
+    /// command's output and exits with its status.
+    Probe {
+        /// A host by name (see `fleetq queues`). Default: the local machine.
+        #[arg(long)]
+        host: Option<String>,
+        /// Whose probe this is, for the per-owner limits. Default $FLEETQ_SESSION.
+        #[arg(long, env = "FLEETQ_SESSION")]
+        session: Option<String>,
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        argv: Vec<String>,
+    },
     #[command(name = "__remote", hide = true)]
     Remote {
         host: String,
         dir: PathBuf,
     },
     #[command(name = "__probe", hide = true)]
-    Probe {
+    Facts {
         root: PathBuf,
     },
+    #[command(name = "__probe-run", hide = true)]
+    ProbeRun,
     #[command(name = "__hold", hide = true)]
     Hold,
     #[command(name = "__disk", hide = true)]
@@ -964,9 +979,52 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
                 .is_some_and(|s| s.iter().any(|x| x["ok"] == false));
             return Ok(i32::from(failed));
         }
-        Commands::Probe { root } => {
+        Commands::Facts { root } => {
             println!("{}", serde_json::to_string(&fleetq::hosts::probe(&root)?)?);
             return Ok(0);
+        }
+        Commands::ProbeRun => {
+            fleetq::probe::main()?;
+            return Ok(0);
+        }
+        Commands::Probe {
+            host,
+            session,
+            argv,
+        } => {
+            let value = client::rpc_within(
+                &socket,
+                Request::Probe {
+                    host,
+                    argv,
+                    session,
+                },
+                fleetq::probe::CLIENT_PATIENCE,
+            )?;
+            if cli.json {
+                display(&value, true);
+            } else {
+                print!("{}", value["stdout"].as_str().unwrap_or(""));
+                eprint!("{}", value["stderr"].as_str().unwrap_or(""));
+                for (flag, stream) in [
+                    ("stdout_truncated", "stdout"),
+                    ("stderr_truncated", "stderr"),
+                ] {
+                    if value[flag] == true {
+                        eprintln!(
+                            "fleetq: {stream} cut at {} bytes",
+                            fleetq::probe::OUTPUT_CAP
+                        );
+                    }
+                }
+                if let Some(message) = value["message"].as_str() {
+                    eprintln!("fleetq: {message}");
+                }
+                std::io::stdout().flush()?;
+            }
+            // The probe's state and exit code, read as a job's.
+            let shaped = serde_json::json!({"state": value["state"], "outcome": {"exit_code": value["exit_code"]}});
+            return Ok(client::outcome_exit(&shaped));
         }
         Commands::Supervise { dir } => {
             // Child processes run in the job's cwd, so the directory must not be relative.

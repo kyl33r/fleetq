@@ -143,6 +143,7 @@ back, move `fleetq.bak-<old version>` over `fleetq`.
 | `fleetq_submit` | Raw commands: the escape hatch. |
 | `fleetq_logs` | Log excerpts by offset. |
 | `fleetq_workspaces` | What takes disk on the hosts: lanes, repo caches and job directories, with owner, size and age. Read-only. |
+| `fleetq_probe` | A short command on a host at once, outside the queue: exit status and output in one call (see Probes). |
 
 Each MCP connection is one session. Jobs it submitted are cancelled when its heartbeat
 stops (`session_ttl`, default 20 min), unless they were submitted with `keep`.
@@ -378,6 +379,44 @@ can start on a host at the same moment; raise it on a host with many runners.
 `ssh_options` (for example `ControlMaster=auto`, `ControlPersist=10m`) still lets the
 short commands around a job reuse a connection. Each of those has a limit of 120 s,
 and the upload of a commit bundle 2 h.
+
+### Probes
+
+`fleetq probe [--host H] [--] <argv...>` (MCP: `fleetq_probe`) runs a short command on a
+host now and prints its output, for a quick look such as `uptime`, `ls` or
+`git status`:
+
+```sh
+fleetq probe --host build-box -- uptime
+```
+
+A probe is not a job. It has no job record, queue, workspace, setup, hooks or memory
+reservation, and it skips the scheduling pipeline and its load gates. The host's fleetq
+(`fleetq __probe-run`) runs it under the job supervisor with fixed limits: 60 s,
+256 MiB for the process tree, output cut at 64 KiB per stream, `nice 10`, stdin closed,
+no stall watchdog, and a temporary working directory that is removed afterwards. The
+command gets the host's own `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`,
+`LANG` and `LC_*`, then `[hosts.env]`; nothing from the caller's environment. Without
+`--host` it runs on the local host. The CLI exits with the command's status.
+
+Probes have limits of their own: at most 2 running per host and 4 per owner (the
+session, or `anonymous`), and at most 30 started per minute per owner and 60 per host.
+A refused probe fails with code `probe_refused`, naming the limit and when to retry.
+Probes are refused while admission is closed for maintenance.
+
+Each probe adds one line to `probes.jsonl` in the daemon's state directory: time,
+owner, host, argv, how it connected, exit, duration, peak memory, and the first 4 KiB
+of each stream. Lines older than `retention` are pruned.
+
+On an ssh host, probes share one ssh master of their own: `ControlMaster=auto`,
+`ControlPersist=10m`, and a control socket under `<state>/ssh/`. These options come
+before the host's `ssh_options`, so a host's `ControlMaster=no` does not apply to
+probes, and no job or interactive session uses this master. A stale socket that fails
+`ssh -O check` is closed first. When a probe fails on the connection through the
+master (ssh exits 255), fleetq closes the master with `ssh -O exit` and runs the probe
+once more on a connection of its own. The first probe to a host pays for the
+connection; later ones reuse it. A state directory whose path would make the socket
+longer than a unix socket allows gets no master, and every probe connects directly.
 
 ### Host hooks
 
@@ -661,8 +700,10 @@ files in the lane (a lane too large to look through counts as used now). From th
   and credential-shaped `--env` overrides are refused unless the daemon sets
   `allow_secret_env`. The caller's environment is never stored as-is. On a remote
   host, the remote login's own `PATH`/`HOME` replace the caller's.
-- **Scoped tokens** for the HTTP MCP adapter. A token line is `<token> read,submit,cancel,label:<name>`.
+- **Scoped tokens** for the HTTP MCP adapter. A token line is `<token> read,submit,cancel,probe,label:<name>`.
   Label scopes decide who may submit labelled (for example pinned or privileged) work.
+  `probe` allows `fleetq_probe`, which runs a command on any host without rules, so
+  label scopes do not cover it.
   A bare token line keeps full access.
 - **Watchdog.** These kill the whole process tree: SIGTERM, then cleanup confirmed by
   process identity, not just by PID.

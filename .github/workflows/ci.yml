@@ -73,6 +73,7 @@ jobs:
           python3 tests/checks.py target/release/fleetq
           python3 tests/disk.py target/release/fleetq
           python3 tests/detach.py target/release/fleetq
+          python3 tests/probe.py target/release/fleetq
       - name: Memory pool integration tests
         # Host memory and pressure are injected through FLEETQ_FACTS_OVERRIDE, which
         # exists only in a build with the test-seams feature, never in a release build.

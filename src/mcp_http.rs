@@ -35,6 +35,8 @@ struct Scopes {
     read: bool,
     submit: bool,
     cancel: bool,
+    /// Run probes: a command on a host at once, outside the queue and its rules.
+    probe: bool,
     /// Labels a submission may carry; "*" allows any.
     labels: Vec<String>,
 }
@@ -44,6 +46,7 @@ impl Scopes {
             read: true,
             submit: true,
             cancel: true,
+            probe: true,
             labels: vec!["*".into()],
         }
     }
@@ -52,6 +55,7 @@ impl Scopes {
             read: false,
             submit: false,
             cancel: false,
+            probe: false,
             labels: Vec::new(),
         };
         for scope in raw.split(',').map(str::trim).filter(|x| !x.is_empty()) {
@@ -59,10 +63,11 @@ impl Scopes {
                 "read" => s.read = true,
                 "submit" => s.submit = true,
                 "cancel" => s.cancel = true,
+                "probe" => s.probe = true,
                 _ => match scope.strip_prefix("label:") {
                     Some(label) if !label.is_empty() => s.labels.push(label.into()),
                     _ => anyhow::bail!(
-                        "unknown token scope {scope:?}; use read, submit, cancel or label:<name>"
+                        "unknown token scope {scope:?}; use read, submit, cancel, probe or label:<name>"
                     ),
                 },
             }
@@ -92,6 +97,7 @@ fn authorize(scopes: &Scopes, body: &[u8]) -> std::result::Result<(), String> {
         let (needed, allowed) = match tool {
             "fleetq_submit" | "fleetq_check" => ("submit", scopes.submit),
             "fleetq_cancel" => ("cancel", scopes.cancel),
+            "fleetq_probe" => ("probe", scopes.probe),
             "fleetq_status" | "fleetq_jobs" | "fleetq_queues" | "fleetq_logs" | "fleetq_wait"
             | "fleetq_wait_many" | "fleetq_result" | "fleetq_explain" => ("read", scopes.read),
             // Deny by default: a new tool must be classified before tokens can call it.
@@ -377,7 +383,10 @@ mod tests {
         .unwrap();
         let scopes = |t: &str| {
             let mut h = HeaderMap::new();
-            h.insert(header::AUTHORIZATION, format!("Bearer {t}").parse().unwrap());
+            h.insert(
+                header::AUTHORIZATION,
+                format!("Bearer {t}").parse().unwrap(),
+            );
             keys.verify(&h).unwrap()
         };
         let call = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fleetq_probe","arguments":{"argv":["uptime"]}}}"#;
