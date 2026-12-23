@@ -765,7 +765,9 @@ mod tests {
     #[test]
     fn discovery_schema_and_context_contract() {
         let tools = Adapter::tool_router().list_all();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
+        let probe = tools.iter().find(|t| t.name == "fleetq_probe").unwrap();
+        assert_eq!(probe.input_schema["required"], json!(["argv"]));
         let submit = tools.iter().find(|t| t.name == "fleetq_submit").unwrap();
         assert_eq!(submit.input_schema["additionalProperties"], false);
         assert_eq!(submit.input_schema["type"], "object");

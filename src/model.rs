@@ -680,6 +680,16 @@ pub enum Request {
         host: Option<String>,
         action: crate::disk::Op,
     },
+    /// Run a short command on a host now, outside the queue (see `probe`).
+    Probe {
+        /// A host by name. Default: the local machine.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        argv: Vec<String>,
+        /// Whose probe it is, for the per-owner limits and the record.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+    },
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Envelope {
@@ -702,6 +712,16 @@ mod tests {
         );
         assert!(serde_json::from_str::<Envelope>(
             r#"{"version":1,"op":"status","id":"x","surprise":true}"#
+        )
+        .is_err());
+    }
+    #[test]
+    fn a_probe_request_names_its_host_and_command_and_nothing_else() {
+        let wire = r#"{"version":1,"op":"probe","host":"host-a","argv":["uptime"],"session":"s"}"#;
+        let e: Envelope = serde_json::from_str(wire).unwrap();
+        assert_eq!(serde_json::to_string(&e).unwrap(), wire);
+        assert!(serde_json::from_str::<Envelope>(
+            r#"{"version":1,"op":"probe","argv":["uptime"],"timeout_ms":5}"#
         )
         .is_err());
     }

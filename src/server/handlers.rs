@@ -233,6 +233,11 @@ impl Server {
             Request::Disk { host, action } => {
                 super::workspaces::run_disk(self.begin_disk(host, action)?)
             }
+            Request::Probe {
+                host,
+                argv,
+                session,
+            } => self.begin_probe(host, argv, session)?.run(),
             Request::Result { id } => self.shaped_result(&id),
             Request::Simulate { config, limit } => {
                 let candidate = Config::load(Some(Path::new(&config)))

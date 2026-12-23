@@ -369,6 +369,27 @@ mod tests {
         assert!(Tokens::parse(&format!("{reader} root")).is_err());
     }
     #[test]
+    fn a_probe_needs_the_probe_scope() {
+        let (full, reader, prober) = ("f".repeat(40), "r".repeat(40), "q".repeat(40));
+        let keys = Tokens::parse(&format!(
+            "{full}\n{reader} read,submit,label:*\n{prober} read,probe\n"
+        ))
+        .unwrap();
+        let scopes = |t: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(header::AUTHORIZATION, format!("Bearer {t}").parse().unwrap());
+            keys.verify(&h).unwrap()
+        };
+        let call = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fleetq_probe","arguments":{"argv":["uptime"]}}}"#;
+        assert_eq!(authorize(&scopes(&full), call), Ok(()));
+        assert_eq!(authorize(&scopes(&prober), call), Ok(()));
+        // Submitting jobs with any label does not reach a host directly.
+        assert_eq!(
+            authorize(&scopes(&reader), call),
+            Err("token lacks the probe scope for fleetq_probe".into())
+        );
+    }
+    #[test]
     fn token_validation_and_private_file() {
         let key = "a".repeat(43);
         let keys = Tokens::parse(&format!("{key}\n{}\n", "b".repeat(43))).unwrap();

@@ -398,6 +398,9 @@ impl Server {
     }
     pub(super) fn prune(&mut self) -> Result<()> {
         let cutoff = self.now().saturating_sub(self.cfg.retention_ms);
+        if let Err(e) = self.probes.prune(&self.state, cutoff) {
+            eprintln!("fleetq: prune {}: {e:#}", crate::probe::LOG);
+        }
         let expired: Vec<_> = self
             .jobs
             .iter()
