@@ -396,7 +396,7 @@ reservation, and it skips the scheduling pipeline and its load gates. The host's
 256 MiB for the process tree, output cut at 64 KiB per stream, `nice 10`, stdin closed,
 no stall watchdog, and a temporary working directory that is removed afterwards. The
 command gets the host's own `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`,
-`LANG` and `LC_*`, then `[hosts.env]`; nothing from the caller's environment. Without
+`LANG`, `LC_ALL` and `LC_CTYPE`, then `[hosts.env]`; nothing from the caller's environment. Without
 `--host` it runs on the local host. The CLI exits with the command's status.
 
 Probes have limits of their own: at most 2 running per host and 4 per owner (the
