@@ -329,6 +329,8 @@ mod tests {
         }
     }
 
+    const REPO: &str = "example.com/acme/web";
+
     fn check_job(id: &str, state: JobState, host: Option<&str>, lane: Option<&str>) -> Job {
         Job {
             id: id.into(),
@@ -353,7 +355,7 @@ mod tests {
             max_attempts: 1,
             history: Vec::new(),
             kind: None,
-            repo: None,
+            repo: Some(REPO.into()),
             host: host.map(String::from),
             pin_host: None,
             check: Some(CheckMeta {
@@ -390,9 +392,10 @@ mod tests {
         mini.ssh = Some("mini-host".into());
         // A finished job's directory stays too: it is kept on the host when its logs
         // could not be fetched.
+        let cache = format!("cache/{}", crate::checks::repo_cache_stem(REPO));
         assert_eq!(
             held_on(&jobs, &mini),
-            ["om/arena", "cache/0123456789abcdef", "job/run", "job/done"]
+            ["om/arena", cache.as_str(), "job/run", "job/done"]
         );
         // This machine also keeps the directory of every job it still serves.
         let here = crate::hosts::HostConfig::local("here", 1);

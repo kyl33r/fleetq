@@ -1167,6 +1167,38 @@ mod tests {
     }
 
     #[test]
+    fn a_cache_no_check_uses_any_more_is_evicted_once_idle_even_with_disk_to_spare() {
+        // Free disk is far above the mark: only superseded caches may go.
+        let f = Fixture::new();
+        let url = "example.com/acme/web";
+        let with_repo = |name: &str| {
+            f.store
+                .update(|r| {
+                    r.workspaces.get_mut(name).unwrap().repo = Some(url.into());
+                    Ok(())
+                })
+                .unwrap()
+        };
+        let current = format!("cache/{}", crate::checks::repo_cache_stem(url));
+        let old = f.add("cache/0123456789abcdef", Kind::Cache, "pane=a", 9);
+        with_repo("cache/0123456789abcdef");
+        let recent = f.add("cache/fedcba9876543210", Kind::Cache, "pane=a", 1);
+        with_repo("cache/fedcba9876543210");
+        let live = f.add(&current, Kind::Cache, "pane=a", 9);
+        with_repo(&current);
+        let unknown = f.add("cache/aaaaaaaaaaaaaaaa", Kind::Cache, "pane=a", 9);
+        let run = f.gc(&policy(), &[], false);
+        assert_eq!(names(&run["evicted"]), ["cache/0123456789abcdef"], "{run}");
+        assert!(!old.exists(), "the superseded cache is gone");
+        assert!(recent.exists(), "one used within min_age stays");
+        assert!(live.exists(), "the repository's own cache stays");
+        assert!(
+            unknown.exists(),
+            "a cache whose repository is unknown stays"
+        );
+    }
+
+    #[test]
     fn a_dry_run_reports_what_gc_would_do_and_changes_nothing() {
         let f = Fixture::new();
         let cache = f.add("cache/old", Kind::Cache, "pane=a", 9);

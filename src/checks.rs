@@ -275,6 +275,13 @@ pub fn cache_stem(key: &str) -> &str {
     &key[..key.len().min(16)]
 }
 
+/// The name of a repository's cache on a host: one per repository, so each sync after
+/// the first is an incremental bundle.
+pub fn repo_cache_stem(url: &str) -> String {
+    let digest = Sha256::digest(url.as_bytes());
+    format!("{digest:x}")[..16].to_string()
+}
+
 /// The temporary ref a check job fetches its commit through.
 pub fn job_ref(id: &str) -> String {
     format!("refs/fleetq/{id}")
@@ -401,6 +408,10 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// The stem of the host cache this check syncs its commit into.
+    pub fn cache_stem(&self) -> String {
+        cache_stem(&self.key).to_string()
+    }
     /// Run in the repo's lane `name` instead of a fresh worktree.
     pub fn in_lane(mut self, cfg: &RepoConfig, name: &str) -> Result<Self> {
         let lanes = cfg
@@ -680,6 +691,28 @@ mod tests {
             commit: "c0".into(),
             tree: "t0".into(),
         }
+    }
+
+    #[test]
+    fn checks_of_one_repository_at_different_commits_share_one_cache() {
+        let cfg = repo_cfg();
+        let lint = What::Named {
+            name: "typecheck".into(),
+        };
+        let mut later = at();
+        later.commit = "c1".into();
+        later.tree = "t1".into();
+        let first = plan(at(), &cfg, &lint).unwrap();
+        let second = plan(later, &cfg, &lint).unwrap();
+        assert_ne!(first.key, second.key, "two different checks");
+        assert_eq!(first.cache_stem(), second.cache_stem());
+        assert_eq!(first.cache_stem(), repo_cache_stem("github.com/acme/web"));
+        let mut other = at();
+        other.url = "github.com/acme/api".into();
+        assert_ne!(
+            plan(other, &cfg, &lint).unwrap().cache_stem(),
+            first.cache_stem()
+        );
     }
 
     #[test]

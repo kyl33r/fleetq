@@ -121,7 +121,7 @@ impl Server {
         let cache = self
             .state
             .join("repos")
-            .join(format!("{}.git", crate::checks::cache_stem(&plan.key)));
+            .join(format!("{}.git", plan.cache_stem()));
         let mut env = self.job_env(std::env::vars().collect());
         for (k, v) in [
             ("FLEETQ_REPO_CACHE", cache.to_string_lossy().into_owned()),
