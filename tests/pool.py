@@ -250,17 +250,17 @@ def remote_pools(f, remote):
     f.set_facts(100)
     f.until("the remote job resumes", lambda: not f.paused(job))
     f.until("the remote tree runs again", lambda: advancing(counter))
-    # At critical the job is killed on the host and queued again. The rerun has its own
-    # directory there; the killed run's directory, with its logs, is left alone.
+    # At critical the job is killed on the host and queued again: the helper passes the
+    # kill on, so the host ends the run as the pool's and its logs come back. The rerun
+    # has a directory of its own there.
     f.set_facts(985)
     f.until("the remote job is requeued", lambda: f.status(job)["state"] == "queued")
     assert not advancing(counter) and f.status(job)["attempt"] == 1
     jobs = remote / "far-host" / ".local/state/fleetq-remote/jobs"
-    assert (jobs / job["id"] / "stdout").exists(), list(jobs.iterdir())
     f.set_facts(100)
     f.wait(job, "running", timeout=30)
     f.until("it runs again", lambda: advancing(counter))
-    assert (jobs / (job["id"] + ".rerun-1")).is_dir() and (jobs / job["id"] / "stdout").exists(), list(jobs.iterdir())
+    assert (jobs / (job["id"] + ".rerun-1")).is_dir(), list(jobs.iterdir())
     for done in [job, keeper]:
         f.rpc("cancel", id=done["id"])
         f.wait(done, timeout=30)
