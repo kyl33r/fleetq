@@ -253,11 +253,7 @@ impl Config {
         let stall_classes = resolve_stall_classes(&raw.stall_classes, global)?;
         for (i, r) in raw.rules.iter().enumerate() {
             if let Some(class) = &r.class {
-                ensure!(
-                    stall_classes.contains_key(class),
-                    "rules[{i}]: class {class:?} is not a stall class ({})",
-                    stall_classes.keys().cloned().collect::<Vec<_>>().join(", ")
-                );
+                check_stall_class(&stall_classes, class).with_context(|| format!("rules[{i}]"))?;
             }
         }
         Ok(Self {
@@ -421,6 +417,16 @@ fn stall_after(s: &str) -> Result<Option<u64>> {
 /// `default` (the global settings), the built-in `wait`, then the configured classes,
 /// each filled in from the global settings. A configured `wait` replaces the built-in one;
 /// `default` cannot be redefined, because the global settings are it.
+/// `class` names a stall class in `classes`; the error lists the ones that do.
+pub fn check_stall_class(classes: &BTreeMap<String, StallSettings>, class: &str) -> Result<()> {
+    ensure!(
+        classes.contains_key(class),
+        "{class:?} is not a stall class ({})",
+        classes.keys().cloned().collect::<Vec<_>>().join(", ")
+    );
+    Ok(())
+}
+
 fn resolve_stall_classes(
     raw: &BTreeMap<String, StallClassConfig>,
     global: StallSettings,

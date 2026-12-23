@@ -625,10 +625,7 @@ const SETTLE_POLL: Duration = Duration::from_secs(2);
 /// The control byte to stop the host's run with, as the local supervisor asked: `C`
 /// unless it said `S` (shutdown) or `K` (memory pool kill).
 fn stop_byte(local_dir: &Path) -> u8 {
-    std::fs::read(local_dir.join(crate::supervisor::STOP_REQUEST))
-        .ok()
-        .and_then(|b| b.first().copied())
-        .filter(|b| b"CSK".contains(b))
+    crate::supervisor::read_stop_byte(&local_dir.join(crate::supervisor::STOP_REQUEST))
         .unwrap_or(b'C')
 }
 

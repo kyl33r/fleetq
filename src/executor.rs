@@ -110,11 +110,11 @@ impl Executor for Ssh {
         else {
             return supervised;
         };
-        let helper_limit = matches!(
+        let helper_stopped = !matches!(
             supervised.state,
-            JobState::TimedOut | JobState::MemoryExceeded | JobState::MonitoringFailed
+            JobState::Cancelled | JobState::Succeeded | JobState::Failed
         );
-        if host.state == JobState::Cancelled && helper_limit {
+        if host.state == JobState::Cancelled && helper_stopped {
             return Outcome {
                 state: supervised.state,
                 message: supervised.message,
@@ -154,6 +154,7 @@ mod tests {
             JobState::TimedOut,
             JobState::MemoryExceeded,
             JobState::MonitoringFailed,
+            JobState::OomKilled,
         ] {
             let o = ssh.outcome(dir.path(), supervised(state, "the helper's limit"));
             assert_eq!(o.state, state);

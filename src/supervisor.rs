@@ -205,6 +205,20 @@ pub const CANCEL_FILE: &str = "cancel";
 /// when it is told to stop (`C` cancel, `S` daemon shutdown, `K` memory pool kill).
 pub const STOP_REQUEST: &str = "stop-request";
 
+/// The control bytes that stop a job: `C` cancel, `S` shutdown, `K` memory pool kill.
+pub const STOP_BYTES: &[u8] = b"CSK";
+/// The stop byte written to `path` (`STOP_REQUEST` or `CANCEL_FILE`): `C` unless it
+/// names another stop byte. None when there is no such file.
+pub fn read_stop_byte(path: &Path) -> Option<u8> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(
+        bytes
+            .first()
+            .copied()
+            .filter(|b| STOP_BYTES.contains(b))
+            .unwrap_or(b'C'),
+    )
+}
 /// Why the job stops, for a control byte (`C`, `S` or `K`).
 fn stop_reason(byte: u8) -> (JobState, String) {
     match byte {
@@ -687,7 +701,7 @@ fn monitor(
             }
             Ok(n) => {
                 let bytes = &control[..n];
-                if let Some(byte) = b"CSK".iter().copied().find(|b| bytes.contains(b)) {
+                if let Some(byte) = STOP_BYTES.iter().copied().find(|b| bytes.contains(b)) {
                     if reason.is_none() {
                         stop_byte = byte;
                     }
@@ -708,8 +722,8 @@ fn monitor(
             }
         }
         if detached && reason.is_none() {
-            if let Ok(asked) = std::fs::read(dir.join(CANCEL_FILE)) {
-                reason = Some(stop_reason(asked.first().copied().unwrap_or(b'C')));
+            if let Some(byte) = read_stop_byte(&dir.join(CANCEL_FILE)) {
+                reason = Some(stop_reason(byte));
             }
         }
         if daemon_lost(heard, raw, heartbeat_loss) && wish.seq.is_some() {

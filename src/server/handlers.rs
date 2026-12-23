@@ -26,16 +26,7 @@ impl Server {
                     "token must be 1..256 bytes"
                 );
                 if let Some(class) = &stall_class {
-                    ensure!(
-                        self.cfg.stall_classes.contains_key(class),
-                        "stall class {class:?} is not configured ({})",
-                        self.cfg
-                            .stall_classes
-                            .keys()
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    );
+                    crate::config::check_stall_class(&self.cfg.stall_classes, class)?;
                 }
                 validate_tags(&labels, session.as_deref())?;
                 if let Some(s) = &session {
