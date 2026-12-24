@@ -2,6 +2,7 @@ use crate::{
     env::EnvPolicy,
     hosts::HostConfig,
     memory::MemoryMode,
+    model::{Job, StallChoice},
     rules::{Rule, RuleConfig},
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -73,6 +74,12 @@ pub struct FileConfig {
     pub stall_min_cpu: String,
     /// Without pressure, a flat-CPU job is waiting, not stalled. Set false to stop it anyway.
     pub stall_requires_pressure: bool,
+    /// Named stall settings a job can run under instead of the global ones, chosen by a
+    /// rule's `class` effect or at submit. Unset fields take the global values.
+    pub stall_classes: BTreeMap<String, StallClassConfig>,
+    /// The longest a remote check may take to sync its commit to its host (build and
+    /// send the bundle). Past it the attempt ends as `timed_out`, a setup failure.
+    pub sync_timeout: String,
     /// Attempts per job by default; a watchdog kill with attempts left is retried at low priority.
     pub max_attempts: u32,
     /// How often each host's workspaces are found and measured, in the background, and
@@ -116,6 +123,8 @@ impl Default for FileConfig {
             stall_after: "5m".into(),
             stall_min_cpu: "1s".into(),
             stall_requires_pressure: true,
+            stall_classes: BTreeMap::new(),
+            sync_timeout: "15m".into(),
             max_attempts: 2,
             disk_scan_interval: "5m".into(),
             disk_gc: None,
@@ -124,6 +133,30 @@ impl Default for FileConfig {
             repos: Vec::new(),
         }
     }
+}
+
+/// One `[stall_classes.<name>]` table.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct StallClassConfig {
+    pub stall_after: Option<String>,
+    pub stall_min_cpu: Option<String>,
+    pub stall_requires_pressure: Option<bool>,
+}
+
+/// The class every job runs under unless a rule or its submitter picks another.
+pub const DEFAULT_STALL_CLASS: &str = "default";
+/// Built in: no stall watchdog, for idle work that waits on something else (a model, a
+/// network). The queue's wall-clock limit still bounds it.
+pub const WAIT_STALL_CLASS: &str = "wait";
+
+/// The stall watchdog's thresholds for one class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct StallSettings {
+    /// None: no stall watchdog.
+    pub after_ms: Option<u64>,
+    pub min_cpu_ms: u64,
+    pub requires_pressure: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -152,6 +185,9 @@ pub struct Config {
     pub stall_after_ms: Option<u64>,
     pub stall_min_cpu_ms: u64,
     pub stall_requires_pressure: bool,
+    /// Every class by name, `default` and `wait` included.
+    pub stall_classes: BTreeMap<String, StallSettings>,
+    pub sync_timeout_ms: u64,
     pub max_attempts: u32,
     pub disk_scan_ms: u64,
     pub disk_gc: Option<bool>,
@@ -214,6 +250,17 @@ impl Config {
                 "invalid env_allow entry {name:?}"
             );
         }
+        let global = StallSettings {
+            after_ms: stall_after(&raw.stall_after).context("stall_after")?,
+            min_cpu_ms: duration(&raw.stall_min_cpu).context("stall_min_cpu")?,
+            requires_pressure: raw.stall_requires_pressure,
+        };
+        let stall_classes = resolve_stall_classes(&raw.stall_classes, global)?;
+        for (i, r) in raw.rules.iter().enumerate() {
+            if let Some(class) = &r.class {
+                check_stall_class(&stall_classes, class).with_context(|| format!("rules[{i}]"))?;
+            }
+        }
         Ok(Self {
             queues_ms,
             default_timeout_ms,
@@ -234,12 +281,11 @@ impl Config {
             env_policy: EnvPolicy::new(&raw.env_allow, raw.allow_secret_env),
             session_ttl_ms: duration(&raw.session_ttl)?,
             priority_aging_ms: duration(&raw.priority_aging)?,
-            stall_after_ms: match raw.stall_after.as_str() {
-                "off" => None,
-                s => Some(duration(s)?),
-            },
-            stall_min_cpu_ms: duration(&raw.stall_min_cpu)?,
-            stall_requires_pressure: raw.stall_requires_pressure,
+            stall_after_ms: global.after_ms,
+            stall_min_cpu_ms: global.min_cpu_ms,
+            stall_requires_pressure: global.requires_pressure,
+            stall_classes,
+            sync_timeout_ms: duration(&raw.sync_timeout).context("sync_timeout")?,
             max_attempts: {
                 ensure!(
                     (1..=2).contains(&raw.max_attempts),
@@ -301,6 +347,45 @@ impl Config {
             physical_memory_bytes,
         })
     }
+    /// The stall class `job` runs under: the one it was submitted with, else the first
+    /// rule with a `class` effect that matches it, else `default`.
+    pub fn stall_choice(&self, job: &Job) -> StallChoice {
+        // A class a reload removed while the job waited leaves the choice to the rules.
+        if let Some(class) = job
+            .stall
+            .requested
+            .as_ref()
+            .filter(|c| self.stall_classes.contains_key(*c))
+        {
+            return StallChoice {
+                class: class.clone(),
+                source: "submit".into(),
+            };
+        }
+        if let Some((rule, class)) = crate::rules::class_for(&self.rules, job) {
+            return StallChoice {
+                class: class.into(),
+                source: format!("rule:{rule}"),
+            };
+        }
+        StallChoice {
+            class: DEFAULT_STALL_CLASS.into(),
+            source: DEFAULT_STALL_CLASS.into(),
+        }
+    }
+    /// A class's thresholds; `default` for a class this configuration no longer has
+    /// (a reload removed it while the job waited).
+    pub fn stall_settings(&self, class: &str) -> StallSettings {
+        self.stall_classes
+            .get(class)
+            .or_else(|| self.stall_classes.get(DEFAULT_STALL_CLASS))
+            .copied()
+            .unwrap_or(StallSettings {
+                after_ms: self.stall_after_ms,
+                min_cpu_ms: self.stall_min_cpu_ms,
+                requires_pressure: self.stall_requires_pressure,
+            })
+    }
     pub fn route(&self, requested: u64) -> Result<u64> {
         ensure!(requested > 0, "timeout must be positive");
         self.queues_ms
@@ -328,12 +413,191 @@ impl Config {
         }
     }
 }
+fn stall_after(s: &str) -> Result<Option<u64>> {
+    Ok(match s {
+        "off" => None,
+        s => Some(duration(s)?),
+    })
+}
+
+/// `default` (the global settings), the built-in `wait`, then the configured classes,
+/// each filled in from the global settings. A configured `wait` replaces the built-in one;
+/// `default` cannot be redefined, because the global settings are it.
+/// `class` names a stall class in `classes`; the error lists the ones that do.
+pub fn check_stall_class(classes: &BTreeMap<String, StallSettings>, class: &str) -> Result<()> {
+    ensure!(
+        classes.contains_key(class),
+        "{class:?} is not a stall class ({})",
+        classes.keys().cloned().collect::<Vec<_>>().join(", ")
+    );
+    Ok(())
+}
+
+fn resolve_stall_classes(
+    raw: &BTreeMap<String, StallClassConfig>,
+    global: StallSettings,
+) -> Result<BTreeMap<String, StallSettings>> {
+    let mut classes = BTreeMap::from([
+        (DEFAULT_STALL_CLASS.to_string(), global),
+        (
+            WAIT_STALL_CLASS.to_string(),
+            StallSettings {
+                after_ms: None,
+                ..global
+            },
+        ),
+    ]);
+    for (name, c) in raw {
+        ensure!(
+            name != DEFAULT_STALL_CLASS,
+            "stall_classes.default: the global stall settings are the default class"
+        );
+        ensure!(
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)),
+            "stall_classes.{name}: a class name is letters, digits, - and _"
+        );
+        let settings =
+            StallSettings {
+                after_ms: match &c.stall_after {
+                    Some(s) => stall_after(s)
+                        .with_context(|| format!("stall_classes.{name}.stall_after"))?,
+                    None => global.after_ms,
+                },
+                min_cpu_ms: match &c.stall_min_cpu {
+                    Some(s) => duration(s)
+                        .with_context(|| format!("stall_classes.{name}.stall_min_cpu"))?,
+                    None => global.min_cpu_ms,
+                },
+                requires_pressure: c
+                    .stall_requires_pressure
+                    .unwrap_or(global.requires_pressure),
+            };
+        classes.insert(name.clone(), settings);
+    }
+    Ok(classes)
+}
+
 pub fn validate_env(k: &str, v: &str) -> Result<()> {
     ensure!(
         !k.is_empty() && !k.contains(['=', '\0']) && !v.contains('\0'),
         "invalid environment entry"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod stall_class_tests {
+    use super::*;
+    use crate::{
+        process_tree::TreeSample,
+        watchdog::{AlwaysPressure, Monitor, Observation, Stall},
+    };
+    use std::time::Duration;
+
+    fn idle_at(secs: u64) -> Observation {
+        Observation {
+            elapsed: Duration::from_secs(secs),
+            sample: TreeSample {
+                rss: 1,
+                footprint: 1,
+                count: 1,
+                cpu_ms: 0,
+            },
+        }
+    }
+
+    /// Whether `job`, flat at 0 ms of CPU for 301 s on a host under memory pressure the
+    /// whole time, is stopped as stalled under the class `cfg` gives it.
+    fn stopped_when_idle(cfg: &Config, job: &Job) -> bool {
+        let class = cfg.stall_choice(job);
+        let Some(mut stall) = Stall::for_class(
+            cfg.stall_settings(&class.class),
+            class,
+            Box::new(AlwaysPressure),
+        ) else {
+            return false;
+        };
+        stall.observe(&idle_at(0));
+        stall.observe(&idle_at(301)).is_some()
+    }
+
+    #[test]
+    fn a_wait_class_job_idle_past_the_window_under_pressure_is_not_stopped_but_a_default_one_is() {
+        let raw: FileConfig = toml::from_str(
+            r#"
+            [[rules]]
+            name = "model-bound"
+            when = { labels = "model-bound" }
+            class = "wait"
+            "#,
+        )
+        .unwrap();
+        let cfg = Config::resolve(raw, 8, 32 << 30).unwrap();
+        let normal = crate::hooks::probe_job();
+        let mut labelled = normal.clone();
+        labelled.labels = vec!["model-bound".into()];
+        let mut asked = normal.clone();
+        asked.stall.requested = Some(WAIT_STALL_CLASS.into());
+
+        assert!(
+            stopped_when_idle(&cfg, &normal),
+            "a default job idle 301 s is stalled"
+        );
+        assert!(
+            !stopped_when_idle(&cfg, &labelled),
+            "a job a rule puts in wait is left alone"
+        );
+        assert!(
+            !stopped_when_idle(&cfg, &asked),
+            "a job submitted as wait is left alone"
+        );
+        let source = |j: &Job| cfg.stall_choice(j).source;
+        assert_eq!(source(&normal), "default");
+        assert_eq!(source(&labelled), "rule:model-bound");
+        assert_eq!(source(&asked), "submit");
+    }
+
+    #[test]
+    fn a_configured_class_fills_unset_fields_from_the_global_settings() {
+        let raw: FileConfig = toml::from_str(
+            r#"
+            stall_after = "10m"
+            stall_min_cpu = "2s"
+            [stall_classes.batch]
+            stall_after = "1h"
+            "#,
+        )
+        .unwrap();
+        let cfg = Config::resolve(raw, 8, 32 << 30).unwrap();
+        assert_eq!(
+            cfg.stall_settings("batch"),
+            StallSettings {
+                after_ms: Some(3_600_000),
+                min_cpu_ms: 2000,
+                requires_pressure: true,
+            }
+        );
+        assert_eq!(cfg.stall_settings("wait").after_ms, None);
+        assert_eq!(cfg.stall_settings("default").after_ms, Some(600_000));
+    }
+
+    #[test]
+    fn a_rule_naming_a_class_that_does_not_exist_is_refused_at_load() {
+        let raw: FileConfig = toml::from_str(
+            r#"
+            [[rules]]
+            name = "typo"
+            when = { labels = "x" }
+            class = "wiat"
+            "#,
+        )
+        .unwrap();
+        let err = Config::resolve(raw, 8, 32 << 30).unwrap_err();
+        assert!(format!("{err:#}").contains("wiat"), "{err:#}");
+    }
 }
 
 #[cfg(test)]

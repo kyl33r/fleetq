@@ -68,6 +68,15 @@ fn rank(w: &Workspace) -> u8 {
     }
 }
 
+/// A repo cache named after one check rather than after its repository: no check syncs
+/// into it again.
+fn superseded_cache(w: &Workspace) -> bool {
+    w.kind == Kind::Cache
+        && w.repo.as_deref().is_some_and(|url| {
+            w.name != crate::disk::cache_name(&crate::checks::repo_cache_stem(url))
+        })
+}
+
 /// Bytes of the archives that count against the budget: a pinned workspace's archives
 /// are kept whatever they take, so they are not GC's to weigh.
 fn budgeted(registry: &Registry, gone: &[String]) -> u64 {
@@ -387,6 +396,40 @@ pub fn run(store: &Store, call: &Call, dry_run: bool, host: &Host) -> Result<Val
         })
     };
     free = probe(free, purged_bytes, &mut errors);
+
+    // Caches no check uses any more. Before one cache per repository, every check had a
+    // cache of its own on its host; each such cache goes once idle past min_age, whatever
+    // the free disk. A cache whose repository is unknown waits for the high-water pass.
+    let registry = store.load()?;
+    let superseded = registry
+        .workspaces
+        .values()
+        .filter(|w| w.state == State::Live && superseded_cache(w));
+    let rules = |registry: &Registry, w: &Workspace| {
+        spares(store, registry, w, policy, host, now, !dry_run)
+    };
+    for w in superseded {
+        if w.pinned || rules(&registry, w).is_some() {
+            continue;
+        }
+        match evict(
+            store,
+            &call.held,
+            &w.name,
+            false,
+            policy,
+            !dry_run,
+            Some(&rules),
+        ) {
+            Ok(Ok(done)) => {
+                let gain = done["freed_bytes"].as_u64().unwrap_or(0);
+                free = probe(free, gain, &mut errors);
+                evicted.push(done);
+            }
+            Ok(Err(reason)) => spared.push(json!({"name": w.name, "reason": reason})),
+            Err(e) => errors.push(format!("evicting {}: {e:#}", w.name)),
+        }
+    }
 
     // Below the high water: evict until free disk is back above it, or until what was
     // freed covers the shortfall. The second bound holds where free space does not rise
@@ -1164,6 +1207,38 @@ mod tests {
             State::Archived { .. }
         ));
         assert_eq!(registry.archives.len(), 1);
+    }
+
+    #[test]
+    fn a_cache_no_check_uses_any_more_is_evicted_once_idle_even_with_disk_to_spare() {
+        // Free disk is far above the mark: only superseded caches may go.
+        let f = Fixture::new();
+        let url = "example.com/acme/web";
+        let with_repo = |name: &str| {
+            f.store
+                .update(|r| {
+                    r.workspaces.get_mut(name).unwrap().repo = Some(url.into());
+                    Ok(())
+                })
+                .unwrap()
+        };
+        let current = format!("cache/{}", crate::checks::repo_cache_stem(url));
+        let old = f.add("cache/0123456789abcdef", Kind::Cache, "pane=a", 9);
+        with_repo("cache/0123456789abcdef");
+        let recent = f.add("cache/fedcba9876543210", Kind::Cache, "pane=a", 1);
+        with_repo("cache/fedcba9876543210");
+        let live = f.add(&current, Kind::Cache, "pane=a", 9);
+        with_repo(&current);
+        let unknown = f.add("cache/aaaaaaaaaaaaaaaa", Kind::Cache, "pane=a", 9);
+        let run = f.gc(&policy(), &[], false);
+        assert_eq!(names(&run["evicted"]), ["cache/0123456789abcdef"], "{run}");
+        assert!(!old.exists(), "the superseded cache is gone");
+        assert!(recent.exists(), "one used within min_age stays");
+        assert!(live.exists(), "the repository's own cache stays");
+        assert!(
+            unknown.exists(),
+            "a cache whose repository is unknown stays"
+        );
     }
 
     #[test]

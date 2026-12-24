@@ -191,6 +191,7 @@ mod recovery_tests {
             helper_token: None,
             memory: Default::default(),
             reservation_quarantined: false,
+            stall: Default::default(),
             priority: Default::default(),
             labels: Vec::new(),
             session: None,
@@ -321,6 +322,7 @@ mod recovery_tests {
             peaks: Default::default(),
             pool_ticks: HashMap::new(),
             prober_started: false,
+            probes: Default::default(),
         };
         s.prune().unwrap();
         assert_eq!(s.jobs.len(), 1, "quarantined job must not be pruned");

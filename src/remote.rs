@@ -43,6 +43,55 @@ pub const PAUSE_REQUEST: &str = "pause-requested";
 /// the local job directory by the helper; absent until the first confirmation.
 pub const REMOTE_PAUSED: &str = "remote-paused.json";
 
+/// What the helper of a remote job is doing, kept in the local job directory for `status`.
+pub const STAGE: &str = "stage.json";
+
+/// One stage of a remote job's start: `sync` (find what the host's cache lacks and build
+/// the bundle), `upload` (send it), `supervise` (the host runs the job).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct Stage {
+    pub stage: String,
+    pub host: String,
+    pub since_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_bytes: Option<u64>,
+}
+
+fn set_stage(local_dir: &Path, stage: &str, host: &str, bundle_bytes: Option<u64>) {
+    let stage = Stage {
+        stage: stage.into(),
+        host: host.into(),
+        since_ms: crate::model::wall_ms(),
+        bundle_bytes,
+    };
+    let _ = crate::native::atomic_json(&local_dir.join(STAGE), &stage);
+}
+
+/// The stage the helper of the job in `local_dir` last reported.
+pub fn read_stage(local_dir: &Path) -> Option<Stage> {
+    serde_json::from_slice(&std::fs::read(local_dir.join(STAGE)).ok()?).ok()
+}
+
+fn megabytes(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / 1e6)
+}
+
+/// What a sync past its limit ends with.
+fn sync_timeout_message(host: &str, limit: Duration, bundle_bytes: Option<u64>) -> String {
+    format!(
+        "sync to {host} exceeded {} (bundle {})",
+        humantime::format_duration(limit),
+        bundle_bytes.map_or_else(|| "not built yet".into(), megabytes)
+    )
+}
+
+/// `limit`, cut short to what is left before `deadline`.
+fn within(limit: Duration, deadline: Option<Instant>) -> Duration {
+    deadline.map_or(limit, |d| {
+        limit.min(d.saturating_duration_since(Instant::now()))
+    })
+}
+
 /// `(paused, the request it confirms)`.
 pub fn read_paused(local_dir: &Path) -> Option<(bool, Option<u8>)> {
     serde_json::from_slice(&std::fs::read(local_dir.join(REMOTE_PAUSED)).ok()?).ok()
@@ -121,7 +170,7 @@ fn ssh(host: &HostConfig, remote_command: &str) -> Result<Command> {
 /// its dispatch holder), on a connection of its own. A shared master connection that
 /// dies, or one the user's ssh configuration set up, would take every job on the host
 /// with it; command-line options win over `~/.ssh/config`.
-fn ssh_own(host: &HostConfig, remote_command: &str) -> Result<Command> {
+pub(crate) fn ssh_own(host: &HostConfig, remote_command: &str) -> Result<Command> {
     let mut cmd = host
         .ssh_command_with(&[
             "-o",
@@ -171,7 +220,7 @@ fn ssh_output_within(
 
 /// Feed `input` to a child and collect its output, or kill it once it has run for
 /// `limit`: a connection that hangs after it was made must not hang its caller.
-fn finish_within(
+pub(crate) fn finish_within(
     mut child: Child,
     input: Option<Vec<u8>>,
     limit: Duration,
@@ -306,6 +355,7 @@ fn run_job(host: &HostConfig, mut spec: RunSpec, local_dir: &Path) -> Result<i32
         }
     }
     if let Some(source) = env.remove("FLEETQ_SOURCE") {
+        let limit = spec.sync_timeout_ms.map(Duration::from_millis);
         // A check: send the commit into a bare cache on the host, then fetch from there.
         let reference = env
             .get("FLEETQ_REF")
@@ -325,11 +375,45 @@ fn run_job(host: &HostConfig, mut spec: RunSpec, local_dir: &Path) -> Result<i32
             .to_string_lossy()
             .into_owned();
         let remote_cache = format!("{}/repos/{name}", host.root);
-        let abs_cache = sync_commit(host, &source, &reference, &commit, &remote_cache)?;
+        let started = Instant::now();
+        let mut sync = Sync {
+            host,
+            local_dir,
+            deadline: limit.map(|l| started + l),
+            bundle_bytes: None,
+        };
+        let abs_cache = match sync.send(&source, &reference, &commit, &remote_cache) {
+            Ok(abs) => abs,
+            Err(_) if sync.deadline.is_some_and(|d| Instant::now() >= d) => {
+                let message = sync_timeout_message(&host.name, limit.unwrap(), sync.bundle_bytes);
+                eprintln!("== sync: {message}");
+                let late = crate::model::Outcome {
+                    state: crate::model::JobState::TimedOut,
+                    ..crate::model::Outcome::interrupted(&message)
+                };
+                crate::native::atomic_json(&local_dir.join(REMOTE_RESULT), &late)?;
+                return Ok(1);
+            }
+            Err(e) => return Err(e),
+        };
+        eprintln!(
+            "== sync: done in {}",
+            humantime::format_duration(Duration::from_secs(started.elapsed().as_secs()))
+        );
         env.insert("FLEETQ_REPO_CACHE".into(), abs_cache);
     }
-    // The host's supervisor is asked to say that it is alive; see `LinkWatch`.
+    // The host's supervisor is asked to say that it is alive; see `LinkWatch`. A session
+    // that drops is no reason to end the job: the run is looked for again (`settle`).
     spec.keepalive = true;
+    spec.detach_on_eof = true;
+    // Past this, a run nobody can reach is given up for lost. A pool's pauses stop the
+    // job's clock, up to its pause budget.
+    let deadline = Instant::now()
+        + Duration::from_millis(
+            spec.timeout_ms
+                .saturating_add(spec.pause_budget_ms.unwrap_or(0)),
+        )
+        + SETTLE_MARGIN;
     ssh_output(
         host,
         &format!("cat > {}/spec.json", shell_word(&rdir)),
@@ -338,7 +422,17 @@ fn run_job(host: &HostConfig, mut spec: RunSpec, local_dir: &Path) -> Result<i32
 
     // From here on use the absolute directory: the supervisor starts the job in its own cwd.
     let rdir = abs_dir.to_string();
-    let (outcome, offsets) = supervise(host, &rdir, local_dir);
+    let stop = Arc::new(AtomicBool::new(false));
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        signal_hook::flag::register(sig, stop.clone())?;
+    }
+    set_stage(local_dir, "supervise", &host.name, None);
+    let (outcome, offsets) = supervise(host, &rdir, local_dir, &stop);
+    let outcome = outcome.map(|link| match link {
+        Link::Ended { clean: true } => link,
+        // The session ended without the supervisor's word that the run is over.
+        dropped => settle(host, &rdir, local_dir, dropped, deadline, &stop),
+    });
     if let Ok(Link::Lost(silence)) = &outcome {
         // The host cannot be asked for the result, or whether the run is over. The
         // attempt ends here and is not retried: a retry could run beside it.
@@ -415,58 +509,127 @@ pub fn disk(
     serde_json::from_slice(&out.stdout).context("registry reply")
 }
 
-/// Make `commit` available as `reference` in a bare cache on the host, sending only what
-/// the cache lacks: a git bundle against the cache's existing refs. Returns the cache's
-/// absolute path on the host.
-fn sync_commit(
-    host: &HostConfig,
-    source: &str,
-    reference: &str,
-    commit: &str,
-    cache: &str,
-) -> Result<String> {
-    let q = shell_word(cache);
-    let listing = String::from_utf8(ssh_output(
-        host,
-        &format!(
-            "umask 077; [ -d {q} ] || git init -q --bare {q}; cd {q} && pwd && git for-each-ref --format='%(objectname)' --count=200"
-        ),
-        None,
-    )?)?;
-    let mut lines = listing.lines();
-    let abs = lines.next().context("cache path")?.to_string();
-    // Basis: cache tips this repository also has.
-    let have: Vec<String> = lines
-        .filter(|sha| git(source, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_ok())
-        .map(|sha| format!("^{sha}"))
-        .collect();
-    let already = have
-        .iter()
-        .any(|h| git(source, &["merge-base", "--is-ancestor", commit, &h[1..]]).is_ok());
-    if already {
-        ssh_output(
+/// The newest cache tips a sync offers as the basis of its bundle.
+const BASIS_REFS: usize = 50;
+/// The job refs a host's cache keeps, newest commit first. One is left per check; past
+/// this many the oldest go, so the cache's ref list stays short.
+const JOB_REFS_KEPT: usize = 1000;
+
+/// A shell step that deletes all but the newest `JOB_REFS_KEPT` job refs from the cache
+/// `q` (already a shell word), never `keep`, the ref this job is about to use. It cannot
+/// fail the sync.
+fn prune_job_refs(q: &str, keep: &str) -> String {
+    prune_refs_beyond(q, keep, JOB_REFS_KEPT)
+}
+fn prune_refs_beyond(q: &str, keep: &str, kept: usize) -> String {
+    format!(
+        "git -C {q} for-each-ref --sort=-committerdate --format='%(refname)' refs/fleetq/ | grep -v -x -F {keep} | tail -n +{from} | sed 's/^/delete /' | git -C {q} update-ref --stdin || true",
+        keep = shell_word(keep),
+        from = kept + 1
+    )
+}
+
+/// One commit on its way into a bare cache on the host, against the sync's deadline.
+struct Sync<'a> {
+    host: &'a HostConfig,
+    local_dir: &'a Path,
+    /// Past this the sync is given up (`sync_timeout`); None: no limit of its own.
+    deadline: Option<Instant>,
+    /// The size of the bundle, once built.
+    bundle_bytes: Option<u64>,
+}
+impl Sync<'_> {
+    /// Make `commit` available as `reference` in a bare cache on the host, sending only
+    /// what the cache lacks: a git bundle against the cache's existing refs. Returns the
+    /// cache's absolute path on the host.
+    fn send(&mut self, source: &str, reference: &str, commit: &str, cache: &str) -> Result<String> {
+        let host = self.host;
+        set_stage(self.local_dir, "sync", &host.name, None);
+        eprintln!(
+            "== sync: {} to {}",
+            &commit[..commit.len().min(12)],
+            host.name
+        );
+        let q = shell_word(cache);
+        let listing = String::from_utf8(ssh_output_within(
             host,
-            &format!("git -C {q} update-ref {} {commit}", shell_word(reference)),
+            &format!(
+                "umask 077; [ -d {q} ] || git init -q --bare {q}; cd {q} && pwd && git for-each-ref --sort=-committerdate --format='%(objectname)' --count={BASIS_REFS}"
+            ),
             None,
+            within(SSH_LIMIT, self.deadline),
+        )?)?;
+        let mut lines = listing.lines();
+        let abs = lines.next().context("cache path")?.to_string();
+        // Basis: cache tips this repository also has.
+        let have: Vec<String> = lines
+            .filter(|sha| git(source, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_ok())
+            .map(|sha| format!("^{sha}"))
+            .collect();
+        let already = have
+            .iter()
+            .any(|h| git(source, &["merge-base", "--is-ancestor", commit, &h[1..]]).is_ok());
+        let prune = prune_job_refs(&q, reference);
+        if already {
+            eprintln!("== sync: {} has the commit already", host.name);
+            ssh_output_within(
+                host,
+                &format!(
+                    "git -C {q} update-ref {} {commit} && {{ {prune}; }}",
+                    shell_word(reference)
+                ),
+                None,
+                within(SSH_LIMIT, self.deadline),
+            )?;
+            return Ok(abs);
+        }
+        let bundle = tempfile_path("fleetq-bundle")?;
+        let mut args = vec![
+            "-C",
+            source,
+            "bundle",
+            "create",
+            "-q",
+            bundle.as_str(),
+            reference,
+        ];
+        args.extend(have.iter().map(String::as_str));
+        let child = Command::new("git")
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("start git bundle")?;
+        let built = finish_within(child, None, within(UPLOAD_LIMIT, self.deadline));
+        let bytes = built.and_then(|out| {
+            ensure!(
+                out.status.success(),
+                "git bundle create: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            Ok(std::fs::read(&bundle)?)
+        });
+        let _ = std::fs::remove_file(&bundle);
+        let bytes = bytes?;
+        self.bundle_bytes = Some(bytes.len() as u64);
+        set_stage(self.local_dir, "upload", &host.name, self.bundle_bytes);
+        eprintln!(
+            "== sync: sending a {} bundle to {}",
+            megabytes(bytes.len() as u64),
+            host.name
+        );
+        ssh_output_within(
+            host,
+            &format!(
+                "b=$(mktemp) && cat > \"$b\" && git -C {q} fetch -q \"$b\" {spec}; rc=$?; rm -f \"$b\"; [ $rc != 0 ] || {{ {prune}; }}; exit $rc",
+                spec = shell_word(&format!("+{reference}:{reference}"))
+            ),
+            Some(&bytes),
+            within(UPLOAD_LIMIT, self.deadline),
         )?;
-        return Ok(abs);
+        Ok(abs)
     }
-    let bundle = tempfile_path("fleetq-bundle")?;
-    let mut args = vec!["bundle", "create", "-q", bundle.as_str(), reference];
-    args.extend(have.iter().map(String::as_str));
-    git(source, &args)?;
-    let bytes = std::fs::read(&bundle)?;
-    let _ = std::fs::remove_file(&bundle);
-    ssh_output_within(
-        host,
-        &format!(
-            "b=$(mktemp) && cat > \"$b\" && git -C {q} fetch -q \"$b\" {spec}; rc=$?; rm -f \"$b\"; exit $rc",
-            spec = shell_word(&format!("+{reference}:{reference}"))
-        ),
-        Some(&bytes),
-        UPLOAD_LIMIT,
-    )?;
-    Ok(abs)
 }
 
 fn tempfile_path(prefix: &str) -> Result<String> {
@@ -581,25 +744,137 @@ impl LinkWatch {
 /// What a job whose connection was lost ends with.
 fn lost_message(host: &str, silence: Duration, rdir: &str) -> String {
     format!(
-        "connection to {host} lost after {} s of silence; the run may still be going on the host ({rdir}); not retried automatically, resubmit once you have checked",
+        "link lost: connection to {host} lost after {} s of silence; the run may still be going on the host ({rdir}); not retried automatically, resubmit once you have checked",
         silence.as_secs()
     )
 }
 
 /// How the session with the host's supervisor ended.
+#[derive(Debug, PartialEq)]
 enum Link {
-    /// The supervisor exited: its result is on the host.
-    Ended,
+    /// ssh exited. `clean`: with status 0, so the supervisor ended and its result is on
+    /// the host. Otherwise the session may have dropped while the run goes on.
+    Ended { clean: bool },
     /// No event for this long: the connection is gone.
     Lost(Duration),
+}
+
+/// Room around a job's own deadline for its host to finish and answer.
+const SETTLE_MARGIN: Duration = Duration::from_secs(90);
+/// A host that answers nothing for this long, after its session was lost, is given up.
+const UNREACHABLE_LIMIT: Duration = Duration::from_secs(300);
+/// How often a run whose session dropped is looked for.
+const SETTLE_POLL: Duration = Duration::from_secs(2);
+
+/// The control byte to stop the host's run with, as the local supervisor asked: `C`
+/// unless it said `S` (shutdown) or `K` (memory pool kill).
+fn stop_byte(local_dir: &Path) -> u8 {
+    crate::supervisor::read_stop_byte(&local_dir.join(crate::supervisor::STOP_REQUEST))
+        .unwrap_or(b'C')
+}
+
+/// What the host says of a run whose session ended.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HostRun {
+    /// Its result is there.
+    Done,
+    /// Its supervisor is alive.
+    Running,
+    /// Neither: the supervisor is gone without a result.
+    Gone,
+}
+
+/// What to do next about a run whose session ended.
+#[derive(Debug, PartialEq)]
+enum Settle {
+    /// Fetch what is there: the result, or the logs of a run that left none.
+    Fetch,
+    /// Look again shortly.
+    Wait,
+    /// Nobody can say whether the run is over.
+    Lost,
+}
+
+/// The next step after a look at the host. `answer` is None when the host did not
+/// answer; `unreachable` is how long it has not.
+fn settle_step(answer: Option<HostRun>, unreachable: Duration, past_deadline: bool) -> Settle {
+    match answer {
+        Some(HostRun::Done | HostRun::Gone) => Settle::Fetch,
+        Some(HostRun::Running) if !past_deadline => Settle::Wait,
+        None if !past_deadline && unreachable < UNREACHABLE_LIMIT => Settle::Wait,
+        _ => Settle::Lost,
+    }
+}
+
+/// Ask the host about a run whose session ended.
+fn host_run(host: &HostConfig, rdir: &str) -> Result<HostRun> {
+    let reply = ssh_output(
+        host,
+        &format!(
+            "cd {} && if [ -e result.json ]; then echo done; elif kill -0 \"$(cat {pid} 2>/dev/null)\" 2>/dev/null; then echo running; else echo gone; fi",
+            shell_word(rdir),
+            pid = crate::supervisor::SUPERVISOR_PID
+        ),
+        None,
+    )?;
+    Ok(match String::from_utf8_lossy(&reply).trim() {
+        "done" => HostRun::Done,
+        "running" => HostRun::Running,
+        _ => HostRun::Gone,
+    })
+}
+
+/// Follow a run whose session ended without its result: until the result is there, the
+/// run is gone, or no answer can come in time. A stop asked for meanwhile is passed on
+/// through the run's cancel file.
+fn settle(
+    host: &HostConfig,
+    rdir: &str,
+    local_dir: &Path,
+    link: Link,
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> Link {
+    let mut answered = Instant::now();
+    let mut cancelled = false;
+    loop {
+        if stop.load(Ordering::Relaxed) && !cancelled {
+            let ask = format!(
+                "printf {} > {}/{}",
+                stop_byte(local_dir) as char,
+                shell_word(rdir),
+                crate::supervisor::CANCEL_FILE
+            );
+            cancelled = ssh_output(host, &ask, None).is_ok();
+        }
+        let answer = host_run(host, rdir).ok();
+        if answer.is_some() {
+            answered = Instant::now();
+        }
+        match settle_step(answer, answered.elapsed(), Instant::now() >= deadline) {
+            Settle::Fetch => return Link::Ended { clean: true },
+            Settle::Lost => {
+                return match link {
+                    Link::Lost(silence) => Link::Lost(silence),
+                    Link::Ended { .. } => Link::Lost(answered.elapsed()),
+                }
+            }
+            Settle::Wait => std::thread::sleep(SETTLE_POLL),
+        }
+    }
 }
 
 /// Start the remote supervisor and keep its control channel until it exits. A local
 /// SIGTERM/SIGINT/SIGHUP becomes a remote cancellation; the local supervisor's pause
 /// request (`PAUSE_REQUEST`) becomes a remote pause, and its removal a resume.
-fn supervise(host: &HostConfig, rdir: &str, local_dir: &Path) -> (Result<Link>, [u64; 2]) {
+fn supervise(
+    host: &HostConfig,
+    rdir: &str,
+    local_dir: &Path,
+    stop: &Arc<AtomicBool>,
+) -> (Result<Link>, [u64; 2]) {
     let mut tails: Option<[Option<Tail>; 2]> = None;
-    let link = supervise_session(host, rdir, local_dir, &mut tails);
+    let link = supervise_session(host, rdir, local_dir, stop, &mut tails);
     let offsets = tails.map_or([0, 0], |t| t.map(|t| t.map_or(0, Tail::stop)));
     (link, offsets)
 }
@@ -608,12 +883,9 @@ fn supervise_session(
     host: &HostConfig,
     rdir: &str,
     local_dir: &Path,
+    stop: &Arc<AtomicBool>,
     tails: &mut Option<[Option<Tail>; 2]>,
 ) -> Result<Link> {
-    let stop = Arc::new(AtomicBool::new(false));
-    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-        signal_hook::flag::register(sig, stop.clone())?;
-    }
     let mut child = ssh_own(
         host,
         &format!("{} __supervise {}", shell_word(&host.bin), shell_word(rdir)),
@@ -652,11 +924,13 @@ fn supervise_session(
         if let Some(status) = child.try_wait()? {
             if !status.success() && cancelled_at.is_none() {
                 eprintln!(
-                    "fleetq: remote supervisor on {} exited with {status}",
+                    "fleetq: the session with the supervisor on {} ended with {status}; looking for the run",
                     host.name
                 );
             }
-            return Ok(Link::Ended);
+            return Ok(Link::Ended {
+                clean: status.success(),
+            });
         }
         let (spoken, lost) = {
             let mut watch = watch.lock().unwrap_or_else(|e| e.into_inner());
@@ -682,7 +956,7 @@ fn supervise_session(
             let _ = control.write_all(b"H");
         }
         if stop.load(Ordering::Relaxed) && cancelled_at.is_none() {
-            let _ = control.write_all(b"C");
+            let _ = control.write_all(&[stop_byte(local_dir)]);
             cancelled_at = Some(Instant::now());
         }
         let wanted = std::fs::read_to_string(&pause_request)
@@ -832,6 +1106,76 @@ fn fetch(host: &HostConfig, rdir: &str, local_dir: &Path, offsets: [u64; 2]) -> 
 mod tests {
     use super::*;
     use crate::model::{RunnerEvent, Stats};
+
+    #[test]
+    fn a_run_whose_session_dropped_is_waited_for_while_its_host_says_it_runs() {
+        let minute = Duration::from_secs(60);
+        // Running on a host that answers: wait, until the job's own deadline.
+        assert_eq!(
+            settle_step(Some(HostRun::Running), Duration::ZERO, false),
+            Settle::Wait
+        );
+        assert_eq!(
+            settle_step(Some(HostRun::Running), Duration::ZERO, true),
+            Settle::Lost
+        );
+        // A result, or a supervisor gone without one: fetch what is there.
+        assert_eq!(
+            settle_step(Some(HostRun::Done), Duration::ZERO, false),
+            Settle::Fetch
+        );
+        assert_eq!(
+            settle_step(Some(HostRun::Gone), Duration::ZERO, false),
+            Settle::Fetch
+        );
+        // A host that does not answer is given a few minutes, not the job's whole limit.
+        assert_eq!(settle_step(None, minute, false), Settle::Wait);
+        assert_eq!(settle_step(None, 5 * minute, false), Settle::Lost);
+    }
+
+    #[test]
+    fn a_cache_keeps_its_newest_job_refs_and_the_one_in_use() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("cache.git");
+        let sh = |script: &str| {
+            let out = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(script)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{script}: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let q = shell_word(&repo.to_string_lossy());
+        sh(&format!("git init -q --bare {q}"));
+        // Five job refs on commits one day apart: a is the oldest, e the newest.
+        for (i, name) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+            let date = format!("@{} +0000", 1_700_000_000 + i * 86_400);
+            sh(&format!(
+                "tree=$(git -C {q} hash-object -t tree -w /dev/null) && c=$(GIT_COMMITTER_DATE='{date}' GIT_AUTHOR_DATE='{date}' git -C {q} -c user.name=t -c user.email=t@t commit-tree -m {name} $tree) && git -C {q} update-ref refs/fleetq/{name} $c"
+            ));
+        }
+        sh(&prune_refs_beyond(&q, "refs/fleetq/a", 2));
+        let left = sh(&format!(
+            "git -C {q} for-each-ref --format='%(refname)' refs/fleetq/"
+        ));
+        assert_eq!(
+            left.lines().collect::<Vec<_>>(),
+            ["refs/fleetq/a", "refs/fleetq/d", "refs/fleetq/e"]
+        );
+    }
+
+    #[test]
+    fn a_sync_past_its_limit_names_the_host_the_limit_and_the_bundle() {
+        assert_eq!(
+            sync_timeout_message("build-box", Duration::from_secs(900), Some(201_259_579)),
+            "sync to build-box exceeded 15m (bundle 201.3 MB)"
+        );
+        assert_eq!(
+            sync_timeout_message("build-box", Duration::from_secs(2), None),
+            "sync to build-box exceeded 2s (bundle not built yet)"
+        );
+    }
 
     #[test]
     fn the_hosts_latest_sample_is_kept_for_the_local_supervisor() {
