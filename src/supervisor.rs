@@ -74,6 +74,10 @@ pub fn run(dir: &Path) -> Result<()> {
     if spec.keepalive {
         keep_alive();
     }
+    // Whoever looks after a run whose session dropped asks whether this process lives.
+    if spec.detach_on_eof {
+        std::fs::write(dir.join(SUPERVISOR_PID), std::process::id().to_string())?;
+    }
     // Parent persists our identity before opening the launch gate. EOF before G means no launch.
     let mut gate = [0u8; 1];
     let n = std::io::stdin().read(&mut gate)?;
@@ -190,6 +194,55 @@ fn hold(dir: &Path, relay: bool, tree: &mut ProcessTree, seq: Option<u8>) -> Res
         (false, None) => tree.resume()?,
     }
     Ok(())
+}
+
+/// In a job directory: the supervisor's pid, while it runs a job that outlives its session.
+pub const SUPERVISOR_PID: &str = "supervisor.pid";
+/// In a job directory: created to stop a job whose session dropped. It may hold the
+/// control byte to stop it with (`S` or `K`); anything else cancels it.
+pub const CANCEL_FILE: &str = "cancel";
+/// In a remote job's local directory: the control byte the helper passes on to the host
+/// when it is told to stop (`C` cancel, `S` daemon shutdown, `K` memory pool kill).
+pub const STOP_REQUEST: &str = "stop-request";
+
+/// The control bytes that stop a job: `C` cancel, `S` shutdown, `K` memory pool kill.
+pub const STOP_BYTES: &[u8] = b"CSK";
+/// The stop byte written to `path` (`STOP_REQUEST` or `CANCEL_FILE`): `C` unless it
+/// names another stop byte. None when there is no such file.
+pub fn read_stop_byte(path: &Path) -> Option<u8> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(
+        bytes
+            .first()
+            .copied()
+            .filter(|b| STOP_BYTES.contains(b))
+            .unwrap_or(b'C'),
+    )
+}
+/// Why the job stops, for a control byte (`C`, `S` or `K`).
+fn stop_reason(byte: u8) -> (JobState, String) {
+    match byte {
+        b'S' => (JobState::Interrupted, "server shutdown".into()),
+        b'K' => (
+            JobState::Interrupted,
+            "stopped by the host's memory pool at its critical mark".into(),
+        ),
+        _ => (JobState::Cancelled, "withdrawn by client".into()),
+    }
+}
+/// How long the helper of a remote job may take to pass a stop on to its host before it
+/// is killed. It waits up to 30 s for the host's supervisor to end the job.
+const RELAY_GRACE: Duration = Duration::from_secs(40);
+
+/// The session watching the job dropped: nobody reads the events or the supervisor's
+/// own messages any more. Point both at /dev/null so a write can neither block nor fail.
+fn detach() {
+    if let Ok(null) = std::fs::OpenOptions::new().write(true).open("/dev/null") {
+        for fd in [1, 2] {
+            // SAFETY: dup2 replaces fd with a duplicate of an open descriptor.
+            unsafe { libc::dup2(null.as_raw_fd(), fd) };
+        }
+    }
 }
 
 /// A remote job's helper sends a heartbeat (`H`) every few seconds. Once one has been
@@ -443,7 +496,7 @@ pub fn exec_job(dir: &Path) -> Result<()> {
     Err(error.into())
 }
 
-fn execute(dir: &Path, spec: &RunSpec) -> Result<Outcome> {
+pub(crate) fn execute(dir: &Path, spec: &RunSpec) -> Result<Outcome> {
     let mut out = Output {
         file: native::private_file(&dir.join("stdout"))?,
         bytes: 0,
@@ -613,6 +666,12 @@ fn monitor(
     let mut applied: Option<u8> = None;
     let mut confirmed: (bool, Option<u8>) = (false, None);
     let mut hold_failing: Option<Duration> = None;
+    // The control channel closed and the job runs on (`detach_on_eof`).
+    let mut detached = false;
+    // When a remote job's helper was told to stop (SIGTERM), to be killed after a grace.
+    let mut told: Option<Duration> = None;
+    // The control byte the helper passes on to the host: why the job stops.
+    let mut stop_byte = b'C';
     loop {
         // `raw` is wall-clock time into the run; `elapsed` leaves out the pauses.
         let raw = clock.elapsed();
@@ -620,8 +679,21 @@ fn monitor(
         // Read cancellation/death before checking normal completion, giving a received cancellation
         // deterministic priority over an as-yet-unobserved exit.
         let mut control = [0u8; 32];
-        match std::io::stdin().read(&mut control) {
+        match if detached {
+            Err(std::io::ErrorKind::WouldBlock.into())
+        } else {
+            std::io::stdin().read(&mut control)
+        } {
+            Ok(0) if spec.detach_on_eof => {
+                detached = true;
+                detach();
+                // Nobody will ask for the job to run again: it runs now.
+                wish = PauseWish::default();
+            }
             Ok(0) => {
+                if reason.is_none() {
+                    stop_byte = b'S';
+                }
                 reason.get_or_insert((
                     JobState::Interrupted,
                     "daemon control channel closed".into(),
@@ -629,15 +701,11 @@ fn monitor(
             }
             Ok(n) => {
                 let bytes = &control[..n];
-                if bytes.contains(&b'C') {
-                    reason.get_or_insert((JobState::Cancelled, "withdrawn by client".into()));
-                } else if bytes.contains(&b'S') {
-                    reason.get_or_insert((JobState::Interrupted, "server shutdown".into()));
-                } else if bytes.contains(&b'K') {
-                    reason.get_or_insert((
-                        JobState::Interrupted,
-                        "stopped by the host's memory pool at its critical mark".into(),
-                    ));
+                if let Some(byte) = STOP_BYTES.iter().copied().find(|b| bytes.contains(b)) {
+                    if reason.is_none() {
+                        stop_byte = byte;
+                    }
+                    reason.get_or_insert(stop_reason(byte));
                 }
                 wish.feed(bytes);
                 if heard.is_some() || bytes.contains(&b'H') {
@@ -651,6 +719,11 @@ fn monitor(
                 ) => {}
             Err(e) => {
                 reason.get_or_insert((JobState::MonitoringFailed, e.to_string()));
+            }
+        }
+        if detached && reason.is_none() {
+            if let Some(byte) = read_stop_byte(&dir.join(CANCEL_FILE)) {
+                reason = Some(stop_reason(byte));
             }
         }
         if daemon_lost(heard, raw, heartbeat_loss) && wish.seq.is_some() {
@@ -751,7 +824,18 @@ fn monitor(
                 next_sample = next_sample.max(raw + PAUSED_SAMPLE);
             }
         }
-        if reason.is_some() || root_exited {
+        // A remote job's helper is told first, so it can pass the stop on to its host:
+        // killing it would only drop the session, which does not end the job there.
+        let grace = spec.relay && reason.is_some() && !root_exited && {
+            let at = *told.get_or_insert_with(|| {
+                let _ = std::fs::write(dir.join(STOP_REQUEST), [stop_byte]);
+                // SAFETY: WNOWAIT keeps the unreaped root's pid from being reused.
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+                raw
+            });
+            raw.saturating_sub(at) < RELAY_GRACE
+        };
+        if (reason.is_some() || root_exited) && !grace {
             guard.tree.as_mut().unwrap().kill()?;
         }
         for (output, input) in [
@@ -809,7 +893,7 @@ fn monitor(
         };
         let mut fds = [
             libc::pollfd {
-                fd: 0,
+                fd: if detached { -1 } else { 0 },
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -844,17 +928,23 @@ fn watchdog_for(spec: &RunSpec) -> Vec<Box<dyn Monitor>> {
         cap_bytes: spec.memory_bytes,
         metric: native::MEMORY_METRIC,
     })];
-    if let Some(window) = spec.stall_after_ms {
-        let pressure = if spec.stall_requires_pressure {
-            watchdog::host_pressure()
-        } else {
-            Box::new(AlwaysPressure)
-        };
-        monitors.push(Box::new(Stall::new(
-            Duration::from_millis(window),
-            Duration::from_millis(spec.stall_min_cpu_ms),
-            pressure,
-        )));
+    let settings = crate::config::StallSettings {
+        after_ms: spec.stall_after_ms,
+        min_cpu_ms: spec.stall_min_cpu_ms,
+        requires_pressure: spec.stall_requires_pressure,
+    };
+    // A spec from a daemon before stall classes names none: its settings are the global ones.
+    let class = spec.stall_class.clone().unwrap_or(StallChoice {
+        class: crate::config::DEFAULT_STALL_CLASS.into(),
+        source: crate::config::DEFAULT_STALL_CLASS.into(),
+    });
+    let pressure = if settings.requires_pressure && settings.after_ms.is_some() {
+        watchdog::host_pressure()
+    } else {
+        Box::new(AlwaysPressure)
+    };
+    if let Some(stall) = Stall::for_class(settings, class, pressure) {
+        monitors.push(Box::new(stall));
     }
     monitors
 }

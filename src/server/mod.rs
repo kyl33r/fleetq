@@ -34,6 +34,7 @@ mod handlers;
 mod lifecycle;
 mod placement;
 mod pool;
+mod probes;
 mod recovery;
 mod workspaces;
 use recovery::*;
@@ -82,6 +83,7 @@ pub struct Server {
     peaks: crate::memory::PeakHistory,
     pool_ticks: HashMap<String, pool::PoolTick>,
     prober_started: bool,
+    probes: crate::probe::Probes,
 }
 impl Server {
     /// Keep host facts fresh when placement or a shared pool reads them.
@@ -100,6 +102,16 @@ impl Server {
                 let call = self.begin_disk(host, action)?;
                 std::thread::spawn(move || {
                     let _ = tx.send(workspaces::run_disk(call).map(Deferred::Done));
+                });
+            }
+            Request::Probe {
+                host,
+                argv,
+                session,
+            } => {
+                let call = self.begin_probe(host, argv, session)?;
+                std::thread::spawn(move || {
+                    let _ = tx.send(call.run().map(Deferred::Done));
                 });
             }
             request => {
@@ -254,6 +266,8 @@ fn respond(result: Result<Value>) -> Result<Response> {
         Err(e) => {
             let code = if e.is::<MaintenanceError>() {
                 "maintenance"
+            } else if e.is::<crate::probe::Refused>() {
+                "probe_refused"
             } else {
                 "request_failed"
             };
@@ -437,6 +451,7 @@ pub fn run(
         peaks: Default::default(),
         pool_ticks: HashMap::new(),
         prober_started: false,
+        probes: Default::default(),
     };
     s.load_peaks();
     s.facts.set_hosts(s.cfg.hosts.clone());
@@ -556,7 +571,9 @@ pub fn run(
                         Ok(e)
                             if matches!(
                                 e.request,
-                                Request::Check { .. } | Request::Disk { .. }
+                                Request::Check { .. }
+                                    | Request::Disk { .. }
+                                    | Request::Probe { .. }
                             ) =>
                         {
                             match s.defer(e.request) {
@@ -687,6 +704,7 @@ mod maintenance_tests {
             peaks: Default::default(),
             pool_ticks: HashMap::new(),
             prober_started: false,
+            probes: Default::default(),
         }
     }
     /// A daemon configured to accept credentials (allow_secret_env), where
@@ -717,6 +735,7 @@ mod maintenance_tests {
             keep: false,
             retry: None,
             memory_mode: None,
+            stall_class: None,
         }
     }
     fn submit_in(dir: &Path, token: &str, session: &str, keep: bool) -> Request {
@@ -744,6 +763,7 @@ mod maintenance_tests {
                 keep,
                 retry: None,
                 memory_mode: None,
+                stall_class: None,
             },
             _ => unreachable!(),
         }
@@ -826,6 +846,7 @@ mod maintenance_tests {
             keep: false,
             retry: None,
             memory_mode: None,
+            stall_class: None,
         })
         .unwrap();
         let refused = s.handle(Request::Submit {
@@ -847,6 +868,7 @@ mod maintenance_tests {
             keep: false,
             retry: None,
             memory_mode: None,
+            stall_class: None,
         });
         assert!(refused.is_err());
         drop(s);
@@ -929,6 +951,7 @@ mod maintenance_tests {
             keep: false,
             retry: None,
             memory_mode: None,
+            stall_class: None,
         }
     }
     fn assert_redacted(ctx: &crate::model::Context) {
@@ -999,6 +1022,7 @@ mod maintenance_tests {
                 stall_after_ms: None,
                 stall_min_cpu_ms: 0,
                 stall_requires_pressure: true,
+                stall_class: None,
                 hooks: Vec::new(),
                 hook_env: Default::default(),
                 workspace: None,
@@ -1006,6 +1030,7 @@ mod maintenance_tests {
                 pause_budget_ms: None,
                 rerun: 0,
                 keepalive: false,
+                detach_on_eof: false,
             };
             native::atomic_json(&dir.join("spec.json"), &spec).unwrap();
             ids.push(id);
@@ -1048,5 +1073,27 @@ mod maintenance_tests {
             .handle(submit(tmp.path(), "new"))
             .unwrap_err()
             .is::<MaintenanceError>());
+    }
+
+    #[test]
+    fn a_probe_is_refused_while_admission_is_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = server(tmp.path());
+        s.handle(Request::Drain { all: false }).unwrap();
+        let Err(e) = s.begin_probe(None, vec!["/usr/bin/true".into()], None) else {
+            panic!("a probe was admitted during maintenance");
+        };
+        assert!(e.is::<MaintenanceError>(), "{e:#}");
+        s.handle(Request::Resume {}).unwrap();
+        let Err(e) = s.begin_probe(Some("nowhere".into()), vec!["true".into()], None) else {
+            panic!("a probe found a host that does not exist");
+        };
+        assert!(
+            format!("{e:#}").contains("no host named nowhere; hosts: local"),
+            "{e:#}"
+        );
+        assert!(s
+            .begin_probe(None, vec!["/usr/bin/true".into()], None)
+            .is_ok());
     }
 }

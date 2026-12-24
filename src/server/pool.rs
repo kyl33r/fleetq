@@ -531,6 +531,7 @@ mod tests {
             peaks: Default::default(),
             pool_ticks: HashMap::new(),
             prober_started: false,
+            probes: Default::default(),
         }
     }
     /// One probe of `box` that finds `used` bytes of its 128 GiB in use.

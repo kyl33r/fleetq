@@ -183,6 +183,25 @@ def test(f, repo):
     print("PASS: checks, baseline, dedupe, join, flaky, shaped results, remote checks", flush=True)
 
 
+def test_cache_reuse(f, repo, remote):
+    # Two checks of one repository at different commits share the host's cache, and the
+    # second sync sends only what the cache lacks: its bundle names the first commit as
+    # a prerequisite instead of carrying the whole history.
+    caches = remote / "far-host" / ".local/state/fleetq-remote/repos"
+    (repo / "later.txt").write_text("later\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "later")
+    far = check(f, repo, "lint", labels=["far"], baseline=False)
+    r = result_when(f, far, lambda r: r["kind"] == "result")
+    assert r["data"]["status"] == "passed" and r["data"]["host"] == "far", r
+    assert len(list(caches.iterdir())) == 1, sorted(p.name for p in caches.iterdir())
+    bundles = sorted(remote.glob("bundle-*"))
+    assert len(bundles) >= 2, bundles
+    header = bundles[-1].read_bytes().split(b"\n\n")[0].splitlines()
+    assert any(line.startswith(b"-") for line in header), header
+    print("PASS: checks of one repository share the host's cache, and later syncs are incremental", flush=True)
+
+
 def lane_run(f, repo, lane, command, labels=()):
     job = check(f, repo, "run:" + command, lane=lane, labels=list(labels), baseline=False)
     return job, result_when(f, job, lambda r: r["kind"] == "result")
@@ -265,7 +284,9 @@ if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="jq-checks-", dir="/tmp")).resolve()
     (tmp / "bin").mkdir()
     ssh = tmp / "bin" / "ssh"
-    ssh.write_text(FAKE_SSH.format(remote=tmp / "remote"))
+    # Keep each commit bundle the helper sends, to see what a sync carried.
+    keep_bundles = 'case "$*" in *\'fetch -q "$b"\'*) tee "{remote}/bundle-$(date +%s)-$$" | /bin/sh -c "$*"; exit $? ;; esac\nexec /bin/sh -c "$*"'
+    ssh.write_text(FAKE_SSH.replace('exec /bin/sh -c "$*"', keep_bundles).format(remote=tmp / "remote"))
     ssh.chmod(0o755)
     os.environ["PATH"] = f"{tmp / 'bin'}:{os.environ['PATH']}"
     repo = make_repo(tmp, tmp / f"flaky-{uuid.uuid4().hex}")
@@ -276,6 +297,7 @@ if __name__ == "__main__":
         fixture.configure(extra=config(BIN, tmp / "lanes"), queues='["10s", "30s"]', cap="1GiB", runners=3)
         fixture.start()
         test(fixture, repo)
+        test_cache_reuse(fixture, repo, tmp / "remote")
         test_setup_failure(fixture, broken)
         test_lanes(fixture, repo, tmp / "lanes")
         test_setup_env(fixture, repo)
