@@ -16,6 +16,7 @@ pub mod native;
 pub mod parse;
 pub mod pipeline;
 pub mod power;
+pub mod probe;
 pub mod process_tree;
 pub mod remote;
 pub mod rules;

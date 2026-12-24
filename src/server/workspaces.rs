@@ -136,7 +136,9 @@ pub(super) fn held_on(jobs: &[Job], h: &crate::hosts::HostConfig) -> Vec<String>
             let check = j.check.as_ref().filter(|_| here);
             let lane =
                 check.and_then(|c| Some(crate::disk::lane_name(&c.repo_name, c.lane.as_ref()?)));
-            let cache = check.map(|c| crate::disk::cache_name(crate::checks::cache_stem(&c.key)));
+            let cache = check
+                .and(j.repo.as_deref())
+                .map(|url| crate::disk::cache_name(&crate::checks::repo_cache_stem(url)));
             // A finished job's directory on its host is kept on purpose when its logs
             // could not be fetched: it stays as long as the daemon knows the job.
             let ran_here = j.host.as_ref() == Some(&h.name);
@@ -329,6 +331,8 @@ mod tests {
         }
     }
 
+    const REPO: &str = "example.com/acme/web";
+
     fn check_job(id: &str, state: JobState, host: Option<&str>, lane: Option<&str>) -> Job {
         Job {
             id: id.into(),
@@ -344,6 +348,7 @@ mod tests {
             stats: Stats::default(),
             outcome: None,
             reservation_quarantined: false,
+            stall: Default::default(),
             priority: Default::default(),
             labels: Vec::new(),
             session: None,
@@ -352,12 +357,12 @@ mod tests {
             max_attempts: 1,
             history: Vec::new(),
             kind: None,
-            repo: None,
+            repo: Some(REPO.into()),
             host: host.map(String::from),
             pin_host: None,
             check: Some(CheckMeta {
                 key: "0123456789abcdef-lane-x".into(),
-                repo_name: "om".into(),
+                repo_name: "web".into(),
                 repo_path: String::new(),
                 commit: "c0".into(),
                 tree: "t0".into(),
@@ -381,34 +386,35 @@ mod tests {
     #[test]
     fn a_placed_job_holds_its_lane_cache_and_directory_on_its_host() {
         let jobs = [
-            check_job("run", JobState::Starting, Some("mini"), Some("arena")),
-            check_job("done", JobState::Succeeded, Some("mini"), Some("old")),
+            check_job("run", JobState::Starting, Some("host-a"), Some("nightly")),
+            check_job("done", JobState::Succeeded, Some("host-a"), Some("old")),
             check_job("wait", JobState::Queued, None, Some("later")),
         ];
-        let mut mini = crate::hosts::HostConfig::local("mini", 1);
-        mini.ssh = Some("mini-host".into());
+        let mut host_a = crate::hosts::HostConfig::local("host-a", 1);
+        host_a.ssh = Some("host-a-host".into());
         // A finished job's directory stays too: it is kept on the host when its logs
         // could not be fetched.
+        let cache = format!("cache/{}", crate::checks::repo_cache_stem(REPO));
         assert_eq!(
-            held_on(&jobs, &mini),
-            ["om/arena", "cache/0123456789abcdef", "job/run", "job/done"]
+            held_on(&jobs, &host_a),
+            ["web/nightly", cache.as_str(), "job/run", "job/done"]
         );
         // This machine also keeps the directory of every job it still serves.
         let here = crate::hosts::HostConfig::local("here", 1);
         assert_eq!(held_on(&jobs, &here), ["job/run", "job/done", "job/wait"]);
         // A run after a kill by the memory pool has its own directory on its host. It
         // is held under that name, with the killed run's directory beside it.
-        let mut rerun = check_job("run", JobState::Running, Some("mini"), None);
+        let mut rerun = check_job("run", JobState::Running, Some("host-a"), None);
         rerun.memory.pool_requeues = 2;
-        rerun.memory.killed_on = vec![Some("mini".into()), Some("emu".into())];
-        let held = held_on(std::slice::from_ref(&rerun), &mini);
+        rerun.memory.killed_on = vec![Some("host-a".into()), Some("host-b".into())];
+        let held = held_on(std::slice::from_ref(&rerun), &host_a);
         assert_eq!(held[held.len() - 2..], ["job/run", "job/run.rerun-2"]);
         // The second run was killed on another host: its directory there is held too,
         // though the job runs here now.
-        let mut emu = crate::hosts::HostConfig::local("emu", 1);
-        emu.ssh = Some("emu-host".into());
+        let mut host_b = crate::hosts::HostConfig::local("host-b", 1);
+        host_b.ssh = Some("host-b-host".into());
         assert_eq!(
-            held_on(std::slice::from_ref(&rerun), &emu),
+            held_on(std::slice::from_ref(&rerun), &host_b),
             ["job/run.rerun-1"]
         );
         assert_eq!(held_on(&[rerun], &here), ["job/run"]);
@@ -430,24 +436,24 @@ mod tests {
     #[test]
     fn a_name_is_missing_only_when_no_host_has_it() {
         let merged = merge(
-            &clean(&["om/a", "om/b"]),
+            &clean(&["web/a", "web/b"]),
             vec![
                 (
-                    "mini".into(),
-                    Ok(json!({"cleaned": [{"name": "om/a", "freed_bytes": 5}],
-                    "refused": [], "not_found": ["om/b"], "freed_bytes": 5})),
+                    "host-a".into(),
+                    Ok(json!({"cleaned": [{"name": "web/a", "freed_bytes": 5}],
+                    "refused": [], "not_found": ["web/b"], "freed_bytes": 5})),
                 ),
                 (
-                    "emu".into(),
+                    "host-b".into(),
                     Ok(json!({"cleaned": [], "refused": [],
-                    "not_found": ["om/a", "om/b"], "freed_bytes": 0})),
+                    "not_found": ["web/a", "web/b"], "freed_bytes": 0})),
                 ),
                 ("far".into(), Err(anyhow::anyhow!("ssh: no route"))),
             ],
         )
         .unwrap();
-        assert_eq!(merged["not_found"], json!(["om/b"]));
-        assert_eq!(merged["cleaned"][0]["host"], "mini");
+        assert_eq!(merged["not_found"], json!(["web/b"]));
+        assert_eq!(merged["cleaned"][0]["host"], "host-a");
         assert_eq!(merged["freed_bytes"], 5);
         assert_eq!(merged["hosts"][2]["error"], "ssh: no route");
     }
@@ -455,33 +461,36 @@ mod tests {
     #[test]
     fn a_named_request_fails_when_no_host_has_the_workspace() {
         let pin = Op::Pin {
-            name: "om/a".into(),
+            name: "web/a".into(),
             pinned: true,
         };
-        let missing = || Ok(json!({"not_found": "om/a"}));
+        let missing = || Ok(json!({"not_found": "web/a"}));
         let e = merge(
             &pin,
-            vec![("mini".into(), missing()), ("emu".into(), missing())],
+            vec![("host-a".into(), missing()), ("host-b".into(), missing())],
         )
         .unwrap_err();
-        assert_eq!(e.to_string(), "no workspace named om/a on mini, emu");
+        assert_eq!(e.to_string(), "no workspace named web/a on host-a, host-b");
         let done = merge(
             &pin,
             vec![
-                ("mini".into(), missing()),
-                ("emu".into(), Ok(json!({"name": "om/a", "pinned": true}))),
+                ("host-a".into(), missing()),
+                (
+                    "host-b".into(),
+                    Ok(json!({"name": "web/a", "pinned": true})),
+                ),
             ],
         )
         .unwrap();
         assert_eq!(
             done["done"],
-            json!([{"name": "om/a", "pinned": true, "host": "emu"}])
+            json!([{"name": "web/a", "pinned": true, "host": "host-b"}])
         );
         let e = merge(
             &pin,
-            vec![("mini".into(), Err(anyhow::anyhow!("ssh: no route")))],
+            vec![("host-a".into(), Err(anyhow::anyhow!("ssh: no route")))],
         )
         .unwrap_err();
-        assert_eq!(e.to_string(), "mini: ssh: no route");
+        assert_eq!(e.to_string(), "host-a: ssh: no route");
     }
 }

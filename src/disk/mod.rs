@@ -1662,6 +1662,7 @@ mod tests {
             stall_after_ms: None,
             stall_min_cpu_ms: 0,
             stall_requires_pressure: true,
+            stall_class: None,
             hooks: Vec::new(),
             hook_env: Default::default(),
             workspace: usage,
@@ -1669,6 +1670,8 @@ mod tests {
             pause_budget_ms: None,
             rerun: 0,
             keepalive: false,
+            detach_on_eof: false,
+            sync_timeout_ms: None,
         }
     }
     fn call(root: &Path, op: Op) -> Value {
@@ -2271,6 +2274,6 @@ mod tests {
         );
         assert_eq!(owner_of(&[], Some("s1")), "s1");
         assert_eq!(owner_of(&[], None), UNKNOWN_OWNER);
-        assert!(valid_name("om/event-arena.2") && !valid_name("om/../x") && !valid_name("/x"));
+        assert!(valid_name("web/event-nightly.2") && !valid_name("web/../x") && !valid_name("/x"));
     }
 }

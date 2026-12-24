@@ -3,7 +3,11 @@
 //! terminal state and a reason. The supervisor then kills the whole tree with fleetq's
 //! identity-checked cleanup.
 
-use crate::{model::JobState, process_tree::TreeSample};
+use crate::{
+    config::StallSettings,
+    model::{JobState, StallChoice},
+    process_tree::TreeSample,
+};
 use std::time::Duration;
 
 pub type Stop = (JobState, String);
@@ -42,12 +46,28 @@ impl Monitor for MemoryCap {
 /// Whether the host is short of memory right now.
 pub trait Pressure {
     fn under_pressure(&mut self) -> bool;
+    /// Where the answer comes from, for the stop message.
+    fn source(&self) -> &'static str;
 }
-/// For hosts where a stall alone is enough evidence.
+/// For classes that stop a flat job whatever the host's memory says.
 pub struct AlwaysPressure;
 impl Pressure for AlwaysPressure {
     fn under_pressure(&mut self) -> bool {
         true
+    }
+    fn source(&self) -> &'static str {
+        "not required by the class"
+    }
+}
+/// A Linux host with no cgroup that sets `memory.high` has no pressure signal here, so a
+/// flat job counts as pressured.
+pub struct NoPressureSignal;
+impl Pressure for NoPressureSignal {
+    fn under_pressure(&mut self) -> bool {
+        true
+    }
+    fn source(&self) -> &'static str {
+        "assumed: this host has no cgroup with memory.high to measure it"
     }
 }
 
@@ -58,6 +78,8 @@ pub struct Stall {
     pub window: Duration,
     pub min_cpu: Duration,
     pub pressure: Box<dyn Pressure>,
+    /// The class these thresholds come from, and what chose it.
+    pub class: Option<StallChoice>,
     window_start: Option<(Duration, u64)>,
     pressured: bool,
 }
@@ -67,9 +89,31 @@ impl Stall {
             window,
             min_cpu,
             pressure,
+            class: None,
             window_start: None,
             pressured: false,
         }
+    }
+    /// The monitor for a class's settings; None when the class has no stall watchdog.
+    /// `pressure` is the host's source, used when the class requires pressure.
+    pub fn for_class(
+        settings: StallSettings,
+        class: StallChoice,
+        pressure: Box<dyn Pressure>,
+    ) -> Option<Self> {
+        let window = settings.after_ms?;
+        let pressure: Box<dyn Pressure> = if settings.requires_pressure {
+            pressure
+        } else {
+            Box::new(AlwaysPressure)
+        };
+        let mut stall = Self::new(
+            Duration::from_millis(window),
+            Duration::from_millis(settings.min_cpu_ms),
+            pressure,
+        );
+        stall.class = Some(class);
+        Some(stall)
     }
 }
 impl Monitor for Stall {
@@ -83,13 +127,21 @@ impl Monitor for Stall {
             self.pressured = false;
             return None;
         }
-        if obs.elapsed.saturating_sub(start) >= self.window && self.pressured {
+        let quiet = obs.elapsed.saturating_sub(start);
+        if quiet >= self.window && self.pressured {
+            let class = match &self.class {
+                Some(c) => format!("stall class {} ({})", c.class, c.source),
+                None => "stall watchdog".into(),
+            };
             return Some((
                 JobState::Stalled,
                 format!(
-                    "under {} ms of CPU in {}s while memory was under pressure",
+                    "{class}: {} ms of CPU in {} s, under stall_min_cpu {} ms per stall_after {} s; memory pressure {}",
+                    cpu.saturating_sub(start_cpu),
+                    quiet.as_secs(),
                     self.min_cpu.as_millis(),
-                    self.window.as_secs()
+                    self.window.as_secs(),
+                    self.pressure.source()
                 ),
             ));
         }
@@ -164,6 +216,9 @@ pub mod cgroup {
             self.last = now;
             rose
         }
+        fn source(&self) -> &'static str {
+            "measured: the cgroup's memory.high throttling events rose"
+        }
     }
 }
 
@@ -174,6 +229,9 @@ pub struct MacPressure;
 impl Pressure for MacPressure {
     fn under_pressure(&mut self) -> bool {
         pressure_level() != crate::memory::Pressure::Normal
+    }
+    fn source(&self) -> &'static str {
+        "measured: the macOS memory pressure level was warn or critical"
     }
 }
 
@@ -212,7 +270,7 @@ pub fn host_pressure() -> Box<dyn Pressure> {
         if let Some(dir) = cgroup::own_limit_dir() {
             return Box::new(cgroup::HighEvents { dir, last: None });
         }
-        Box::new(AlwaysPressure)
+        Box::new(NoPressureSignal)
     }
     #[cfg(target_os = "macos")]
     {
@@ -252,6 +310,9 @@ mod tests {
     impl Pressure for Never {
         fn under_pressure(&mut self) -> bool {
             false
+        }
+        fn source(&self) -> &'static str {
+            "never"
         }
     }
 
@@ -293,6 +354,33 @@ mod tests {
         );
         assert!(s.observe(&obs(0, 0, 1)).is_none());
         assert!(s.observe(&obs(3600, 0, 1)).is_none());
+    }
+
+    #[test]
+    fn a_stall_stop_names_the_class_what_chose_it_the_thresholds_and_the_pressure_source() {
+        let settings = StallSettings {
+            after_ms: Some(300_000),
+            min_cpu_ms: 1000,
+            requires_pressure: true,
+        };
+        let class = StallChoice {
+            class: "batch".into(),
+            source: "rule:nightly".into(),
+        };
+        let mut s = Stall::for_class(settings, class, Box::new(NoPressureSignal)).unwrap();
+        assert!(s.observe(&obs(0, 0, 1)).is_none());
+        let (state, message) = s.observe(&obs(301, 12, 1)).unwrap();
+        assert_eq!(state, JobState::Stalled);
+        for part in [
+            "stall class batch",
+            "rule:nightly",
+            "12 ms of CPU in 301 s",
+            "stall_after 300 s",
+            "stall_min_cpu 1000 ms",
+            "no cgroup with memory.high",
+        ] {
+            assert!(message.contains(part), "{message:?} lacks {part:?}");
+        }
     }
 
     #[test]

@@ -132,6 +132,7 @@ impl Server {
         j.host = Some(host.name.clone());
         j.memory.mode = Some(host.memory_mode(&j));
         j.memory.front = false;
+        j.stall.ran_under = Some(self.cfg.stall_choice(&j));
         self.store.save(&j)?;
         self.jobs[i] = j;
         Ok(())
@@ -140,6 +141,12 @@ impl Server {
         let j = &self.jobs[i];
         let dir = self.dir(&j.id);
         native::private_dir(&dir)?;
+        let choice = j
+            .stall
+            .ran_under
+            .clone()
+            .unwrap_or_else(|| self.cfg.stall_choice(j));
+        let stall = self.cfg.stall_settings(&choice.class);
         let spec = RunSpec {
             id: j.id.clone(),
             context: self.store.context(&j.id)?,
@@ -152,9 +159,10 @@ impl Server {
             },
             monitor_ms: self.cfg.monitor_ms,
             log_cap_bytes: self.cfg.log_cap_bytes,
-            stall_after_ms: self.cfg.stall_after_ms,
-            stall_min_cpu_ms: self.cfg.stall_min_cpu_ms,
-            stall_requires_pressure: self.cfg.stall_requires_pressure,
+            stall_after_ms: stall.after_ms,
+            stall_min_cpu_ms: stall.min_cpu_ms,
+            stall_requires_pressure: stall.requires_pressure,
+            stall_class: Some(choice),
             hooks: Vec::new(),
             hook_env: Default::default(),
             workspace: Some(self.usage(j)),
@@ -170,6 +178,8 @@ impl Server {
             }),
             rerun: j.memory.killed_on.len() as u32,
             keepalive: false,
+            detach_on_eof: false,
+            sync_timeout_ms: Some(self.cfg.sync_timeout_ms),
         };
         // Host hooks matching this job run on the host, inside its supervisor.
         let mut spec = spec;
