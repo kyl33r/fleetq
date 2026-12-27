@@ -657,6 +657,42 @@ pub struct Envelope {
     pub request: Request,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ApiError {
+    pub code: String,
+    pub message: String,
+}
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Response {
+    pub version: u32,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ApiError>,
+}
+impl Response {
+    pub fn success(value: serde_json::Value) -> Self {
+        Self {
+            version: 1,
+            ok: true,
+            data: Some(value),
+            error: None,
+        }
+    }
+    pub fn error(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            version: 1,
+            ok: false,
+            data: None,
+            error: Some(ApiError {
+                code: code.into(),
+                message: message.into(),
+            }),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -694,40 +730,5 @@ mod tests {
         );
         assert!(ctx.env.values().all(|v| v == REDACTED_ENV_VALUE));
         assert!(!ctx.redact_env());
-    }
-}
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ApiError {
-    pub code: String,
-    pub message: String,
-}
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Response {
-    pub version: u32,
-    pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<ApiError>,
-}
-impl Response {
-    pub fn success(value: serde_json::Value) -> Self {
-        Self {
-            version: 1,
-            ok: true,
-            data: Some(value),
-            error: None,
-        }
-    }
-    pub fn error(code: &str, message: impl Into<String>) -> Self {
-        Self {
-            version: 1,
-            ok: false,
-            data: None,
-            error: Some(ApiError {
-                code: code.into(),
-                message: message.into(),
-            }),
-        }
     }
 }
