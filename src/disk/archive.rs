@@ -1441,6 +1441,11 @@ mod tests {
         let swept = call(&h.root, clean(&[], &["pane=build"]));
         assert_eq!(swept["cleaned"].as_array().unwrap().len(), 1, "{swept}");
         assert_eq!(swept["cleaned"][0]["action"], "archived", "{swept}");
+        assert_eq!(
+            swept["archived_bytes"],
+            swept["cleaned"][0]["archive_bytes"]
+        );
+        assert!(swept["measured_freed_bytes"].is_u64(), "{swept}");
         assert!(!h.lane.exists());
         assert_eq!(swept["refused"][0]["name"], "cache/demo", "{swept}");
         assert!(

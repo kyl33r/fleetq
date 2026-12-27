@@ -252,13 +252,17 @@ fn merge(op: &Op, answers: Vec<(String, Result<Value>)>) -> Result<Value> {
                     })
                 })
                 .collect();
-            let freed: u64 = reached
+            let sum = |k: &str| -> u64 { reached.iter().filter_map(|(_, v)| v[k].as_u64()).sum() };
+            // A host too old to measure makes the total unknown, never a partial sum.
+            let measured = reached
                 .iter()
-                .filter_map(|(_, v)| v["freed_bytes"].as_u64())
-                .sum();
+                .all(|(_, v)| v["measured_freed_bytes"].is_u64())
+                .then(|| sum("measured_freed_bytes"));
             Ok(
                 json!({"cleaned": rows("cleaned"), "refused": rows("refused"),
-                "not_found": not_found, "freed_bytes": freed, "hosts": hosts}),
+                "not_found": not_found, "freed_bytes": sum("freed_bytes"),
+                "measured_freed_bytes": measured, "archived_bytes": sum("archived_bytes"),
+                "hosts": hosts}),
             )
         }
         Op::Gc { .. } => {
@@ -449,7 +453,33 @@ mod tests {
         assert_eq!(merged["not_found"], json!(["om/b"]));
         assert_eq!(merged["cleaned"][0]["host"], "mini");
         assert_eq!(merged["freed_bytes"], 5);
+        assert_eq!(
+            merged["measured_freed_bytes"],
+            json!(null),
+            "emu reports no measure"
+        );
         assert_eq!(merged["hosts"][2]["error"], "ssh: no route");
+    }
+
+    #[test]
+    fn clean_totals_add_measured_and_archived_bytes_across_hosts() {
+        let host = |freed: u64, measured: u64, archived: u64| {
+            Ok(
+                json!({"cleaned": [], "refused": [], "not_found": [], "freed_bytes": freed,
+                "measured_freed_bytes": measured, "archived_bytes": archived}),
+            )
+        };
+        let merged = merge(
+            &clean(&[]),
+            vec![
+                ("mini".into(), host(40, 3, 10)),
+                ("emu".into(), host(2, 2, 0)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(merged["freed_bytes"], 42);
+        assert_eq!(merged["measured_freed_bytes"], 5);
+        assert_eq!(merged["archived_bytes"], 10);
     }
 
     #[test]

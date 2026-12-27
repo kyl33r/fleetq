@@ -630,10 +630,21 @@ fn clean_text(v: &serde_json::Value) -> String {
             n.as_str().unwrap_or("?")
         ));
     }
-    out.push_str(&format!(
-        "freed {:.2} GiB\n",
-        v["freed_bytes"].as_u64().unwrap_or(0) as f64 / (1u64 << 30) as f64
-    ));
+    let gib = |k: &str| v[k].as_u64().unwrap_or(0) as f64 / (1u64 << 30) as f64;
+    out.push_str(&match v["measured_freed_bytes"].as_u64() {
+        Some(_) => format!(
+            "freed {:.2} GiB on disk, estimated {:.2} GiB\n",
+            gib("measured_freed_bytes"),
+            gib("freed_bytes")
+        ),
+        None => format!("freed {:.2} GiB (estimated)\n", gib("freed_bytes")),
+    });
+    if gib("archived_bytes") > 0.0 {
+        out.push_str(&format!(
+            "kept {:.2} GiB in archives: `fleetq clean <archive> --purge` deletes one\n",
+            gib("archived_bytes")
+        ));
+    }
     out
 }
 
