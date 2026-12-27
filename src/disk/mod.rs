@@ -1371,6 +1371,10 @@ fn clean(
             .is_some_and(|w| w.kind.reproducible())
     });
     let (mut cleaned, mut refused, mut freed) = (Vec::new(), Vec::new(), 0u64);
+    // The per-row figures are estimates: a file shared outside the workspace (a
+    // hard link or an APFS clone of a package cache) is counted, though deleting
+    // it frees nothing. The file system's own free space is the measure.
+    let free_before = free_disk(store.root()).ok();
     for name in targets {
         let evicted = match name.contains('@') {
             true => purge_archive(store, &name, purge),
@@ -1385,8 +1389,18 @@ fn clean(
             Err(e) => refused.push(json!({"name": name, "reason": format!("{e:#}")})),
         }
     }
+    let measured = free_before
+        .zip(free_disk(store.root()).ok())
+        .map(|(before, after)| after.saturating_sub(before));
+    // Archived bytes stay on disk until the archive is purged.
+    let archived: u64 = cleaned
+        .iter()
+        .filter(|c| c["action"] == "archived")
+        .filter_map(|c| c["archive_bytes"].as_u64())
+        .sum();
     Ok(
-        json!({"cleaned": cleaned, "refused": refused, "not_found": not_found, "freed_bytes": freed}),
+        json!({"cleaned": cleaned, "refused": refused, "not_found": not_found,
+        "freed_bytes": freed, "measured_freed_bytes": measured, "archived_bytes": archived}),
     )
 }
 
