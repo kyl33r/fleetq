@@ -25,6 +25,10 @@ const LEGACY_START_SLACK_US: u64 = 2_000_000;
 /// Bound on the freeze phase of one kill pass; a member that never reports
 /// stopped (or cannot be identified) must not stall cleanup indefinitely.
 const FREEZE_LIMIT: Duration = Duration::from_secs(2);
+/// How long a member's memory may stay unreadable before sampling fails. Short
+/// setuid helpers (`ps`, `top -l 1`) finish well inside it; a long-lived one
+/// under a memory budget still fails closed.
+pub const UNREADABLE_GRACE: Duration = Duration::from_secs(30);
 
 /// Public identity facts captured at enrollment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -91,6 +95,13 @@ pub trait Host {
     /// Latest platform start (us) a process with this start token can have.
     fn latest_start_us(&self, token: u64) -> Option<u64>;
     fn uid(&self) -> u32;
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    /// Short program name, for messages only.
+    fn name(&self, _pid: i32) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -140,6 +151,18 @@ impl Host for Native {
         // SAFETY: getuid has no arguments or memory effects.
         unsafe { libc::getuid() }
     }
+    #[cfg(target_os = "macos")]
+    fn name(&self, pid: i32) -> Option<String> {
+        let mut buf = [0u8; 256];
+        // SAFETY: proc_name writes at most `buf.len()` bytes into `buf`.
+        let n = unsafe { libc::proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned())
+    }
+    #[cfg(target_os = "linux")]
+    fn name(&self, pid: i32) -> Option<String> {
+        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+        Some(comm.trim_end().to_owned())
+    }
 }
 
 /// One census of a tracked process tree. `cpu_ms` covers the processes alive now;
@@ -160,6 +183,12 @@ pub enum Found {
     Unreadable {
         status: u32,
     },
+}
+
+/// What a census read of one candidate member found.
+enum Census {
+    Readable(u64),
+    Denied(Identity),
 }
 
 /// Ok(None): the tracked process has exited or its PID now belongs to a
@@ -248,6 +277,8 @@ pub struct ProcessTree<H: Host = Native> {
     members: BTreeMap<i32, Identity>,
     journal: PathBuf,
     root_exited: bool,
+    /// When each member still unreadable at the last sample was first seen so.
+    unreadable_since: BTreeMap<Identity, Instant>,
 }
 
 impl ProcessTree<Native> {
@@ -268,6 +299,7 @@ impl<H: Host> ProcessTree<H> {
             members: BTreeMap::from([(root.pid, root)]),
             journal: dir.join("processes.json"),
             root_exited: false,
+            unreadable_since: BTreeMap::new(),
         };
         tree.persist()?;
         Ok(tree)
@@ -314,6 +346,7 @@ impl<H: Host> ProcessTree<H> {
             members,
             journal,
             root_exited: false,
+            unreadable_since: BTreeMap::new(),
         })
     }
 
@@ -351,6 +384,66 @@ impl<H: Host> ProcessTree<H> {
         true
     }
 
+    fn enroll_census(&mut self, pid: i32, found: Census) -> bool {
+        match found {
+            Census::Readable(token) => self.enroll(pid, token),
+            Census::Denied(identity) => {
+                // Already tracked under its usage token, or enrolled denied before.
+                if self
+                    .members
+                    .get(&pid)
+                    .is_some_and(|m| m.token == identity.token || m.origin == identity.origin)
+                {
+                    return false;
+                }
+                self.members.insert(pid, identity);
+                true
+            }
+        }
+    }
+
+    /// A member whose usage read is denied: a setuid program the job ran keeps
+    /// the job's real uid, so it is enrolled by its public start and uid, and
+    /// `lookup` then reports it Unreadable (tracked, signalled, killed with the
+    /// tree). Its usage token cannot be read, so the start time stands in for
+    /// it; a later readable census re-enrolls it under its real token. Another
+    /// user's process in the job's tree stays an error.
+    fn census_denied(&self, pid: i32, denied: io::Error) -> Result<Option<Census>> {
+        let public = match self.host.public(pid) {
+            Ok(p) => p,
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(None),
+            Err(e) => return Err(e).context(format!("{denied}; public lookup")),
+        };
+        if public.status == native::PROCESS_ZOMBIE {
+            return Ok(None);
+        }
+        ensure!(
+            public.uid == self.host.uid(),
+            "{denied}; its real uid {} is not this user's {}",
+            public.uid,
+            self.host.uid()
+        );
+        let origin = Origin {
+            start_us: public.start_us,
+            uid: public.uid,
+        };
+        Ok(Some(Census::Denied(Identity {
+            pid,
+            token: public.start_us.max(1),
+            origin: Some(origin),
+        })))
+    }
+
+    fn census(&self, pid: i32) -> Result<Option<Census>> {
+        match self.host.usage(pid) {
+            Ok(v) if v.live => Ok(Some(Census::Readable(v.token))),
+            Ok(_) => Ok(None),
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(None),
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) => self.census_denied(pid, e),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Census descendants of every retained, still-matching parent. Also retain
     /// the original group to cover already orphaned ordinary background children.
     pub fn refresh(&mut self) -> Result<()> {
@@ -366,13 +459,11 @@ impl<H: Host> ProcessTree<H> {
                 if self.root_exited && pid == self.root.pid {
                     continue;
                 }
-                match self.host.usage(pid) {
-                    Ok(v) if v.live => changed |= self.enroll(pid, v.token),
-                    Ok(_) => {}
-                    Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
-                    Err(e) => {
-                        return Err(e).with_context(|| format!("read original group member {pid}"))
-                    }
+                let found = self
+                    .census(pid)
+                    .with_context(|| format!("read original group member {pid}"))?;
+                if let Some(found) = found {
+                    changed |= self.enroll_census(pid, found);
                 }
             }
         }
@@ -400,17 +491,12 @@ impl<H: Host> ProcessTree<H> {
                 continue;
             }
             for pid in children {
-                let value = match self.host.usage(pid) {
-                    Ok(v) => v,
-                    Err(e) if e.raw_os_error() == Some(libc::ESRCH) => continue,
-                    Err(e) => {
-                        return Err(e)
-                            .with_context(|| format!("read child {pid} of {}", parent.pid))
-                    }
-                };
-                if !value.live {
+                let Some(found) = self
+                    .census(pid)
+                    .with_context(|| format!("read child {pid} of {}", parent.pid))?
+                else {
                     continue;
-                }
+                };
                 match self.host.parent_pid(pid) {
                     Ok(ppid) if ppid == parent.pid => {}
                     Ok(_) => continue,
@@ -420,7 +506,7 @@ impl<H: Host> ProcessTree<H> {
                 if !owns(&self.host, parent) {
                     break;
                 }
-                changed |= self.enroll(pid, value.token);
+                changed |= self.enroll_census(pid, found);
                 pending.push_back(self.members[&pid]);
                 ensure!(
                     self.members.len() <= 1_048_576,
@@ -437,6 +523,8 @@ impl<H: Host> ProcessTree<H> {
     pub fn sample(&mut self) -> Result<TreeSample> {
         self.refresh_with_group(!self.host.sample_by_children())?;
         let mut s = TreeSample::default();
+        let now = self.host.now();
+        let mut unreadable = BTreeMap::new();
         for identity in self.identities() {
             match lookup(&self.host, identity)? {
                 Some(Found::Readable(value)) => {
@@ -447,12 +535,32 @@ impl<H: Host> ProcessTree<H> {
                 }
                 // Never turn a sustained denial into a zero-memory sample.
                 Some(Found::Unreadable { .. }) => {
-                    bail!("tracked process {identity} is live but its memory cannot be read")
+                    let since = self.unreadable_since.get(&identity).copied().unwrap_or(now);
+                    if now.saturating_duration_since(since) > UNREADABLE_GRACE {
+                        let name = self
+                            .host
+                            .name(identity.pid)
+                            .map_or(String::new(), |n| format!(" `{n}`"));
+                        bail!(
+                            "tracked process {identity}{name} is live but its memory has been unreadable for over {}s (a setuid program?)",
+                            UNREADABLE_GRACE.as_secs()
+                        );
+                    }
+                    unreadable.insert(identity, since);
+                    s.count += 1;
                 }
                 None => {}
             }
         }
+        self.unreadable_since = unreadable;
         Ok(s)
+    }
+
+    /// Live members the last sample counted but could not read (a setuid
+    /// program the job ran, within `UNREADABLE_GRACE`); their memory and CPU
+    /// are not in that sample's totals.
+    pub fn unreadable(&self) -> usize {
+        self.unreadable_since.len()
     }
 
     /// Never signal an identity that disappeared, was replaced by a reused
@@ -600,6 +708,15 @@ pub mod fake {
         },
         /// Another user's process: usage is denied with EPERM.
         Foreign { start_us: u64, uid: u32 },
+        /// A group member and child whose usage is denied with EPERM: a setuid
+        /// program the job ran (our real uid, accepts signals), or with another
+        /// uid, another user's process.
+        Setuid {
+            start_us: u64,
+            uid: u32,
+            parent: i32,
+            group: i32,
+        },
     }
 
     #[derive(Default)]
@@ -610,6 +727,7 @@ pub mod fake {
         pub latest_start_us: Option<u64>,
         pub sample_by_children: bool,
         pub group_censuses: usize,
+        pub now: Option<Instant>,
     }
 
     pub const UID: u32 = 501;
@@ -637,7 +755,9 @@ pub mod fake {
                     live: true,
                     cpu_ms: 0,
                 }),
-                Some(Proc::Foreign { .. }) => Err(io::Error::from_raw_os_error(libc::EPERM)),
+                Some(Proc::Foreign { .. } | Proc::Setuid { .. }) => {
+                    Err(io::Error::from_raw_os_error(libc::EPERM))
+                }
                 None => Err(esrch()),
             }
         }
@@ -659,6 +779,11 @@ pub mod fake {
                     uid: *uid,
                     status,
                 }),
+                Some(Proc::Setuid { start_us, uid, .. }) => Ok(PublicProcess {
+                    start_us: *start_us,
+                    uid: *uid,
+                    status,
+                }),
                 None => Err(esrch()),
             }
         }
@@ -672,7 +797,9 @@ pub mod fake {
                 .borrow()
                 .procs
                 .iter()
-                .filter(|(_, p)| matches!(p, Proc::Ours { group: g, .. } if *g == group))
+                .filter(|(_, p)| {
+                    matches!(p, Proc::Ours { group: g, .. } | Proc::Setuid { group: g, .. } if *g == group)
+                })
                 .map(|(pid, _)| *pid)
                 .collect())
         }
@@ -685,13 +812,15 @@ pub mod fake {
                 .borrow()
                 .procs
                 .iter()
-                .filter(|(_, p)| matches!(p, Proc::Ours { parent: q, .. } if *q == parent))
+                .filter(|(_, p)| {
+                    matches!(p, Proc::Ours { parent: q, .. } | Proc::Setuid { parent: q, .. } if *q == parent)
+                })
                 .map(|(pid, _)| *pid)
                 .collect())
         }
         fn parent_pid(&self, pid: i32) -> io::Result<i32> {
             match self.0.borrow().procs.get(&pid) {
-                Some(Proc::Ours { parent, .. }) => Ok(*parent),
+                Some(Proc::Ours { parent, .. } | Proc::Setuid { parent, .. }) => Ok(*parent),
                 Some(Proc::Foreign { .. }) => Ok(1),
                 None => Err(esrch()),
             }
@@ -699,7 +828,8 @@ pub mod fake {
         fn signal(&self, pid: i32, signal: i32) -> io::Result<()> {
             let mut state = self.0.borrow_mut();
             match state.procs.get(&pid) {
-                Some(Proc::Ours { .. }) => {}
+                Some(Proc::Ours { .. } | Proc::Setuid { uid: UID, .. }) => {}
+                Some(Proc::Setuid { .. }) => return Err(io::Error::from_raw_os_error(libc::EPERM)),
                 Some(Proc::Foreign { .. }) => {
                     return Err(io::Error::from_raw_os_error(libc::EPERM))
                 }
@@ -726,6 +856,13 @@ pub mod fake {
         }
         fn uid(&self) -> u32 {
             UID
+        }
+        fn now(&self) -> Instant {
+            self.0.borrow().now.unwrap_or_else(Instant::now)
+        }
+        fn name(&self, pid: i32) -> Option<String> {
+            matches!(self.0.borrow().procs.get(&pid), Some(Proc::Setuid { .. }))
+                .then(|| "top".to_owned())
         }
     }
 }
@@ -879,6 +1016,111 @@ mod tests {
             lookup(&host, id).unwrap(),
             Some(Found::Unreadable { .. })
         ));
+    }
+
+    fn setuid(start_us: u64, parent: i32) -> Proc {
+        Proc::Setuid {
+            start_us,
+            uid: UID,
+            parent,
+            group: ROOT,
+        }
+    }
+
+    #[test]
+    fn member_first_seen_setuid_is_enrolled_by_public_identity_and_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = FakeHost::default();
+        let mut tree = tree(&host, dir.path());
+        // `sh -c top`: top is setuid before the census first sees it.
+        host.insert(2791, setuid(7_000_000, ROOT));
+        tree.refresh().unwrap();
+        let id = tree.members[&2791];
+        assert_eq!(
+            id.origin,
+            Some(Origin {
+                start_us: 7_000_000,
+                uid: UID
+            })
+        );
+        assert!(matches!(
+            lookup(&host, id).unwrap(),
+            Some(Found::Unreadable { .. })
+        ));
+        // Re-censusing the same denied member changes nothing.
+        let before = std::fs::read(dir.path().join("processes.json")).unwrap();
+        tree.refresh().unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("processes.json")).unwrap(),
+            before
+        );
+        tree.kill().unwrap();
+        assert!(host.signals().contains(&(2791, libc::SIGKILL)));
+        assert!(!tree.has_live().unwrap());
+    }
+
+    #[test]
+    fn denied_member_with_a_foreign_real_uid_still_fails_the_census() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = FakeHost::default();
+        let mut tree = tree(&host, dir.path());
+        host.insert(
+            2791,
+            Proc::Setuid {
+                start_us: 7_000_000,
+                uid: 0,
+                parent: ROOT,
+                group: ROOT,
+            },
+        );
+        let error = format!("{:#}", tree.refresh().unwrap_err());
+        assert!(
+            error.contains("group member 2791") && error.contains("real uid 0"),
+            "{error}"
+        );
+        assert!(!tree.members.contains_key(&2791));
+    }
+
+    #[test]
+    fn unreadable_member_is_counted_until_the_grace_then_fails_naming_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = FakeHost::default();
+        let mut tree = tree(&host, dir.path());
+        let start = Instant::now();
+        host.0.borrow_mut().now = Some(start);
+        host.insert(2791, setuid(7_000_000, ROOT));
+        let s = tree.sample().unwrap();
+        assert_eq!((s.count, tree.unreadable()), (4, 1));
+        assert_eq!(s.footprint, 60, "the unreadable member adds no memory");
+        host.0.borrow_mut().now = Some(start + UNREADABLE_GRACE);
+        tree.sample().unwrap();
+        assert_eq!(tree.unreadable(), 1);
+        host.0.borrow_mut().now = Some(start + UNREADABLE_GRACE + Duration::from_secs(1));
+        let error = format!("{:#}", tree.sample().unwrap_err());
+        assert!(
+            error.contains("pid 2791") && error.contains("`top`"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_short_setuid_helper_that_exits_inside_the_grace_never_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = FakeHost::default();
+        let mut tree = tree(&host, dir.path());
+        let start = Instant::now();
+        host.0.borrow_mut().now = Some(start);
+        host.insert(2791, setuid(7_000_000, ROOT));
+        tree.sample().unwrap();
+        assert_eq!(tree.unreadable(), 1);
+        host.0.borrow_mut().procs.remove(&2791);
+        host.0.borrow_mut().now = Some(start + UNREADABLE_GRACE * 2);
+        tree.sample().unwrap();
+        assert_eq!(tree.unreadable(), 0);
+        // A new denial starts its own grace.
+        host.insert(2793, setuid(8_000_000, ROOT));
+        tree.sample().unwrap();
+        assert_eq!(tree.unreadable(), 1);
     }
 
     #[test]

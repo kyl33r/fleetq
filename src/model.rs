@@ -187,6 +187,14 @@ pub struct Stats {
     pub peak_sampled_rss_bytes: u64,
     pub peak_sampled_footprint_bytes: u64,
     pub sampled_process_count: usize,
+    /// Live processes in the last sample whose memory could not be read (a
+    /// setuid program the job ran); counted in `sampled_process_count`, not in
+    /// the byte totals.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub sampled_unreadable_count: usize,
+}
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Outcome {
@@ -649,6 +657,42 @@ pub struct Envelope {
     pub request: Request,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ApiError {
+    pub code: String,
+    pub message: String,
+}
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Response {
+    pub version: u32,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ApiError>,
+}
+impl Response {
+    pub fn success(value: serde_json::Value) -> Self {
+        Self {
+            version: 1,
+            ok: true,
+            data: Some(value),
+            error: None,
+        }
+    }
+    pub fn error(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            version: 1,
+            ok: false,
+            data: None,
+            error: Some(ApiError {
+                code: code.into(),
+                message: message.into(),
+            }),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -686,40 +730,5 @@ mod tests {
         );
         assert!(ctx.env.values().all(|v| v == REDACTED_ENV_VALUE));
         assert!(!ctx.redact_env());
-    }
-}
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ApiError {
-    pub code: String,
-    pub message: String,
-}
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Response {
-    pub version: u32,
-    pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<ApiError>,
-}
-impl Response {
-    pub fn success(value: serde_json::Value) -> Self {
-        Self {
-            version: 1,
-            ok: true,
-            data: Some(value),
-            error: None,
-        }
-    }
-    pub fn error(code: &str, message: impl Into<String>) -> Self {
-        Self {
-            version: 1,
-            ok: false,
-            data: None,
-            error: Some(ApiError {
-                code: code.into(),
-                message: message.into(),
-            }),
-        }
     }
 }

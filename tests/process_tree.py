@@ -205,6 +205,12 @@ def test(f):
     finally:
         unrelated.terminate()
         unrelated.wait(timeout=3)
+    if sys.platform == "darwin":
+        # top is setuid root on macOS: its usage read is denied, but its real uid is ours.
+        job = f.submit(["/bin/sh", "-c", "/usr/bin/top -l 3 -s 1 >/dev/null"], timeout=10000, memory=160 << 20)
+        value = f.wait(job, timeout=12)
+        assert value["state"] == "succeeded", value
+        print("PASS: a setuid group member is tracked, not a monitoring failure", flush=True)
     print("PASS: detached cancel, timeout, memory, root exit, reparenting, supervisor/daemon crash, PID identity isolation, fail-closed recovery")
 
 
