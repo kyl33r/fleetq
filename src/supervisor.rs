@@ -727,6 +727,7 @@ fn monitor(
                     stats.rss_bytes = sample.rss;
                     stats.footprint_bytes = sample.footprint;
                     stats.sampled_process_count = sample.count;
+                    stats.sampled_unreadable_count = guard.tree.as_ref().unwrap().unreadable();
                     stats.peak_sampled_rss_bytes = stats.peak_sampled_rss_bytes.max(sample.rss);
                     stats.peak_sampled_footprint_bytes =
                         stats.peak_sampled_footprint_bytes.max(sample.footprint);
