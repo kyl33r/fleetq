@@ -99,7 +99,15 @@ def test(f):
         job, pids = launch(f, "normal-exit", root_exit=True)
         assert f.wait(job)["state"] == "succeeded"
         gone(pids)
-        print("PASS: normal root exit cleans detached descendants", flush=True)
+        err = f.logs(job, "stderr").decode()
+        assert "fleetq: the command exited and left 2 processes running; killed: " in err, err
+        assert all(str(pid) in err for pid in pids[:2]), (err, pids)
+        print("PASS: normal root exit cleans detached descendants and says which it killed", flush=True)
+
+        quiet = f.submit(["/bin/sh", "-c", "echo done"], timeout=2000)
+        assert f.wait(quiet)["state"] == "succeeded"
+        assert b"left" not in f.logs(quiet, "stderr")
+        print("PASS: a command that leaves nothing running gets no note", flush=True)
 
         zombie_code = "import subprocess,time; p=subprocess.Popen(['/bin/sleep','.15'],start_new_session=True); time.sleep(.8); p.wait(); time.sleep(30)"
         zombie = f.submit([sys.executable, "-c", zombie_code], timeout=10000, memory=64 << 20)

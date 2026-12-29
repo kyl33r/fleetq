@@ -561,6 +561,19 @@ impl<H: Host> ProcessTree<H> {
         Ok(())
     }
 
+    /// The tracked processes still running besides an exited root, for saying what a
+    /// kill will end. Unidentifiable members are left out.
+    pub fn live_members(&mut self) -> Result<Vec<i32>> {
+        self.refresh()?;
+        Ok(self
+            .identities()
+            .into_iter()
+            .filter(|id| id.pid != self.root.pid)
+            .filter(|id| matches!(lookup(&self.host, *id), Ok(Some(_))))
+            .map(|id| id.pid)
+            .collect())
+    }
+
     pub fn has_live(&mut self) -> Result<bool> {
         self.refresh()?;
         let mut live = false;

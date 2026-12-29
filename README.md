@@ -728,6 +728,12 @@ files in the lane (a lane too large to look through counts as used now). From th
     the stop message names the class, what chose it, the thresholds, the CPU the job
     burned and where the pressure reading came from;
   - OOM attribution from the cgroup's `oom_kill`.
+- **A job ends with its command.** When the command exits, whatever it left running is
+  killed: a `cmd &`, a server it started, a daemon that forked away (fleetq tracks
+  descendants by identity, not by process group). The job's stderr then ends with
+  `fleetq: the command exited and left 2 processes running; killed: 4242 node, 4243 sleep`.
+  To keep a background process for the whole job, wait for it in the command
+  (`cmd & ...; wait`); a process that must outlive the job does not belong in one.
 - **One retry** at low priority, carrying the task outline. It prefers a host other
   than the one that killed it. Every kill goes to `failures.jsonl` (`fleetq failures`).
 - **Bounded queue** (`max_pending`) and per-host slots.

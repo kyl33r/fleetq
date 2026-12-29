@@ -672,6 +672,8 @@ fn monitor(
     let mut told: Option<Duration> = None;
     // The control byte the helper passes on to the host: why the job stops.
     let mut stop_byte = b'C';
+    // What the command left running when it exited was written to its stderr.
+    let mut leftovers_noted = false;
     loop {
         // `raw` is wall-clock time into the run; `elapsed` leaves out the pauses.
         let raw = clock.elapsed();
@@ -835,6 +837,23 @@ fn monitor(
             });
             raw.saturating_sub(at) < RELAY_GRACE
         };
+        // The command exited on its own and left processes running (`cmd &`, a daemon):
+        // say in its stderr what the kill below ends. A remote job's helper leaves this to
+        // the supervisor on the job's host.
+        if root_exited && reason.is_none() && !spec.relay && !leftovers_noted {
+            leftovers_noted = true;
+            if let Ok(pids) = guard.tree.as_mut().unwrap().live_members() {
+                if !pids.is_empty() {
+                    let left: Vec<_> = pids.into_iter().map(|p| (p, command_name(p))).collect();
+                    // The command's own last words come first.
+                    let _ = err.drain(&mut stderr);
+                    let line = leftover_note(&left);
+                    if err.file.write_all(line.as_bytes()).is_ok() {
+                        err.bytes += line.len() as u64;
+                    }
+                }
+            }
+        }
         if (reason.is_some() || root_exited) && !grace {
             guard.tree.as_mut().unwrap().kill()?;
         }
@@ -920,6 +939,46 @@ fn monitor(
         unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, wait) };
     }
     Ok(reason)
+}
+
+/// A process's short program name, for messages only.
+#[cfg(target_os = "macos")]
+fn command_name(pid: i32) -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: proc_name writes at most `buf.len()` bytes into `buf`.
+    let n = unsafe { libc::proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned())
+}
+#[cfg(target_os = "linux")]
+fn command_name(pid: i32) -> Option<String> {
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    Some(comm.trim_end().to_owned())
+}
+
+/// The most leftover processes a note names one by one.
+const LEFTOVERS_NAMED: usize = 10;
+
+/// The line a job's stderr gets when its command exited and left processes running.
+fn leftover_note(left: &[(i32, Option<String>)]) -> String {
+    let mut named: Vec<String> = left
+        .iter()
+        .take(LEFTOVERS_NAMED)
+        .map(|(pid, name)| match name {
+            Some(name) => format!("{pid} {name}"),
+            None => pid.to_string(),
+        })
+        .collect();
+    if left.len() > LEFTOVERS_NAMED {
+        named.push(format!("{} more", left.len() - LEFTOVERS_NAMED));
+    }
+    format!(
+        "fleetq: the command exited and left {} running; killed: {}\n",
+        match left.len() {
+            1 => "1 process".to_string(),
+            n => format!("{n} processes"),
+        },
+        named.join(", ")
+    )
 }
 
 /// The monitors a job runs under: its memory cap, and stall detection when configured.
@@ -1095,6 +1154,19 @@ mod tests {
         // Wait for this child only. `GroupGuard::reap` also reaps every other exited
         // child of the test process, the sleepers of the tests beside this one included.
         unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    }
+
+    #[test]
+    fn a_note_names_what_the_command_left_running() {
+        assert_eq!(
+            leftover_note(&[(41, Some("sleep".into())), (42, None)]),
+            "fleetq: the command exited and left 2 processes running; killed: 41 sleep, 42\n"
+        );
+        let many: Vec<_> = (100..112).map(|p| (p, Some("node".into()))).collect();
+        let note = leftover_note(&many);
+        assert!(note.starts_with("fleetq: the command exited and left 12 processes running;"));
+        assert!(note.ends_with("109 node, 2 more\n"), "{note}");
+        assert!(leftover_note(&[(7, None)]).contains("left 1 process running; killed: 7\n"));
     }
 
     #[test]
