@@ -779,6 +779,57 @@ mod tests {
     }
 
     #[test]
+    fn reservations_across_hosts_are_reported_against_the_hosts_budgets_not_one_machines_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = server(tmp.path());
+        // A coordinator whose own memory_cap (40 GiB) is smaller than its hosts' budgets.
+        let raw: FileConfig = toml::from_str(
+            "memory_cap = \"40GiB\"\n\
+             [[hosts]]\nname = \"small\"\nssh = \"small\"\nmemory_cap = \"30GiB\"\nmax_load = 1000\n\
+             [[hosts]]\nname = \"big\"\nssh = \"big\"\nmemory_cap = \"80GiB\"\nmax_load = 1000\n\
+             [[hosts]]\nname = \"pooled\"\nssh = \"pooled\"\nmemory_mode = \"shared\"\npool = \"50GiB\"\nmax_load = 1000\n",
+        )
+        .unwrap();
+        s.cfg = Config::resolve(raw, 8, 128 * G).unwrap();
+        for (id, host, memory) in [
+            ("a", "small", 14 * G),
+            ("b", "small", 14 * G),
+            ("c", "big", 14 * G),
+            ("d", "big", 14 * G),
+            ("e", "big", 14 * G),
+            ("f", "big", 28 * G),
+        ] {
+            let i = queue(&mut s, id, memory);
+            let j = &mut s.jobs[i];
+            j.state = JobState::Running;
+            j.host = Some(host.into());
+        }
+        // A finished job holds nothing.
+        let done = queue(&mut s, "g", 30 * G);
+        s.jobs[done].state = JobState::Succeeded;
+        s.jobs[done].host = Some("big".into());
+
+        assert_eq!(
+            s.reserved_total(),
+            98 * G,
+            "more than the coordinator's own 40 GiB"
+        );
+        let host = |name: &str| s.cfg.hosts.iter().find(|h| h.name == name).unwrap();
+        assert_eq!(s.reserved_on(host("small")), 28 * G);
+        assert_eq!(s.reserved_on(host("big")), 70 * G);
+        // The budget is the two reserving hosts' caps; the shared pool reserves nothing.
+        assert_eq!(s.memory_budget(), (110 * G, 2 * G + 10 * G));
+        let views = s.host_views();
+        assert_eq!(views[0].free_memory, 2 * G);
+        assert_eq!(views[1].free_memory, 10 * G);
+
+        // A terminal job whose processes may still be alive keeps holding its host's memory.
+        s.jobs[done].reservation_quarantined = true;
+        assert_eq!(s.reserved_on(host("big")), 100 * G);
+        assert_eq!(s.memory_budget(), (110 * G, 2 * G));
+    }
+
+    #[test]
     fn a_reload_to_reserved_resumes_paused_jobs_and_running_jobs_keep_their_mode() {
         let tmp = tempfile::tempdir().unwrap();
         let mut s = server(tmp.path());
