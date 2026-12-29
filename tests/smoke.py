@@ -241,6 +241,22 @@ def test(f):
     result = f.wait(j)
     assert result["state"] == "succeeded", result
 
+    # Every run gets its own TMPDIR (and TMP, TEMP), removed when the run ends; the
+    # caller's TMPDIR does not reach it.
+    tmp_code = "import os,json; d=os.environ['TMPDIR']; open(os.path.join(d,'shared-name'),'w').write('x'); print(json.dumps([d,os.environ['TMP'],os.environ['TEMP'],sorted(os.listdir(d)),oct(os.stat(d).st_mode & 0o777)]))"
+    seen = []
+    for _ in range(2):
+        job = f.submit([sys.executable, "-c", tmp_code], timeout=5000)
+        assert f.wait(job)["state"] == "succeeded", f.status(job)
+        d, tmp, temp, listed, mode = json.loads(f.logs(job))
+        assert d == tmp == temp and d != os.environ.get("TMPDIR"), (d, tmp, temp)
+        assert os.path.basename(d).startswith("fleetq-" + job["id"].replace("-", "")[:8]), d
+        assert listed == ["shared-name"] and mode == "0o700", (listed, mode)
+        assert not os.path.exists(d), d
+        seen.append(d)
+    assert seen[0] != seen[1], seen
+    print("PASS: every run gets a private TMPDIR, removed when it ends", flush=True)
+
     # Multiple runners still obey the sum of declared memory reservations.
     f.configure(runners=3, cap="128MiB", aging="10s")
     f.rpc("reload")

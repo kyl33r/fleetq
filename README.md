@@ -712,6 +712,13 @@ files in the lane (a lane too large to look through counts as used now). From th
   and credential-shaped `--env` overrides are refused unless the daemon sets
   `allow_secret_env`. The caller's environment is never stored as-is. On a remote
   host, the remote login's own `PATH`/`HOME` replace the caller's.
+- **A private temporary directory per run.** `TMPDIR`, `TMP` and `TEMP` point at a
+  new `/tmp/fleetq-<job id>-XXXXXX` (mode 0700), removed with everything in it when the
+  run ends; a retry gets a new one. The caller's `TMPDIR` never reaches a job. Tools
+  that read `TMPDIR` (Python's `tempfile`, Node and Bun's `os.tmpdir()`, Go, Rust, GNU
+  `mktemp`) stop sharing files across jobs. Two things still share: a fixed path such as
+  `/tmp/build.log`, and macOS's own `mktemp`, which ignores `TMPDIR` and uses the
+  per-user temporary folder. Write `$TMPDIR/build.log` and `mktemp "$TMPDIR/x.XXXXXX"`.
 - **Scoped tokens** for the HTTP MCP adapter. A token line is `<token> read,submit,cancel,probe,label:<name>`.
   Label scopes decide who may submit labelled (for example pinned or privileged) work.
   `probe` allows `fleetq_probe`, which runs a command on any host without rules, so

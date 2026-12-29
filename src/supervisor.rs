@@ -12,7 +12,7 @@ use std::{
     fs::File,
     io::{Read, Write},
     os::{fd::AsRawFd, unix::process::CommandExt},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -496,6 +496,48 @@ pub fn exec_job(dir: &Path) -> Result<()> {
     Err(error.into())
 }
 
+/// The variables that point a run at its own temporary directory.
+const TMP_VARS: [&str; 3] = ["TMPDIR", "TMP", "TEMP"];
+
+/// A run's private temporary directory, removed when the run ends. Every run gets a new
+/// one, so jobs on one host never share temporary files. It is short (`/tmp/fleetq-<id>-*`),
+/// since a Unix socket path in it must stay under about 100 bytes; when `/tmp` cannot
+/// take it, it is `tmp` in the run's own directory.
+struct RunTmp(PathBuf);
+impl RunTmp {
+    fn create(id: &str, dir: &Path) -> Self {
+        Self::create_in(Path::new("/tmp"), id).unwrap_or_else(|_| {
+            let fallback = dir.join("tmp");
+            let _ = native::private_dir(&fallback);
+            Self(fallback)
+        })
+    }
+    fn create_in(base: &Path, id: &str) -> std::io::Result<Self> {
+        use std::os::unix::ffi::OsStringExt;
+        let short: String = id
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(8)
+            .collect();
+        let mut template = base
+            .join(format!("fleetq-{short}-XXXXXX"))
+            .into_os_string()
+            .into_vec();
+        template.push(0);
+        // SAFETY: a writable, NUL-terminated template; mkdtemp creates the directory 0700.
+        if unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        template.pop();
+        Ok(Self(PathBuf::from(std::ffi::OsString::from_vec(template))))
+    }
+}
+impl Drop for RunTmp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 pub(crate) fn execute(dir: &Path, spec: &RunSpec) -> Result<Outcome> {
     let mut out = Output {
         file: native::private_file(&dir.join("stdout"))?,
@@ -511,11 +553,14 @@ pub(crate) fn execute(dir: &Path, spec: &RunSpec) -> Result<Outcome> {
         truncated: false,
         eof: false,
     };
+    // Removed when this function returns, after the tree is gone.
+    let tmp = RunTmp::create(&spec.id, dir);
     let mut command = Command::new(std::env::current_exe()?);
     command.arg("__exec").arg(dir);
     command
         .env_clear()
         .envs(&spec.context.env)
+        .envs(TMP_VARS.iter().map(|name| (name, &tmp.0)))
         .current_dir(&spec.context.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1167,6 +1212,29 @@ mod tests {
         assert!(note.starts_with("fleetq: the command exited and left 12 processes running;"));
         assert!(note.ends_with("109 node, 2 more\n"), "{note}");
         assert!(leftover_note(&[(7, None)]).contains("left 1 process running; killed: 7\n"));
+    }
+
+    #[test]
+    fn every_run_gets_its_own_private_temporary_directory_removed_at_its_end() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().unwrap();
+        let one = RunTmp::create_in(base.path(), "5117ff40-beed-40b2").unwrap();
+        let two = RunTmp::create_in(base.path(), "5117ff40-beed-40b2").unwrap();
+        assert_ne!(one.0, two.0, "a rerun of the same job gets a new directory");
+        let name = one.0.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("fleetq-5117ff40-"), "{name}");
+        let mode = std::fs::metadata(&one.0).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        std::fs::create_dir_all(one.0.join("deep/er")).unwrap();
+        std::fs::write(one.0.join("deep/er/file"), b"x").unwrap();
+        let (gone, kept) = (one.0.clone(), two.0.clone());
+        drop(one);
+        assert!(!gone.exists() && kept.exists());
+        // Without a usable /tmp the run's own directory holds it.
+        let run = tempfile::tempdir().unwrap();
+        assert!(RunTmp::create_in(&run.path().join("missing"), "x").is_err());
+        let fallback = RunTmp::create("x", run.path());
+        assert!(fallback.0.starts_with("/tmp") || fallback.0 == run.path().join("tmp"));
     }
 
     #[test]
