@@ -86,6 +86,11 @@ enum Commands {
         /// from [stall_classes]. Default: the first matching rule's class, else `default`.
         #[arg(long)]
         stall_class: Option<String>,
+        /// Ship this with the job: a directory (in a git work tree, the files git would
+        /// commit now), or a git revision of the repository here. The job starts in an
+        /// unpacked copy of it on whichever host it runs on.
+        #[arg(long)]
+        source: Option<String>,
         #[arg(last = true)]
         argv: Vec<String>,
     },
@@ -1079,6 +1084,7 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
             keep,
             no_retry,
             stall_class,
+            source,
             env,
             argv,
         } => {
@@ -1111,7 +1117,7 @@ fn run(cli: Cli, inherited_umask: u32) -> Result<i32> {
                 overrides.insert(k.into(), v.into());
             }
             let token = token.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            let value=client::rpc(&socket,Request::Submit{token:token.clone(),context,timeout_ms:timeout.as_deref().map(config::duration).transpose()?,max_memory_bytes:max_memory.as_deref().map(config::bytes).transpose()?,emergency,env_overrides:overrides,priority:parse_priority(&priority)?,labels,session,keep,retry:Some(!no_retry),memory_mode:memory_mode.as_deref().map(fleetq::memory::MemoryMode::parse).transpose()?,stall_class})
+            let value=client::rpc(&socket,Request::Submit{token:token.clone(),context,timeout_ms:timeout.as_deref().map(config::duration).transpose()?,max_memory_bytes:max_memory.as_deref().map(config::bytes).transpose()?,emergency,env_overrides:overrides,priority:parse_priority(&priority)?,labels,session,keep,retry:Some(!no_retry),memory_mode:memory_mode.as_deref().map(fleetq::memory::MemoryMode::parse).transpose()?,stall_class,source})
                 .with_context(||format!("submission token {token}; if outcome is unknown, retry the same submission with --token {token}"))?;
             if wait {
                 let value = client::wait(&socket, value["id"].as_str().context("missing job id")?)?;

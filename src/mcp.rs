@@ -69,6 +69,10 @@ struct SubmitParams {
     /// so the stall watchdog leaves it alone; or a class from the daemon's [stall_classes].
     /// Omitted: the first matching rule's class, else "default".
     stall_class: Option<String>,
+    /// Ship this with the job, so it does not matter which host runs it: a directory
+    /// (relative to cwd; in a git work tree, the files git would commit now), or a git
+    /// revision of the repository at cwd. The job starts in an unpacked copy of it.
+    source: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -402,6 +406,7 @@ impl Adapter {
             retry: None,
             memory_mode: memory_mode(p.memory_mode.as_deref())?,
             stall_class: p.stall_class,
+            source: p.source,
         })
     }
     async fn wait_many_for(&self, p: WaitManyParams) -> ToolResponse {
@@ -804,7 +809,7 @@ mod tests {
             json!(["cwd", "submission_token"])
         );
         let properties = submit.input_schema["properties"].as_object().unwrap();
-        assert_eq!(properties.len(), 14);
+        assert_eq!(properties.len(), 15);
         for field in [
             "cwd",
             "submission_token",
@@ -820,6 +825,7 @@ mod tests {
             "keep",
             "memory_mode",
             "stall_class",
+            "source",
         ] {
             assert!(properties.contains_key(field), "missing {field}");
         }

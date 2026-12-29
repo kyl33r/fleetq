@@ -1190,6 +1190,7 @@ mod tests {
             keepalive: false,
             detach_on_eof: false,
             sync_timeout_ms: None,
+            source: None,
         };
         super::super::begin(&job_dir, &spec)
             .unwrap()

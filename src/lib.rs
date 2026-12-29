@@ -24,6 +24,7 @@ pub mod scheduler;
 pub mod server;
 pub mod setup;
 pub mod shape;
+pub mod source;
 pub mod store;
 pub mod supervisor;
 pub mod wait_set;

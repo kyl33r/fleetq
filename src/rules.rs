@@ -450,6 +450,7 @@ mod tests {
             stats: Stats::default(),
             outcome: None,
             reservation_quarantined: false,
+            source: None,
             stall: Default::default(),
             priority,
             labels: labels.iter().map(|s| s.to_string()).collect(),

@@ -589,6 +589,7 @@ mod tests {
             stats: Stats::default(),
             outcome: None,
             reservation_quarantined: false,
+            source: None,
             stall: Default::default(),
             priority: Default::default(),
             labels: Vec::new(),

@@ -196,6 +196,7 @@ mod tests {
             helper_token: None,
             memory: Default::default(),
             reservation_quarantined: false,
+            source: None,
             stall: Default::default(),
             priority: Default::default(),
             labels: Vec::new(),

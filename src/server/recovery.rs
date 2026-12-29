@@ -77,6 +77,8 @@ pub(super) fn cleanup_unfinished_with<H: crate::process_tree::Host>(
 /// inherits its environment from the supervisor rather than rereading
 /// spec.json. Failures are logged; privacy cleanup must not stop the daemon.
 pub(super) fn redact_job(store: &dyn JobStore, dir: &Path, id: &str) {
+    // A finished job's source is not needed again; only an attempt still to run would.
+    let _ = std::fs::remove_file(dir.join(crate::source::ARCHIVE));
     let result = store.redact_context(id).and_then(|()| {
         let path = dir.join("spec.json");
         let raw = match std::fs::read(&path) {
@@ -191,6 +193,7 @@ mod recovery_tests {
             helper_token: None,
             memory: Default::default(),
             reservation_quarantined: false,
+            source: None,
             stall: Default::default(),
             priority: Default::default(),
             labels: Vec::new(),

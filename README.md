@@ -140,7 +140,7 @@ back, move `fleetq.bak-<old version>` over `fleetq`.
 | `fleetq_explain` | Why a job waits or where it would run: each scheduling stage per host, naming the rule behind each decision. |
 | `fleetq_cancel` | Cancel a job. |
 | `fleetq_queues` / `fleetq_jobs` | The queue across all hosts. |
-| `fleetq_submit` | Raw commands: the escape hatch. |
+| `fleetq_submit` | Raw commands: the escape hatch. `source` ships a directory or git revision with the job (see Shipping a job's source). |
 | `fleetq_logs` | Log excerpts by offset. |
 | `fleetq_workspaces` | What takes disk on the hosts: lanes, repo caches and job directories, with owner, size and age. Read-only. |
 | `fleetq_probe` | A short command on a host at once, outside the queue: exit status and output in one call (see Probes). |
@@ -347,6 +347,34 @@ A check's sync (step 3) has its own limit, `sync_timeout` (default `15m`). Meanw
 `supervise`), and the job's stderr says what it sends (`== sync: ...`). A sync past the
 limit ends the attempt as `timed_out`, "sync to <host> exceeded 15m (bundle N MB)": a
 setup failure, retried like any watchdog kill, preferably on another host.
+
+### Shipping a job's source
+
+A raw job on a remote host starts in an empty scratch directory, so a command that
+needs a tree used to need that tree copied to every host the job might be placed on.
+`submit --source` (MCP: `source`) ships it with the job instead:
+
+```sh
+fleetq submit --source . -- bun test              # this work tree, as it is now
+fleetq submit --source main -- cargo build        # the tree of a git revision
+fleetq submit --source ../fixtures -- ./run.sh    # any directory
+```
+
+- A directory in a git work tree ships what git would commit now: tracked files as they
+  are on disk and untracked files that are not ignored, so no `node_modules` or build
+  output. fleetq snapshots it through a temporary index; the repository's own index
+  and HEAD are untouched. A subdirectory ships only itself.
+- Any other directory ships every file under it.
+- Anything else is read as a git revision of the repository at the job's cwd, and ships
+  that commit's tree.
+
+The source is packed when the job is submitted (at most 1 GiB packed), so later edits
+do not reach it. Wherever the job runs it starts in a fresh copy, `jobs/<id>/src` in its
+directory on that host, removed when the run ends; a retry unpacks it again. The packed
+copy stays with the job on the daemon's machine until the job ends. `fleetq status`
+shows `source` (what was shipped and its size), and the stage `upload` while it is sent
+(`== source: sending N MB to <host>` in stderr). The host's own `tar` unpacks it, so a
+host running an older fleetq takes it too.
 
 A dropped connection does not end the remote job. The host's supervisor runs it on,
 and the helper looks for the run with short ssh commands every 2 s: once its result is

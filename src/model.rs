@@ -303,6 +303,9 @@ pub struct Job {
     /// The stall class the submitter asked for, and the one the job ran under.
     #[serde(default, skip_serializing_if = "JobStall::is_empty")]
     pub stall: JobStall,
+    /// The source shipped with the job (`submit --source`), unpacked where it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::source::JobSource>,
     #[serde(skip)]
     pub helper_pid: Option<i32>,
     #[serde(skip)]
@@ -524,6 +527,11 @@ pub struct RunSpec {
     /// limit of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_timeout_ms: Option<u64>,
+    /// The job's packed source on this machine. Whoever starts the job unpacks it and
+    /// starts the job in it: the local supervisor into `context.cwd`, or for a remote job
+    /// the helper, into the job's directory on the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 fn is_zero_u32(n: &u32) -> bool {
     *n == 0
@@ -582,6 +590,11 @@ pub enum Request {
         /// default: the first matching rule's, else `default`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stall_class: Option<String>,
+        /// Ship this with the job: a directory, or a git revision of the repository at
+        /// `context.cwd`. It is packed now and the job starts in an unpacked copy of it on
+        /// the host it runs on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
     },
     Status {
         id: String,

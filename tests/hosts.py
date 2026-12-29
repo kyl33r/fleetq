@@ -56,6 +56,10 @@ name = "far-only"
 when = {{ labels = "far" }}
 require = {{ host = "far" }}
 [[rules]]
+name = "here-only"
+when = {{ labels = "here-only" }}
+require = {{ host = "here" }}
+[[rules]]
 name = "gpu-nowhere"
 when = {{ labels = "gpu" }}
 require = {{ tags = ["gpu"] }}
@@ -223,6 +227,54 @@ def test(f, remote, old_bin):
         "end-dispatch succeeded", "end-start succeeded", "start"], lines
     print("PASS: without a holder on the host, dispatch hooks fall back to start", flush=True)
     print("PASS: hosts, rules, remote execution, spill, admit refusal, explain, remote retry, simulate", flush=True)
+    test_source(f, remote)
+
+
+def test_source(f, remote):
+    """`source` ships a tree with the job: it starts in an unpacked copy wherever it runs."""
+    import subprocess
+    repo = f.root / "shipped"
+    repo.mkdir()
+    sh = lambda script: subprocess.run(["/bin/sh", "-c", script], cwd=repo, check=True, capture_output=True,
+                                       env=dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                                                GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t"))
+    sh("git init -q -b main && echo committed > a && printf 'ignored/\\n' > .gitignore && git add -A && git commit -qm one"
+       " && echo edited > a && echo untracked > b && mkdir ignored && echo big > ignored/x")
+    show = ["/bin/sh", "-c", "pwd; find . -type f | sort; cat a"]
+    for labels, where in ((["far"], "far"), (["here-only"], "here")):
+        job = f.rpc("submit", token=str(uuid.uuid4()), labels=labels, timeout_ms=10000, max_memory_bytes=16 << 20,
+                    source=".", context=dict(command=dict(kind="exec", argv=show), cwd=str(repo), env={}))
+        assert job["source"]["what"] == f"git work tree {repo}" and job["source"]["bytes"] > 0, job
+        result = f.wait(job, timeout=30)
+        assert result["state"] == "succeeded" and result["host"] == where, result
+        out = f.logs(result).decode().splitlines()
+        assert out[0].endswith(f"/jobs/{job['id']}/src"), out
+        if where == "far":
+            assert out[0].startswith(str(remote / "far-host")), out
+        assert out[1:] == ["./.gitignore", "./a", "./b", "edited"], out
+        assert not (f.state / "jobs" / job["id"] / "source.tar.gz").exists(), "dropped when the job ends"
+        assert not (f.state / "jobs" / job["id"] / "src").exists(), "the local copy goes with the run"
+    print("PASS: a shipped work tree runs in an unpacked copy on a remote host and here", flush=True)
+
+    job = f.rpc("submit", token=str(uuid.uuid4()), labels=["far"], timeout_ms=10000, max_memory_bytes=16 << 20,
+                source="HEAD", context=dict(command=dict(kind="exec", argv=["/bin/cat", "a"]), cwd=str(repo), env={}))
+    assert job["source"]["what"].startswith("HEAD at "), job
+    result = f.wait(job, timeout=30)
+    assert result["state"] == "succeeded" and f.logs(result) == b"committed\n", (result, f.logs(result))
+    print("PASS: a shipped revision runs in its commit's tree", flush=True)
+
+    def raw(op, **kw):
+        import json, socket
+        with socket.socket(socket.AF_UNIX) as conn:
+            conn.settimeout(10)
+            conn.connect(str(f.sock))
+            conn.sendall(json.dumps(dict(version=1, op=op, **kw)).encode() + b"\n")
+            return json.loads(conn.makefile("rb").readline())
+    bad = raw("submit", token=str(uuid.uuid4()), labels=["far"], timeout_ms=10000, max_memory_bytes=16 << 20,
+                source="no-such-ref", context=dict(command=dict(kind="exec", argv=["/bin/true"]), cwd=str(repo), env={}))
+    assert not bad["ok"] and "neither a directory nor a git revision" in bad["error"]["message"], bad
+    assert not any((f.state / "sources").iterdir()), "a refused source leaves nothing staged"
+    print("PASS: a source that is neither a directory nor a revision is refused at submit", flush=True)
 
 
 if __name__ == "__main__":

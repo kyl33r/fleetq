@@ -62,6 +62,8 @@ struct Peer {
 enum Deferred {
     /// A check ready to queue.
     Check(Box<checks::PreparedCheck>),
+    /// A submission whose source is packed.
+    Submit(Box<Request>, crate::source::Packed),
     /// The finished answer.
     Done(Value),
 }
@@ -98,6 +100,21 @@ impl Server {
     fn defer(&mut self, request: Request) -> Result<std::sync::mpsc::Receiver<Result<Deferred>>> {
         let (tx, rx) = std::sync::mpsc::channel();
         match request {
+            Request::Submit {
+                source: Some(ref source),
+                ref context,
+                ..
+            } => {
+                if self.maintenance != MaintenanceMode::Running {
+                    return Err(MaintenanceError.into());
+                }
+                let (cwd, source) = (PathBuf::from(&context.cwd), source.clone());
+                let staging = self.source_staging();
+                std::thread::spawn(move || {
+                    let packed = crate::source::pack(&cwd, &source, &staging);
+                    let _ = tx.send(packed.map(|p| Deferred::Submit(Box::new(request), p)));
+                });
+            }
             Request::Disk { host, action } => {
                 let call = self.begin_disk(host, action)?;
                 std::thread::spawn(move || {
@@ -405,6 +422,8 @@ pub fn run(
     native::private_dir(&state)?;
     let state = std::fs::canonicalize(state)?;
     native::private_dir(&state.join("jobs"))?;
+    // Sources packed for submissions a stopped daemon never queued.
+    let _ = std::fs::remove_dir_all(state.join("sources"));
     let parent = socket.parent().context("socket needs a parent")?;
     ensure!(
         parent.is_dir() && std::fs::metadata(parent)?.permissions().mode() & 0o077 == 0,
@@ -589,6 +608,10 @@ pub fn run(
                                 Request::Check { .. }
                                     | Request::Disk { .. }
                                     | Request::Probe { .. }
+                                    | Request::Submit {
+                                        source: Some(_),
+                                        ..
+                                    }
                             ) =>
                         {
                             match s.defer(e.request) {
@@ -618,6 +641,7 @@ pub fn run(
                 let done = match rx.try_recv() {
                     Ok(done) => Some(done.and_then(|d| match d {
                         Deferred::Check(c) => s.finish_check(*c),
+                        Deferred::Submit(r, packed) => s.submit(*r, Some(packed)),
                         Deferred::Done(v) => Ok(v),
                     })),
                     Err(std::sync::mpsc::TryRecvError::Empty) => None,
@@ -751,6 +775,7 @@ mod maintenance_tests {
             retry: None,
             memory_mode: None,
             stall_class: None,
+            source: None,
         }
     }
     fn submit_in(dir: &Path, token: &str, session: &str, keep: bool) -> Request {
@@ -779,6 +804,7 @@ mod maintenance_tests {
                 retry: None,
                 memory_mode: None,
                 stall_class: None,
+                source: None,
             },
             _ => unreachable!(),
         }
@@ -862,6 +888,7 @@ mod maintenance_tests {
             retry: None,
             memory_mode: None,
             stall_class: None,
+            source: None,
         })
         .unwrap();
         let refused = s.handle(Request::Submit {
@@ -884,6 +911,7 @@ mod maintenance_tests {
             retry: None,
             memory_mode: None,
             stall_class: None,
+            source: None,
         });
         assert!(refused.is_err());
         drop(s);
@@ -967,6 +995,7 @@ mod maintenance_tests {
             retry: None,
             memory_mode: None,
             stall_class: None,
+            source: None,
         }
     }
     fn assert_redacted(ctx: &crate::model::Context) {
@@ -1047,6 +1076,7 @@ mod maintenance_tests {
                 keepalive: false,
                 detach_on_eof: false,
                 sync_timeout_ms: None,
+                source: None,
             };
             native::atomic_json(&dir.join("spec.json"), &spec).unwrap();
             ids.push(id);

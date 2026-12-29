@@ -180,9 +180,23 @@ impl Server {
             keepalive: false,
             detach_on_eof: false,
             sync_timeout_ms: Some(self.cfg.sync_timeout_ms),
+            source: None,
         };
-        // Host hooks matching this job run on the host, inside its supervisor.
         let mut spec = spec;
+        // The job starts in its unpacked source: here, in its own directory; on a remote
+        // host, in its directory there (the helper sends it).
+        if j.source.is_some() {
+            spec.source = Some(
+                dir.join(crate::source::ARCHIVE)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            spec.context.cwd = dir
+                .join(crate::source::UNPACKED)
+                .to_string_lossy()
+                .into_owned();
+        }
+        // Host hooks matching this job run on the host, inside its supervisor.
         if let Some(h) = self
             .cfg
             .hosts

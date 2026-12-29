@@ -1672,6 +1672,7 @@ mod tests {
             keepalive: false,
             detach_on_eof: false,
             sync_timeout_ms: None,
+            source: None,
         }
     }
     fn call(root: &Path, op: Op) -> Value {

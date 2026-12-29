@@ -4,7 +4,28 @@ use super::*;
 use crate::memory::MemoryMode;
 
 impl Server {
-    pub(super) fn handle(&mut self, request: Request) -> Result<Value> {
+    /// Queue a submission. `packed` is its source, already packed (on a worker thread when
+    /// it came over the socket); an archive no job takes is removed.
+    pub(super) fn submit(
+        &mut self,
+        request: Request,
+        packed: Option<crate::source::Packed>,
+    ) -> Result<Value> {
+        let result = self.queue_submission(request, packed.as_ref());
+        if let Some(p) = packed {
+            p.discard();
+        }
+        result
+    }
+    /// Where submissions' sources are packed before their job exists.
+    pub(super) fn source_staging(&self) -> PathBuf {
+        self.state.join("sources")
+    }
+    fn queue_submission(
+        &mut self,
+        request: Request,
+        packed: Option<&crate::source::Packed>,
+    ) -> Result<Value> {
         match request {
             Request::Submit {
                 token,
@@ -20,7 +41,12 @@ impl Server {
                 retry,
                 memory_mode,
                 stall_class,
+                source,
             } => {
+                ensure!(
+                    source.is_none() || packed.is_some(),
+                    "a submission's source is packed before it is queued"
+                );
                 ensure!(
                     !token.is_empty() && token.len() <= 256,
                     "token must be 1..256 bytes"
@@ -73,6 +99,7 @@ impl Server {
                     helper_pid: None,
                     helper_token: None,
                     reservation_quarantined: false,
+                    source: packed.map(|p| p.source.clone()),
                     stall: crate::model::JobStall {
                         requested: stall_class,
                         ran_under: None,
@@ -112,10 +139,36 @@ impl Server {
                 {
                     anyhow::bail!("refused by {rule}: {reason}");
                 }
-                self.store.insert(&mut j, &token, &context)?;
+                if let Some(p) = packed {
+                    p.place(&self.dir(&j.id))?;
+                }
+                if let Err(e) = self.store.insert(&mut j, &token, &context) {
+                    let _ = std::fs::remove_dir_all(self.dir(&j.id));
+                    return Err(e);
+                }
                 let id = j.id.clone();
                 self.jobs.push(j);
                 self.snapshot(&id)
+            }
+            _ => anyhow::bail!("not a submission"),
+        }
+    }
+    pub(super) fn handle(&mut self, request: Request) -> Result<Value> {
+        match request {
+            request @ Request::Submit { .. } => {
+                let packed = match &request {
+                    Request::Submit {
+                        source: Some(source),
+                        context,
+                        ..
+                    } => Some(crate::source::pack(
+                        Path::new(&context.cwd),
+                        source,
+                        &self.source_staging(),
+                    )?),
+                    _ => None,
+                };
+                self.submit(request, packed)
             }
             Request::Status { id } => self.snapshot(&id),
             Request::Jobs { all, cursor, limit } => {

@@ -331,6 +331,26 @@ fn run_job(host: &HostConfig, mut spec: RunSpec, local_dir: &Path) -> Result<i32
     if !Path::new(&spec.context.cwd).starts_with(abs_dir) {
         spec.context.cwd = format!("{abs_dir}/work");
     }
+    // A job that carries its source starts in a copy of it in its own directory here. The
+    // host's tar unpacks it, so a host with an older fleetq runs it too.
+    if let Some(archive) = spec.source.take() {
+        let bytes = std::fs::read(&archive).context("read the job's source")?;
+        set_stage(local_dir, "upload", &host.name, Some(bytes.len() as u64));
+        eprintln!(
+            "== source: sending {} to {}",
+            megabytes(bytes.len() as u64),
+            host.name
+        );
+        let src = format!("{abs_dir}/{}", crate::source::UNPACKED);
+        ssh_output_within(
+            host,
+            &crate::source::unpack_command(&src),
+            Some(&bytes),
+            UPLOAD_LIMIT,
+        )
+        .with_context(|| format!("unpack the job's source on {}", host.name))?;
+        spec.context.cwd = src;
+    }
     let env = &mut spec.context.env;
     env.retain(|k, _| !HOST_LOCAL_ENV.contains(&k.as_str()));
     env.insert("HOME".into(), home.into());
