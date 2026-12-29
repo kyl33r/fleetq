@@ -313,6 +313,22 @@ def test_setup_failure(f, broken):
     print("PASS: a missing command in the check itself (exit 127) is setup_failed", flush=True)
 
 
+def test_unknown_repo(f, root):
+    """A repository no [[repos]] entry matches is refused with the file to add it to."""
+    other = root / "unlisted"
+    other.mkdir()
+    git(other, "init", "-q", "-b", "main")
+    git(other, "remote", "add", "origin", "git@example.com:acme/unlisted.git")
+    git(other, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "x")
+    out = subprocess.run([str(BIN), "--socket", str(f.sock), "check", "tests"], cwd=other,
+                         capture_output=True, text=True)
+    assert out.returncode != 0, out
+    assert "no [[repos]] entry matches example.com/acme/unlisted (configured: demo" in out.stderr, out.stderr
+    assert f"add it to {f.config}, then run `fleetq reload`" in out.stderr, out.stderr
+    assert "match = '.*/acme/unlisted'" in out.stderr, out.stderr
+    print("PASS: an unknown repository names the configuration file and a starter [[repos]] entry", flush=True)
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="jq-checks-", dir="/tmp")).resolve()
     (tmp / "bin").mkdir()
@@ -336,6 +352,7 @@ if __name__ == "__main__":
         test_lanes(fixture, repo, tmp / "lanes")
         test_setup_env(fixture, repo)
         test_sync_timeout(fixture, repo, tmp / "remote")
+        test_unknown_repo(fixture, tmp)
     except BaseException:
         print((fixture.root / "server.log").read_text(), file=sys.stderr)
         raise

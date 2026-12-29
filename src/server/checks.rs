@@ -457,11 +457,12 @@ pub(super) struct PreparedCheck {
 /// daemon's loop (a worker thread per request), so a slow repository delays only its caller.
 pub(super) fn prepare_check(
     repos: &[crate::checks::RepoConfig],
+    config: Option<&std::path::Path>,
     c: CheckCall,
 ) -> Result<PreparedCheck> {
     let repo = crate::checks::resolve_repo(&c.repo_path, c.commit.as_deref())?;
     let cfg = crate::checks::RepoConfig::find(repos, &repo.url)
-        .with_context(|| format!("no [[repos]] entry matches {}", repo.url))?
+        .ok_or_else(|| anyhow::anyhow!(crate::checks::unknown_repo(repos, &repo.url, config)))?
         .clone();
     let mut plan = crate::checks::plan(repo, &cfg, &crate::checks::What::parse(&c.what)?)?;
     if let Some(name) = &c.lane {

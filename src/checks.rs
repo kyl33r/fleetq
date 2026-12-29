@@ -223,6 +223,33 @@ impl RepoConfig {
     }
 }
 
+/// Why a repository cannot be checked when no `[[repos]]` entry matches it: the entries
+/// there are, the file to add one to and a starter entry for this repository.
+pub fn unknown_repo(repos: &[RepoConfig], url: &str, config: Option<&Path>) -> String {
+    let known = if repos.is_empty() {
+        "none configured".to_string()
+    } else {
+        let names: Vec<&str> = repos.iter().map(|r| r.name.as_str()).collect();
+        format!("configured: {}", names.join(", "))
+    };
+    let tail: Vec<&str> = url.rsplit('/').filter(|s| !s.is_empty()).take(2).collect();
+    let name = tail.first().copied().unwrap_or("repo");
+    let matches = tail
+        .iter()
+        .rev()
+        .map(|s| regex::escape(s))
+        .collect::<Vec<_>>()
+        .join("/");
+    let whereto = match config {
+        Some(p) => format!("add it to {}, then run `fleetq reload`", p.display()),
+        None => "the daemon has no configuration file: start it with --config <file> holding"
+            .to_string(),
+    };
+    format!(
+        "no [[repos]] entry matches {url} ({known})\n{whereto}:\n\n[[repos]]\nname = \"{name}\"\nmatch = '.*/{matches}'\nbase = \"origin/main\"\n[repos.checks.tests]\nrun = \"<test command> {{files}}\""
+    )
+}
+
 /// What to check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -725,6 +752,25 @@ mod tests {
             plan(other, &cfg, &lint).unwrap().cache_stem(),
             first.cache_stem()
         );
+    }
+
+    #[test]
+    fn an_unknown_repository_names_the_file_to_add_it_to_and_an_entry_that_matches_it() {
+        let config = Path::new("/home/me/.config/fleetq/config.toml");
+        let message = unknown_repo(&[repo_cfg()], "github.com/acme/my.api", Some(config));
+        assert!(message
+            .starts_with("no [[repos]] entry matches github.com/acme/my.api (configured: web)\n"));
+        assert!(message
+            .contains("add it to /home/me/.config/fleetq/config.toml, then run `fleetq reload`"));
+        let entry = message.split_once("\n\n").unwrap().1;
+        let parsed: toml::Value = toml::from_str(entry).unwrap();
+        let added: RepoConfig = parsed["repos"][0].clone().try_into().unwrap();
+        assert_eq!(added.name, "my.api");
+        assert!(RepoConfig::find(std::slice::from_ref(&added), "github.com/acme/my.api").is_some());
+        assert!(RepoConfig::find(&[added], "github.com/acme/myXapi").is_none());
+        let bare = unknown_repo(&[], "/srv/scratch", None);
+        assert!(bare.contains("(none configured)"));
+        assert!(bare.contains("start it with --config <file> holding:"));
     }
 
     #[test]

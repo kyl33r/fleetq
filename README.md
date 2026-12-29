@@ -129,6 +129,10 @@ back, move `fleetq.bak-<old version>` over `fleetq`.
    fleetq --json check typecheck --wait
    ```
 
+   A repository whose origin no `[[repos]]` entry matches is refused. The error names
+   the configuration file to add it to, the entries it has and a starter entry whose
+   `match` fits this origin; add the entry, then `fleetq reload`.
+
 ## For agents: the MCP tools
 
 | Tool | Use |
