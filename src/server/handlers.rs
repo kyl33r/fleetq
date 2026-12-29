@@ -225,6 +225,8 @@ impl Server {
                     "running":self.jobs.iter().filter(|j|!j.emergency&&j.active()&&j.queue_limit_ms==*q).count(),
                     "estimate": queue_estimate(&self.jobs,&estimates,|j|!j.emergency&&j.queue_limit_ms==*q)})).collect();
                 let reserved = self.reserved_total();
+                let (budget, free) = self.memory_budget();
+                let host_cfg = |name: &str| self.cfg.hosts.iter().find(|c| c.name == name);
                 let quarantined: Vec<_> = self
                     .jobs
                     .iter()
@@ -237,12 +239,14 @@ impl Server {
                     "hosts": self.host_views().iter().map(|h| json!({"name":h.name,"tags":h.tags,"os":h.os,
                         "runners":(h.runners != usize::MAX).then_some(h.runners),"active":h.active,"heavy_runners":h.heavy_runners,"active_heavy":h.active_heavy,
                         "free_memory_bytes":h.free_memory,
+                        "reserved_memory_bytes":host_cfg(&h.name).map(|c| self.reserved_on(c)),
+                        "memory_cap_bytes":host_cfg(&h.name).filter(|c| !c.shared()).and_then(|c| self.host_memory_cap(c)),
                         "memory_mode":if h.pool.is_some() { MemoryMode::Shared } else { MemoryMode::Reserved },
                         "pool":h.pool,
                         "queued_here":self.jobs.iter().filter(|j| j.queued() && self.pipeline().ranked_hosts(j, std::slice::from_ref(h)).len() == 1).count(),
                         "facts": h.facts.as_ref().map(|f| match f { Ok(f) => json!(f), Err(e) => json!({"error": e}) })})).collect::<Vec<_>>(),
                     "active_runners":self.runners.len(),"reserved_memory_bytes":reserved,"quarantined_jobs":quarantined,
-                    "free_admission_memory_bytes":self.cfg.memory_cap_bytes.saturating_sub(reserved)}),
+                    "memory_budget_bytes":budget,"free_admission_memory_bytes":free}),
                 )
             }
             Request::Drain { all } => {

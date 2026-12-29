@@ -17,12 +17,7 @@ impl Server {
                     .filter(|j| j.active())
                     .filter(on_host)
                     .collect();
-                let reserved: u64 = self
-                    .jobs
-                    .iter()
-                    .filter(|j| j.holds_reservation())
-                    .filter(on_host)
-                    .fold(0u64, |sum, j| sum.saturating_add(j.reservation_bytes()));
+                let reserved = self.reserved_on(h);
                 let facts = self.cfg.probe_hosts.then(|| {
                     self.facts
                         .get(&h.name)
@@ -57,6 +52,37 @@ impl Server {
                 }
             })
             .collect()
+    }
+    /// What the jobs on `h` hold against its budget: running work, and terminal jobs whose
+    /// processes may still be alive.
+    pub(super) fn reserved_on(&self, h: &crate::hosts::HostConfig) -> u64 {
+        let first = self.cfg.hosts.first().map(|f| &f.name);
+        self.jobs
+            .iter()
+            .filter(|j| j.holds_reservation())
+            .filter(|j| j.host.as_ref().or(first) == Some(&h.name))
+            .fold(0u64, |sum, j| sum.saturating_add(j.reservation_bytes()))
+    }
+    /// The memory the daemon reserves against, and what is left of it. Without hosts it is
+    /// this machine's `memory_cap`. With hosts every job reserves on its own host, so it is
+    /// the sum of the budgets of the hosts that reserve (a shared pool reserves nothing),
+    /// and what is left is summed host by host: a host's spare room is no use to another.
+    pub(super) fn memory_budget(&self) -> (u64, u64) {
+        if self.cfg.hosts.is_empty() {
+            let cap = self.cfg.memory_cap_bytes;
+            return (cap, cap.saturating_sub(self.reserved_total()));
+        }
+        self.cfg
+            .hosts
+            .iter()
+            .filter(|h| !h.shared())
+            .fold((0u64, 0u64), |(budget, free), h| {
+                let cap = self.host_memory_cap(h).unwrap_or(0);
+                (
+                    budget.saturating_add(cap),
+                    free.saturating_add(cap.saturating_sub(self.reserved_on(h))),
+                )
+            })
     }
     /// A job's environment: the allowlisted part of `inherited`, then the daemon's [env].
     pub(super) fn job_env(&self, inherited: BTreeMap<String, String>) -> BTreeMap<String, String> {

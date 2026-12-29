@@ -319,6 +319,12 @@ or at what it uses when that is more.
 
 Where to look:
 
+- `fleetq queues` prints the memory reserved and the budget it is reserved from:
+  `reserved memory: 52.0 of 110.0 GiB (host-a 28.0 of 30.0, host-b 24.0 of 80.0)`. With
+  hosts, the budget is the sum of the reserving hosts' `memory_cap`s, not the
+  coordinator's own `memory_cap`, since each job reserves on the host it runs on.
+  `--json` has `memory_budget_bytes`, `free_admission_memory_bytes` (summed host by
+  host) and `hosts[].reserved_memory_bytes` and `hosts[].memory_cap_bytes`.
 - `fleetq queues` prints each shared host's pool: use, growth, size, marks, pressure
   and paused jobs. `--json` has them under `hosts[].pool`.
 - `fleetq status <id>` says `paused (pool at 93% of 28.0 GiB, since 14:02)`, and

@@ -433,6 +433,38 @@ fn pool_text(pool: &serde_json::Value) -> Option<String> {
     })
 }
 
+/// Reserved memory against the budget it is reserved from, and per reserving host.
+fn reserved_text(queues: &serde_json::Value) -> String {
+    let gib = |v: &serde_json::Value| v.as_u64().unwrap_or(0) as f64 / (1u64 << 30) as f64;
+    // A daemon before the per-host figures reports only its own memory_cap.
+    let budget = queues
+        .get("memory_budget_bytes")
+        .unwrap_or(&queues["config"]["memory_cap_bytes"]);
+    let mut text = format!(
+        "reserved memory: {:.1} of {:.1} GiB",
+        gib(&queues["reserved_memory_bytes"]),
+        gib(budget)
+    );
+    let hosts: Vec<String> = queues["hosts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|h| h["memory_cap_bytes"].is_u64())
+        .map(|h| {
+            format!(
+                "{} {:.1} of {:.1}",
+                h["name"].as_str().unwrap_or("?"),
+                gib(&h["reserved_memory_bytes"]),
+                gib(&h["memory_cap_bytes"])
+            )
+        })
+        .collect();
+    if !hosts.is_empty() {
+        text.push_str(&format!(" ({})", hosts.join(", ")));
+    }
+    text
+}
+
 /// The owners `--mine` stands for: the caller's pane label and its session.
 fn mine(mine: bool, session: Option<String>, pane: Option<String>) -> Result<Vec<String>> {
     if !mine {
@@ -729,11 +761,10 @@ fn display(value: &serde_json::Value, json: bool) {
             println!("maintenance: {} ({})", m["mode"], m["phase"]);
         }
         println!(
-            "runners: {}/{}; reserved memory: {} / {} bytes",
+            "runners: {}/{}; {}",
             value["active_runners"],
             value["config"]["runners"],
-            value["reserved_memory_bytes"],
-            value["config"]["memory_cap_bytes"]
+            reserved_text(value)
         );
         if value["power_profile"]["enabled"] == true {
             let p = &value["power_profile"];
