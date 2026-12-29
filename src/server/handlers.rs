@@ -227,7 +227,11 @@ impl Server {
             }
             request @ Request::Check { .. } => {
                 let call = self.begin_check(request)?;
-                let prepared = super::checks::prepare_check(&self.cfg.repos, call)?;
+                let prepared = super::checks::prepare_check(
+                    &self.cfg.repos,
+                    self.config_path.as_deref(),
+                    call,
+                )?;
                 self.finish_check(prepared)
             }
             Request::Disk { host, action } => {

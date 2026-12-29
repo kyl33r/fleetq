@@ -117,8 +117,9 @@ impl Server {
             request => {
                 let call = self.begin_check(request)?;
                 let repos = self.cfg.repos.clone();
+                let config = self.config_path.clone();
                 std::thread::spawn(move || {
-                    let prepared = checks::prepare_check(&repos, call);
+                    let prepared = checks::prepare_check(&repos, config.as_deref(), call);
                     let _ = tx.send(prepared.map(|c| Deferred::Check(Box::new(c))));
                 });
             }
